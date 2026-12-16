@@ -1,1 +1,41 @@
-怪兽coder
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>怪兽coder</title>
+<meta name="description" content="Personal page of 怪兽coder (aeon-x): illustrated guides to LLM serving systems.">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#e7e4df,#171513);--panel:light-dark(#fff,#211e1b);--ink:light-dark(#141210,#ece8e2);
+--mute:light-dark(#5b5650,#a59f97);--line:light-dark(#d3cec6,#34302b);--acc:light-dark(#c8371f,#ff6a4d)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:680px;margin:0 auto;padding:72px 24px 48px}
+h1{font-size:40px;line-height:1.1;margin:0 0 8px;letter-spacing:-.01em}
+.sub{color:var(--mute);margin:0 0 48px}
+.sub a{color:inherit}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--mute);margin:0 0 12px}
+a.card{display:block;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:20px 22px;
+color:inherit;text-decoration:none;transition:border-color .15s}
+a.card:hover,a.card:focus-visible{border-color:var(--acc)}
+.card b{display:block;font-size:20px;margin-bottom:4px}
+.card b::after{content:" →";color:var(--acc)}
+.card span{color:var(--mute)}
+footer{max-width:680px;margin:0 auto;padding:0 24px 48px;color:var(--mute);font-size:14px}
+</style>
+</head>
+<body>
+<main>
+<h1>怪兽coder</h1>
+<p class="sub">Code on GitHub: <a href="https://github.com/aeon-x">@aeon-x</a></p>
+
+<h2>Guides</h2>
+<a class="card" href="lmcache/">
+<b>LMCache explained</b>
+<span>How LMCache multiprocess mode stores, moves and reloads vLLM's KV cache. Eight chapters with step-by-step diagrams, starting with one request's full path.</span>
+</a>
+</main>
+<footer>Hosted on GitHub Pages.</footer>
+</body>
+</html>
