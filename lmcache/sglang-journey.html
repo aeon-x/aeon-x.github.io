@@ -7,7 +7,7 @@
 <meta name="description" content="One 1,100-token request followed from arrival to its new chunk in LMCache, with every hop linked to the chapter that explains it. Start here.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -288,6 +288,28 @@
         <tr><td>1,088 to 1,100</td><td>Computed</td><td>R's partial page, until the last checkpoint</td></tr>
       </table>
     </section>
+
+<section class="sec end" id="sglang-journey-summary"><h2>Summary</h2>
+<ul>
+<li>SGLang treats LMCache as one more tier below its GPU tree. A hit is loaded and prefilled in the same scheduler step, and the GPU, not the scheduler, waits for the copy.</li>
+<li>On arrival, the scheduler matches R against the GPU tree (384 tokens), then sends a background LOOKUP for tokens 0 to 1,024, the last full chunk. Unlike vLLM, SGLang asks about the whole prefix and sends the GPU hit as a hint, <code>lmcache.hint.engine_computed_tokens</code>.</li>
+<li>Nothing on the server is SGLang-specific: it locks c0 and c1 in L1, brings c2 up from <code>fs</code>, and stops at the miss on c3, so the answer is 768.</li>
+<li>While the server prefetches, R is <b>skipped, not blocked</b>: it stays in the waiting queue and other requests run. When the answer arrives, SGLang frees the server's lock on c0, which the GPU covers whole, and reports the other 384 tokens as <code>host_hit_length</code>.</li>
+<li>Admission calls <code>init_load_back</code>, which sends a RETRIEVE; the server copies 384 tokens straight into 24 new GPU pages, and the forward stream waits on the server's event. There is <b>no parking</b>: R joins the prefill batch in the same step, and only 332 of its 1,100 tokens are computed.</li>
+<li>At the checkpoint after prefill, the store range starts at 768, where the lookup proved LMCache already has the prefix, and is floored to whole chunks. Only c3 is stored; the 76-token tail is not.</li>
+<li>When R finishes, the last checkpoint stores nothing, because the range still floors to 1,024. Once no store is pending, the connector sends END_SESSION.</li>
+</ul>
+</section>
+
+<section class="sec end" id="sglang-journey-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>R has 1,100 tokens. Why does SGLang look up at most 1,088 of them in its GPU tree?</summary><p>The key stops at 1,099 tokens so that at least one token is always computed for the logits, and it is cut to whole 16-token pages: 1,088. R's actual match is 384, because Q's node shares only that much. <a href="#journey-arrive">Arrival</a></p></details>
+<details class="q"><summary>c0 is already on the GPU, yet the server locks it during the lookup. Why, and what does SGLang do about it?</summary><p>SGLang asks about the whole prefix from token 0, so the server locks every chunk it finds, c0 included. When the answer arrives, <code>check_prefetch_progress</code> frees the server's locks on every chunk the GPU covers whole, here only c0. <a href="#journey-wait">Waiting</a></p></details>
+<details class="q"><summary>The RETRIEVE for R covers tokens 256 to 768. Why does it start at 256, and why does its block list begin with 8 copies of dummy page 0?</summary><p>A retrieve starts at a chunk boundary, and c1 begins at 256. Tokens 256 to 383 are already on the GPU, which is 128 tokens or 8 pages of 16, so those slots point at dummy page 0. <a href="#journey-load">Load</a></p></details>
+<details class="q"><summary>Before allocating 24 pages for the load, SGLang locks the tree node at token 384. What would go wrong without that lock?</summary><p>Allocation can evict unlocked pages to make room. Without the lock it could evict R's own GPU hit, the first 384 tokens it is about to build on. <a href="#journey-load">Load</a></p></details>
+<details class="q"><summary>Which chunks does the checkpoint right after prefill store, and why not the others?</summary><p>Only c3. The range starts at 768 because the lookup already proved c0 to c2 are in LMCache, and it is floored to whole chunks at 1,024, so the 76-token tail is left out. <a href="#journey-save">Save</a></p></details>
+<details class="q"><summary>After decoding 50 tokens, R ends with 1,150 tokens and one last checkpoint. Why is no STORE sent?</summary><p>The tree takes 1,136 tokens, and the store range floors to 1,024 again, which does not pass the 1,024 already stored. With no store pending, the connector sends END_SESSION. <a href="#journey-finish">Finish</a></p></details>
+</section>
 
   </div></div>
 

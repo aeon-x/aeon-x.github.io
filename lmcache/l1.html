@@ -7,7 +7,7 @@
 <meta name="description" content="How the server&#x27;s own memory tier stages, admits, locks and evicts each chunk, and why every L2 adapter works through one L1.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -718,6 +718,28 @@
         <p>The ARC changes (#7213, #7236) and <code>--l1-mlock</code> on XPU (#7160) were not checked line by line. They predate the earlier baseline and are left out. <code>docs/design/v1/distributed/storage_controllers/prefetch_controller.md:279</code> ("One L1 manager") is still stale against the code.</p>
       </div>
     </section>
+
+<section class="sec end" id="l1-summary"><h2>Summary</h2>
+<ul>
+<li>The medium is only an allocator. <code>BaseL1Manager</code> owns keys, locks, staging, listeners and metrics; a DRAM, DEVDAX, GDS or SHADOW subclass only builds the allocator and declares its memory tags.</li>
+<li>A write has two phases because the bytes arrive later. <code>reserve_write</code> parks a write-locked <b>staging object</b> that readers cannot see, and <code>finish_write</code> admits it and tells the listeners.</li>
+<li>A full L1 never blocks: allocation is all-or-nothing per call, every key gets <code>OUT_OF_MEMORY</code>, nothing spills to another L1, and the eviction thread frees space later.</li>
+<li>Staging is keyed by writer tag, so writers can stage the same key at once and the <b>first admission wins</b>. An engine store of a resident key gets <code>KEY_NOT_WRITABLE</code>, so a chunk is never written twice.</li>
+<li>Write and read locks are TTL locks. An expired write makes a staging object evictable, and a buffer still pinned by an undrained transfer is quarantined until <code>close</code> instead of freed.</li>
+<li>Full chunks go to the first L1 and are written through to L2 in the background; tails go to the L1 tagged <code>_unfull_chunks</code> and never reach L2. Each L2 adapter binds to one L1, normally the first <code>(DRAM, LOCAL)</code> one.</li>
+<li>Eviction deletes a share of keys, not of bytes: at 0.8 usage an LRU pass deletes 20% of the tracked keys, skipping ones <code>is_key_evictable</code> rejects. Only <code>touch_keys</code> refreshes recency; locks do not.</li>
+</ul>
+</section>
+
+<section class="sec end" id="l1-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>Why is an L1 write split into <code>reserve_write</code> and <code>finish_write</code>?</summary><p>The bytes arrive later, from an asynchronous GPU copy or an L2 load. Until <code>finish_write</code> admits the buffer it stays a write-locked staging object, so readers never see a half-written buffer. <a href="#l1-life">A chunk is staged, admitted, then freed</a></p></details>
+<details class="q"><summary>The first L1 cannot allocate one of the buffers for the full chunks in a store. What happens to the other keys of that call?</summary><p>Every key in the batch gets <code>OUT_OF_MEMORY</code> and the partial allocations are freed. Nothing is evicted on the spot and nothing spills to another L1; the eviction thread frees space later. <a href="#l1-life">A chunk is staged, admitted, then freed</a></p></details>
+<details class="q"><summary>A prefetch and another writer stage the same key, and the other writer is admitted first. What does the prefetch get?</summary><p>Its admission keeps the resident copy, throws its own buffer away and still reports <code>SUCCESS</code>. A prefetch reserves with <code>allow_resident=True</code>, so it read-locks the resident copy instead. <a href="#l1-tags">Writers stage by tag; the first admission wins</a></p></details>
+<details class="q"><summary>Why does prefetch admit with <code>finish_write_and_reserve_read</code> instead of <code>finish_write</code> followed by <code>reserve_read</code>?</summary><p>It admits and read-locks in one critical section. With two calls, eviction could free the object in between, because a resident object with no read lock is evictable. <a href="#l1-life">A chunk is staged, admitted, then freed</a></p></details>
+<details class="q"><summary>The engine stores three full chunks and an unfull tail. Where does each end up after <code>finish_write</code>?</summary><p>The full chunks sit in the first L1, whose store controller read-locks them and writes them to L2 in the background. The tail sits in the <code>_unfull_chunks</code> L1; the store controller drops it, so it never reaches L2 and is evicted FIFO from that L1. <a href="#l1-place">Full chunks go to the first L1, tails to their own</a></p></details>
+<details class="q"><summary>An L1 crosses 0.8 usage and the least recently used key is read-locked. What does one LRU pass delete, and how much memory does it free?</summary><p>It takes <code>int(tracked keys × 0.2)</code> keys, at least one, from the least recently used end and skips the read-locked key. The bytes freed depend on the sizes of the chosen keys, not on the ratio. <a href="#l1-evict">Eviction deletes a share of keys, not of bytes</a></p></details>
+</section>
 
   </div></div>
 

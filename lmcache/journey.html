@@ -7,7 +7,7 @@
 <meta name="description" content="One 1,400-token request followed from vLLM&#x27;s admission to its new chunk sitting in L2, with every hop linked to the chapter that explains it. Start here.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -983,6 +983,28 @@
         <tr><td>Later</td><td>L1 may evict; fs keeps c1 to c4</td><td><a href="l1.html">4</a></td></tr>
       </table>
     </section>
+
+<section class="sec end" id="journey-summary"><h2>Summary</h2>
+<ul>
+<li>vLLM checks its own GPU prefix cache (<b>APC</b>) first and asks LMCache only about the rest. For R the LOOKUP covers tokens 256 to 1,280: the APC hit floored to a chunk, and the end floored to whole chunks, so the 120-token tail is never looked up.</li>
+<li>The LOOKUP does not block the scheduler. While there is no answer, R is skipped and goes back to the front of <code>waiting</code>; other requests run normally.</li>
+<li>On the server, the lookup becomes a <code>"prefix"</code>, <code>LOCK</code> prefetch: c1 is read-locked in L1, c2 and c3 are loaded from fs into L1 and read-locked, and c4 is nowhere, so the hit stops at 1,024 tokens. The hit is published only once every chunk in it is in L1 and locked.</li>
+<li>With the hit, vLLM allocates blocks for the 768 tokens it lacks, sets <code>WAITING_FOR_REMOTE_KVS</code> and parks R in <code>kv_holding_waiting</code>. A <b>parked</b> request holds blocks but does not count against <code>max_num_seqs</code>.</li>
+<li>The load moves no KV bytes over gRPC: the worker sends block IDs and an 81-byte event handle, and the server copies c1 to c3 from L1 into R's GPU blocks on its own copy stream, then releases the read locks.</li>
+<li>R computes only 376 of its 1,400 tokens: c4 and the tail. Loaded tokens cost blocks but no token budget, so slow L2 shows up as R's time to first token, not as lower throughput for everyone else.</li>
+<li>Only c4 is stored: the 1,024 hit tokens count as already stored and the unfull tail is not stored by default. <code>finish_write</code> makes c4 resident in L1, which wakes the StoreController to <b>write it through</b> to fs in the background; when L1 later evicts, fs still has c1 to c4.</li>
+</ul>
+</section>
+
+<section class="sec end" id="journey-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>Why does the example prompt need a fifth full chunk, c4, for any KV to reach L2?</summary><p>With only c0 to c3 and a tail, the lookup would mark the 1,024 hit tokens as already stored, and the tail is not stored by default. A new full chunk is the only thing R can store. <a href="#journey-scenario">The example</a></p></details>
+<details class="q"><summary>Why does R's LOOKUP start at token 256 and end at token 1,280, not at 0 and 1,400?</summary><p>The start is vLLM's block-aligned APC hit (c0) floored to the chunk size, since LMCache only looks past APC. The end is floored to whole chunks because <code>save_unfull_chunk</code> is off, so the 120-token tail is left out. <a href="#journey-arrive">Arrival</a></p></details>
+<details class="q"><summary>fs also holds a copy of c1. Why does c1 come from L1 instead?</summary><p>The <code>"prefix"</code> plan takes L1 first, then the lowest-indexed adapter. c1 is already resident and read-locked in L1, so fs's copy is not used. <a href="#journey-lookup">Lookup</a></p></details>
+<details class="q"><summary>The server copies c1 to c3 into R's blocks while the forward pass for other requests runs. Why is that safe?</summary><p>The copy stream waits only for GPU work before the event recorded in <code>bind_connector_metadata</code>, not for this step's forward. And no running request reads R's blocks this step. <a href="#journey-load">Load</a></p></details>
+<details class="q"><summary>Suppose fs cannot read c3. What is R's hit, how many tokens does it prefill, and what gets stored?</summary><p>c3 is deleted and counted <code>not_found</code>, and finish replans on the L1 locks, dropping c3's successors. The hit is 768, R prefills 632 tokens, and c3 and c4 are stored. <a href="#journey-whatif">What if the scenario changes</a></p></details>
+<details class="q"><summary>R is preempted mid-decode. What happens on its second admission, and what is lost?</summary><p>R restarts at token 0 with a fresh lookup. c4 is now in LMCache too, so the hit can reach 1,280, but the generated tokens are recomputed. <a href="#journey-whatif">What if the scenario changes</a></p></details>
+</section>
 
   </div></div>
 

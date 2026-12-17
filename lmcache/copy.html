@@ -7,7 +7,7 @@
 <meta name="description" content="How the server gathers a request&#x27;s scattered vLLM pages into one L1 object per chunk on store, and scatters it back on retrieve: layouts, address arithmetic, kernels, streams and staging.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -855,6 +855,28 @@
       <p>On a CPU-only host the vLLM KV cache is backed by POSIX shared memory, which the server maps too, so the copy is a memory-to-memory copy with the same STORE and RETRIEVE requests. <span class="src">platform/devices/cpu/shm.py:1-11</span></p>
       <p><code>CPUCacheContext</code> mirrors the GPU context: 4 staging slots, in host memory, and stub streams instead of CUDA ones. <span class="src">platform/devices/cpu/cache_context.py:1-14, :163</span></p>
     </section>
+
+<section class="sec end" id="copy-summary"><h2>Summary</h2>
+<ul>
+<li>The server copies; the worker only points. In the default <code>lmcache_driven</code> mode, STORE and RETRIEVE carry block ids and an event handle, and the server does the whole copy on its own stream through its CUDA IPC mapping of vLLM's KV cache.</li>
+<li>Registration happens once: the worker sends one <code>RegisterKvCache</code> with a <code>DeviceIpcWrapper</code> per layer tensor and the cache geometry, and the server detects the layout and builds a <b>cache context</b> from them.</li>
+<li>One chunk becomes one L1 object shaped <code>[planes, layers, tokens, D]</code>. In the example a 256-token chunk is 32 MiB, a 16-token page of one layer is one 64 KiB run, and a token row matches vLLM's NHD row, so pages and tokens copy without reshuffling.</li>
+<li>Token t lands at <code>block_table[t // 16]</code>, slot <code>t % 16</code>; the L1 side needs only the token's position in its chunk. A chunk is always a whole number of pages.</li>
+<li>STORE waits on vLLM's event, reserves objects with <code>reserve_write</code>, gathers the pages, then queues <code>finish_write</code> or <code>abort_write</code>: the reserved chunks of one STORE are <b>committed together or not at all</b>. Nothing on the CPU waits for the copy.</li>
+<li>The <b>direct path</b> (<code>cudaMemcpyBatchAsync</code>, copy engine only) is preferred and needs a token-major layout and a page of at least 32 KiB per layer. Otherwise the kernel path gathers into a GPU staging slot and copies it to pinned memory.</li>
+<li>RETRIEVE is the same copy reversed under the lookup's read locks. It takes no new locks, and a callback behind the copy releases them, success or not, unless the copy may still be running.</li>
+</ul>
+</section>
+
+<section class="sec end" id="copy-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>With 16-token pages, where does token 40 of a chunk come from in vLLM memory, and where does it go in the object?</summary><p>It comes from <code>block_table[2]</code> (40 // 16), slot 8 (40 % 16). In the object it is token 40 of the chunk, since page 2 of the table fills tokens 32 to 47. <a href="#copy-address">Token t lands at block_table[t // 16], slot t % 16</a></p></details>
+<details class="q"><summary>In one step with a retrieve and a store for the same worker, why does the gather wait for the forward pass but the scatter does not?</summary><p>The store event is recorded after the forward, so the gather reads the pages only after the forward wrote them. The load event is recorded at bind, before the forward, so the scatter does not wait for it. <a href="#copy-timeline">The copy runs on the server's stream</a></p></details>
+<details class="q"><summary>The example model runs at TP 4 instead of on one rank. Which copy path moves its pages, and why?</summary><p>Each rank has 2 KV heads, so a page per layer is 16 KiB. That is below the 32 KiB floor of the direct path, so the kernel path runs. <a href="#copy-store">STORE: wait, reserve, gather, land, admit</a></p></details>
+<details class="q"><summary>In a STORE, one chunk copy could not be queued. What happens to the chunks whose copies were queued?</summary><p>The host callback runs <code>abort_write</code> instead of <code>finish_write</code>, so none of them is admitted. The reserved chunks of a STORE commit together or not at all. <a href="#copy-store">STORE: wait, reserve, gather, land, admit</a></p></details>
+<details class="q"><summary>Why does RETRIEVE take no locks of its own, and when does it keep the locks after an error?</summary><p>The lookup already read-locked the chunks, so RETRIEVE reads them and hands the locks to a callback queued behind the copy, which releases them success or not. If the copy may still be running when an error is raised (<code>UnconfirmedDMAError</code>), the locks are kept and the worker gets the error. <a href="#copy-retrieve">RETRIEVE is the same copy backwards</a></p></details>
+<details class="q"><summary>An MLA model runs at TP 4. How many ranks store each chunk?</summary><p>One. MLA is replicated on every rank, so the group is keyed by the first rank of its replicas; the other ranks skip STORE and read that object. <a href="#copy-tp">With TP, every rank copies its own shard</a></p></details>
+</section>
 
   </div></div>
 

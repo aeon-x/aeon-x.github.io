@@ -7,7 +7,7 @@
 <meta name="description" content="How the LMCache server copies vLLM&#x27;s KV cache straight out of GPU memory, and what isolated IPC changes so the two containers share nothing but the GPU.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -610,6 +610,28 @@ vllm serve Qwen/Qwen3-14B --kv-transfer-config \
       <div class="callout warn"><b>Not confirmed</b><p>Which LMCache release first carries the context-binding fix: the checkout's history is shallow.</p></div>
       <p>Next, <a href="scheduler.html">Chapter 2</a> shows when vLLM's scheduler asks for these stores and retrieves; <a href="l1.html">Chapter 6</a> follows the copied block inside L1.</p>
     </section>
+
+<section class="sec end" id="ipc-summary"><h2>Summary</h2>
+<ul>
+<li>Requests go over gRPC; KV bytes never do. In the default <b>LMCache-driven</b> mode the server maps vLLM's KV cache and copies blocks itself, so a <code>Store</code> carries only block IDs and an event handle.</li>
+<li>The server needs two things from the worker: a memory leg, a mapping of vLLM's KV tensors made once at registration, and an event leg on every store and retrieve, so each side waits for the other's GPU work.</li>
+<li>Legacy handles meet in a shared <code>/dev/shm</code>; <b>isolated IPC</b> handles meet in the kernel driver, so the two containers need to share only the GPUs. Isolated mode swaps in <code>RawCudaIPCWrapper</code> and <code>TimelineSemaphoreEventIPCBackend</code>.</li>
+<li>An isolated event is a 64-bit counter in GPU memory. Record enqueues <code>cuStreamWriteValue64(slot, seq)</code>, wait enqueues <code>cuStreamWaitValue64(slot, seq, GEQ)</code>, and the 81-byte handle names the buffer, slot and sequence.</li>
+<li>Both sides must turn the switch on: the server with <code>--isolated-ipc</code>, vLLM with <code>lmcache.mp.isolated_ipc</code>. Legacy and isolated event handles have different sizes and cannot parse each other, and the backend choice is cached on first use.</li>
+<li>VMM memory works with isolated IPC through a fabric handle that travels inline, which needs an IMEX channel. A VMM pool that can only export a POSIX fd is refused at registration.</li>
+<li>Only the vLLM connector turns isolated IPC on today, and the Kubernetes operator defaults it on for NVIDIA. Open mappings still pin a dead worker's GPU memory until it is reaped, and the event leg has no timeout.</li>
+</ul>
+</section>
+
+<section class="sec end" id="ipc-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>vLLM has written a new KV block and the worker sends <code>Store</code>. What crosses gRPC, and how does the block reach L1?</summary><p>Only the block IDs and the 81-byte event handle cross gRPC. The server copies the block on its own copy stream, from its mapping of vLLM's KV memory into L1. <a href="#ipc-channels">Requests go over gRPC; KV bytes never do</a></p></details>
+<details class="q"><summary>Why does legacy mode need a shared <code>/dev/shm</code> while isolated mode does not?</summary><p>PyTorch keeps an IPC refcount file in <code>/dev/shm</code>, and CUDA interprocess event handles only resolve when both containers share that tmpfs. The isolated mechanisms rendezvous in the kernel driver instead, so the containers need only the same GPUs. <a href="#ipc-isolated">Isolated means the containers share only the GPU</a></p></details>
+<details class="q"><summary>The worker records an event that writes 7 into its slot. Why can the server safely wait for the slot to reach at least 7, rather than exactly 7?</summary><p>Each stream owns its slot and bumps its own sequence, so a slot's value only grows. A wait with <code>GEQ</code> is satisfied once 7 or any later value has landed, so it cannot race with later records. <a href="#ipc-semaphore">An isolated event is a counter in GPU memory</a></p></details>
+<details class="q"><summary>The server runs with <code>--isolated-ipc</code>, but vLLM leaves <code>lmcache.mp.isolated_ipc</code> off. What happens?</summary><p>Legacy and isolated event handles have different sizes, and neither side can parse the other side's handle. When the server gets the foreign handle it logs the error, and the worker waits out <code>lmcache.mp.mq_timeout</code>, 300 s by default. <a href="#ipc-match">Both sides must flip the switch</a></p></details>
+<details class="q"><summary>Why does isolated mode export VMM memory as a fabric handle rather than a POSIX fd?</summary><p>An fd cannot ride a gRPC message, so in the default mode it goes over an <code>AF_UNIX</code> socket in <code>/dev/shm</code>, which isolated containers do not share. A fabric handle travels inline; without an IMEX channel vLLM keeps the extensible KV cache off and LMCache falls back to <code>RawCudaIPCWrapper</code>. <a href="#ipc-vmm">VMM memory now works with isolated IPC</a></p></details>
+<details class="q"><summary>A vLLM worker dies without unregistering. What happens to its GPU memory and to a copy waiting on its event?</summary><p>The server's open mapping keeps the worker's GPU memory pinned until the worker is reaped after <code>worker_reap_timeout_seconds</code>, 120 s by default, and <code>GPUCacheContext.close()</code> unmaps it. The event wait has no timeout; request timeouts and heartbeats are what detect the dead peer. <a href="#ipc-limits">Five things that can still bite</a></p></details>
+</section>
 
   </div></div>
 

@@ -86,6 +86,34 @@ by `site.js`, so don't write them. Links: `href="#section-id"` within a page,
 guide-specific colour can go in a small `<style>` in that page's head. If you do change `assets/`,
 run the check on every page.
 
+**It is a study guide, not a slide deck.** The look is set by `assets/site.css`: a light page, one
+blue accent, one reading column, numbered sections, a contents box under the lede and an "On this
+page" rail. Don't add dark bands, oversized type or decorative colour to a page. Domain colours
+(`--c1/--c2/--c3`) are for diagrams and the matching chips only.
+
+**Teach, don't show.** A chapter is read like a good engineering blog post (the vLLM blog is the
+model), not scanned like a reference card. `lmcache/sglang-radix.html` is the worked example.
+- Header: the lede says what the reader will be able to do afterwards; then a `.tldr` box with
+  4 to 5 bullets; then the contents box.
+- Each section opens with the question it answers and why it matters, starts from the naive
+  approach, and builds up to the real design, saying why each piece exists.
+- Define each term at first use, and connect it to what the reader already knows (a
+  `.callout.new` "Coming from vLLM" box where the difference matters).
+- Work the running example through with real numbers ("1,100 tokens need ⌈1,100 ÷ 16⌉ = 69 pages").
+- Prose comes before its figure, and the text points at it: `<a class="fref" href="#fig-id">Figure 2</a>`.
+  Give every figure a `<figcaption>` (last child of a scene); JS numbers them and fixes the links.
+- Tables and card grids are for reference after the explanation, not a replacement for it.
+- Keep `path:line` in `.src` at the end of the sentence that it backs. Don't refer to sections by
+  number in the text: link the section's title.
+
+Every chapter ends with two unnumbered sections, after its last numbered one:
+- `<section class="sec end" id="<page>-summary"><h2>Summary</h2>`: 5 to 7 bullets, the chapter's key
+  takeaways as findings, in teaching order.
+- `<section class="sec end" id="<page>-check"><h2>Check yourself</h2>`: 5 or 6
+  `<details class="q"><summary>question</summary><p>answer <a href="#section-id">section</a></p></details>`.
+  Questions test why and what-if, using the running example; each answer is 1 to 3 sentences and
+  links to the section that explains it. Use only what the chapter says.
+
 **Writing**, as in LMCache:
 - Headings state the finding, not the topic: "A hit parks the request; it does not hold up the batch",
   not "Request parking". Sentence case.
@@ -98,13 +126,14 @@ run the check on every page.
 
 **Components** (all demonstrated in the template): `.callout` (`.new`, `.warn`), `.cards>.card` with
 `.tag`, `table`, `pre>code` (gets a Copy button), `ol.flow`, `.compare` (`.pick` = recommended),
-`.big` (headline numbers), `.bars`, `.two` (two columns), `figure.fig` (static) and `figure.scene`.
+`.big` (headline numbers), `.bars`, `.two` (two columns), `.tldr`, `figure.fig` (static) and
+`figure.scene`, `details.q`.
 
 **Scenes** (`figure.scene`): the step-through diagrams that make these guides.
 - One `<li>` in `ol.caps` per step; captions are one or two sentences and say which chapter explains it.
 - In the SVG, steps are numbered from 1. Ranges: `3` (only step 3), `3-` (3 onward), `2-4`, `1,3`.
   - `data-show="2-"`: visible only in those steps.
-  - `data-hi="2,3"`: outlined in the accent colour in those steps (boxes, lines, text).
+  - `data-hi="2,3"`: outlined in the accent blue in those steps (boxes, lines, text).
   - `data-dim="4-"`: faded in those steps.
   - Tokens: `<circle class="tok c2" r="8" data-path="ID" data-step="2">` runs along the `<path id="ID">`
     during step 2. Optional `data-dur` (ms, default 1400), `data-delay`, `data-rev` (run backwards).
@@ -118,7 +147,7 @@ run the check on every page.
 - Grid of 2 or 4 units; boxes `rx="7"` to `rx="10"`; 14 px body text, 12 px `.sm`. Leave 12+ units
   between text and box edges. Text must stay inside the viewBox (the checker fails it otherwise).
 - In-section figures are drawn about 900 units wide. A narrower drawing (480 or so) goes in a
-  `figure.narrow`, which caps it at 640 px; otherwise its text renders far too large on desktop.
+  `figure.narrow`, which caps it at 560 px; otherwise its text renders far too large on desktop.
 - Anything wider than about 500 units gets two drawings in one `.stage`: `svg.dk` for desktop and
   `svg.ph` (360 units wide, laid out vertically) for phones, with the same steps and ids suffixed `-m`.
 

@@ -7,7 +7,7 @@
 <meta name="description" content="Each thing that varies sits behind one interface: to add a backend, a policy or a feature, you usually write one class and register it.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -706,6 +706,28 @@
       </ol>
       <pre><code>--server-module '{"module_path": "...", "config": {...}}'</code></pre>
     </section>
+
+<section class="sec end" id="patterns-summary"><h2>Summary</h2>
+<ul>
+<li>Each thing that varies in LMCache MP sits behind one interface, so adding a storage backend, a policy or a server feature usually means writing one class and registering it. The pattern names are an interpretation; the code does not use them.</li>
+<li>Server features are <b>plugins</b>: <code>DiscoverableModule</code> subclasses found at startup, sorted by <code>module_dependencies</code>, and built by <code>create()</code>, which returns <code>None</code> when the feature is off. Deferred modules are built last, and close order is the reverse of build order.</li>
+<li>Every L2 backend implements one non-blocking contract with three distinct event fds. A <b>decorator</b> such as <code>SerdeL2AdapterWrapper</code> implements the same contract, so the controllers cannot tell a wrapped backend from a bare one.</li>
+<li>Each decision, from which L1 manager reserves a key to how KV is encoded in L2, is a swappable <b>strategy</b> behind its own interface, most selected by name in config.</li>
+<li>The <b>two-phase write</b> keeps half-written objects invisible: <code>reserve_write</code> stages a key under the writer's tag, and <code>finish_write</code> makes it ready. If the key is already resident, a second writer's staging object is discarded and it still gets <code>SUCCESS</code>.</li>
+<li>A new class inherits threading rules: listener callbacks run inside the L1 manager's lock and must not block, each L2 adapter is called by at least two threads, and only the loop thread changes its own adapter set, through queued ops.</li>
+<li>The patterns are uneven: registration takes several forms, eviction policies are an <code>if/elif</code> chain, <code>write_policy</code> has no command-line flag, and <code>HandlerType.NON_BLOCKING</code> is rejected by all three gRPC servers.</li>
+</ul>
+</section>
+
+<section class="sec end" id="patterns-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>Why must each L2 adapter return three distinct event fds instead of one?</summary><p>The controllers map each fd to an adapter, one fd each for store, lookup-and-lock and load. With shared fds they would misroute events. <a href="#patterns-adapter">Every backend speaks one non-blocking contract</a></p></details>
+<details class="q"><summary>An adapter is wrapped in <code>SerdeL2AdapterWrapper</code>. When the inner adapter signals its store fd, which thread wakes, and what does the controller see?</summary><p>The wrapper's own thread is waiting on the inner fd, not the controller. The wrapper releases its temp buffers, records the result and signals its own store fd; the controller then calls <code>pop_completed_store_tasks</code> and gets the result exactly as from a bare adapter. <a href="#patterns-adapter">Every backend speaks one non-blocking contract</a></p></details>
+<details class="q"><summary>Writers A and B stage key K under different tags. A calls <code>finish_write</code> first. What happens when B calls it?</summary><p>K is already resident, so B's staging object is discarded and freed. B still gets <code>SUCCESS</code>, because the data is in L1 either way. <a href="#patterns-twophase">Readers never see a half-written object</a></p></details>
+<details class="q"><summary>Why must a listener callback such as <code>StoreListener</code> not block?</summary><p>Listener callbacks run inside the L1 manager's lock. <code>StoreListener</code> only appends the key and signals an event fd, leaving the real work to the store controller's thread. <a href="#patterns-threads">A new class inherits these threading rules</a></p></details>
+<details class="q"><summary><code>BlendModule</code> needs to wrap the <code>STORE</code> handler. Why does it declare <code>LMCacheDrivenTransferModule</code> as a dependency?</summary><p>When two modules define the same RPC, the later one wins. Declaring the dependency makes the blend module build after the transfer module, so its <code>STORE</code> handler is the one that takes effect. <a href="#patterns-uneven">Where the patterns are uneven</a></p></details>
+<details class="q"><summary>You want to add both a new store policy and a new eviction policy. Which one forces you to edit existing code?</summary><p>The eviction policy: eviction policies are an <code>if/elif</code> chain, so a new one means editing the factory. A store policy only needs a <code>StorePolicy</code> subclass, a <code>register_store_policy</code> call that runs before the storage manager is built, and <code>--l2-store-policy</code>. <a href="#patterns-uneven">Where the patterns are uneven</a></p></details>
+</section>
 
   </div></div>
 

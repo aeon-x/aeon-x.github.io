@@ -7,7 +7,7 @@
 <meta name="description" content="SGLang&#x27;s own tiers and the LMCache path answer the same hooks: where they differ, what each refuses to run with, and the pattern any external cache can follow.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -144,6 +144,28 @@
         <li>HiCache with DP attention: no rule refuses it, but it was not checked further.</li>
       </ul>
     </section>
+
+<section class="sec end" id="sglang-choose-summary"><h2>Summary</h2>
+<ul>
+<li>HiCache is not a separate tree class: <code>--enable-hierarchical-cache</code> builds the usual <code>UnifiedRadixCache</code> and <code>init_hicache</code> attaches a cache controller, host pools and an optional storage backend. Each node then has a <b>host value</b> next to its device value.</li>
+<li>HiCache backs nodes up to host under <code>write_through</code> by default, loads back layer by layer so loading overlaps compute, and gives up on a slow prefetch at a deadline under the default <code>timeout</code> policy.</li>
+<li>The core difference is <b>who owns host memory</b>. HiCache&#8217;s host tier belongs to the SGLang process and is lost on restart; LMCache&#8217;s L1 belongs to a separate server that keeps running.</li>
+<li>With slow storage, a HiCache request proceeds with what arrived by the deadline, while an LMCache request waits in the queue until the server answers. An LMCache load is one retrieve that the forward stream waits for in full.</li>
+<li><code>--enable-lmcache</code> refuses a long list of features, including HiCache itself, speculative decoding, DP attention, prefill/decode disaggregation and unified memory. It also keeps the prefill shared-read barrier.</li>
+<li>Choose LMCache for a cache that outlives SGLang or is shared with vLLM; choose HiCache for <b>feature coverage</b>, prefetch deadlines and layer-overlapped loads.</li>
+<li>Both follow one pattern, a <b>template method</b>: the scheduler decides when, <code>BasePrefixCache</code> fixes the call points, and a radix-tree subclass decides how.</li>
+</ul>
+</section>
+
+<section class="sec end" id="sglang-choose-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>You restart SGLang. What cached KV is still there under HiCache, and under LMCache?</summary><p>HiCache&#8217;s host pool goes with the process; its L3 survives only if the backend persists. LMCache&#8217;s server, and its L1, are still running. <a href="#choose-compare">Where they differ</a></p></details>
+<details class="q"><summary>Storage is slow when R arrives. How does R&#8217;s wait differ between the two?</summary><p>Under HiCache, the prefetch stops at the policy&#8217;s deadline and R proceeds with what arrived. Under LMCache, R waits in the queue until the server answers. <a href="#choose-compare">Where they differ</a></p></details>
+<details class="q"><summary>Why can a HiCache load-back hide more of its cost than an LMCache load?</summary><p>HiCache copies layer by layer on its own stream, so loading layer N+1 overlaps computing layer N. LMCache sends one retrieve and the forward stream waits for all of it. <a href="#choose-compare">Where they differ</a></p></details>
+<details class="q"><summary>A deployment needs speculative decoding and also wants its cache shared with vLLM through LMCache. Can it have both?</summary><p>No. <code>--enable-lmcache</code> refuses speculative decoding, and HiCache and LMCache are mutually exclusive, so it must choose HiCache and accept host memory private to each instance and lost on restart. <a href="#choose-when">Choosing</a></p></details>
+<details class="q"><summary>Which SGLang fast path does turning on LMCache disable, and why?</summary><p>The prefill shared-read barrier is kept. Offload copies are ordered only behind the schedule stream, so the barrier cannot be skipped. <a href="#choose-support">--enable-lmcache refuses a long list of features</a></p></details>
+<details class="q"><summary>You are plugging in a new external cache as a radix-tree subclass. How do you make admission call <code>init_load_back</code>, and what must you do before allocating load pages?</summary><p>Report the external hit as <code>host_hit_length</code> from <code>match_prefix</code>. Lock before allocating, load into private pages, and publish them at <code>checkpoint</code>. <a href="#choose-pattern">The pattern</a></p></details>
+</section>
 
   </div></div>
 

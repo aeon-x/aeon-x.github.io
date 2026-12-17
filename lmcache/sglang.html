@@ -7,7 +7,7 @@
 <meta name="description" content="How SGLang finds, loads and saves KV cache through LMCache: no connector, one radix-tree subclass answering the hooks of SGLang&#x27;s own tiered cache. Overview of chapters 9 to 12 of LMCache explained.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -31,6 +31,7 @@
 <span class="chip"><b style="background:var(--c3)"></b>L2: disk, object stores, peers</span>
 </div>
 <p class="meta">Checked against SGLang <code>main</code> at <code>17e1daa</code> and LMCache <code>dev</code> at <code>4089b52</code>, 16 December 2026. Read from code, not run. Paths starting with <code>lmcache/</code> are in LMCache; all others are relative to SGLang's <code>python/sglang/srt/</code>.</p>
+<p><a class="btn" href="sglang-journey.html">Start reading →</a></p>
 </div>
 <figure class="scene" id="home-flow" aria-label="The life of one request in SGLang with LMCache" data-pace="3800">
 <div class="stage">
@@ -125,7 +126,7 @@
 </figure>
 </div></div>
 
-<div class="band" style="background:var(--panel)"><div class="wrap">
+<div class="band"><div class="wrap">
 <h2>Four chapters, in the order a request meets them</h2>
 <p>Chapter 9 follows one request end to end. Chapter 10 explains the SGLang side for a vLLM reader: processes, pools and the radix tree. Chapter 11 is the integration itself. Chapter 12 compares it with HiCache and names the pattern behind both. The LMCache server is the same one chapters 1 to 8 explain; these chapters link back there rather than repeat it.</p>
 <div class="toc" data-part="1"></div>

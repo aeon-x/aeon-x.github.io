@@ -7,7 +7,7 @@
 <meta name="description" content="One radix-tree subclass answers five HiCache hooks: lookup from token 0, loads agreed by every rank and ordered on the forward stream, stores of whole chunks from locked tree pages.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -199,6 +199,28 @@ python -m sglang.launch_server --model-path MODEL \
       </table>
       <p class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1621, :1294, :747, :1992</p>
     </section>
+
+<section class="sec end" id="sglang-integration-summary"><h2>Summary</h2>
+<ul>
+<li><code>--enable-lmcache</code> makes the tree factory build <code>LMCacheUnifiedRadixCache</code> before any other tree choice. At startup the connector registers SGLang&#8217;s KV tensors and learns the <b>chunk size</b>, rounded up so a chunk is always whole pages.</li>
+<li>The scheduler has no LMCache branch of its own: every LMCache action happens inside one of <b>five HiCache hooks</b>. <code>is_backuped</code> always returns True and <code>ready_to_load_host_cache</code> returns &#8722;1 to complete the fit.</li>
+<li>The lookup asks from token 0, with the GPU hit as a hint, and only the <b>lead rank</b> talks to the server. Until the load is sent, <code>match_prefix</code> reports the agreed hit beyond the GPU part as <code>host_hit_length</code>, which makes admission call <code>init_load_back</code>.</li>
+<li>A load pins its anchor node, allocates one slot per loaded token, agrees success across ranks and sends RETRIEVE on the forward stream. The loaded pages stay <b>private</b> until R&#8217;s checkpoint publishes them into the tree.</li>
+<li>Stores happen at tree checkpoints, not after every forward, and copy <b>whole chunks</b> from tree pages. The node stays locked until <code>check_hicache_events</code> collects the result; a failed store is retried at the next checkpoint.</li>
+<li>With tensor parallelism, every decision is a <b>MIN across ranks</b>, over the TP group and then the PP group. One rank&#8217;s failure is enough for all ranks to fall back together.</li>
+<li>Failures shrink the hit, usually to zero, and the request is prefilled from its GPU hit. Not confirmed: what is recomputed if a retrieve fails only after admission.</li>
+</ul>
+</section>
+
+<section class="sec end" id="sglang-integration-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>For R (1,100 tokens, 384 already on the GPU), what range does the lead rank send in LOOKUP?</summary><p>The key is cut to whole pages (1,088), then the end is floored to whole chunks, so LOOKUP asks for <code>[0, 1024)</code>: c0 to c3. The GPU hit of 384 goes along as <code>lmcache.hint.engine_computed_tokens</code>. <a href="#integration-lookup">The lookup asks from token 0</a></p></details>
+<details class="q"><summary>The lookup answers 768. What does RETRIEVE cover, and what happens to tokens 256 to 383?</summary><p>RETRIEVE starts at the chunk boundary below the GPU hit, 256, and runs to 768. Tokens 256 to 383 are already on the GPU, so they map to dummy page 0 (<code>skip_first_n_tokens</code>); only 384 to 767 get the 24 newly allocated pages. <a href="#integration-load">A load pins its anchor</a></p></details>
+<details class="q"><summary>Why can no other request match R&#8217;s loaded pages before R&#8217;s checkpoint, and what if another request inserts the same tokens first?</summary><p>The loaded pages are not in the tree until <code>_publish_external_loaded_prefix</code> hands them over at R&#8217;s checkpoint. If another request inserts the same tokens first, R&#8217;s copies are shadowed: the subclass counts them and frees them once the load has finished. <a href="#integration-load">A load pins its anchor</a></p></details>
+<details class="q"><summary>After R&#8217;s prefill, its checkpoint has <code>up_to</code> 1,100. Assuming every rank still holds those pages, what does the store send?</summary><p>The range is cut to pages (1,088) and then to whole chunks (1,024), and it starts where the lookup left off, at 768. So only c3, tokens 768 to 1,023, is stored; tokens 1,024 to 1,099 are never stored, because only full chunks are. <a href="#integration-store">A store copies whole chunks</a></p></details>
+<details class="q"><summary>Why does the node stay locked after STORE is sent, and how does vLLM solve the same problem?</summary><p>The store copies from the tree&#8217;s own pages, so the lock keeps them from being evicted until <code>check_hicache_events</code> sees the store finish. vLLM&#8217;s connector instead delays freeing blocks until they are saved. <a href="#integration-vllm">Compared with vLLM&#8217;s connector</a></p></details>
+<details class="q"><summary>With four TP ranks, one rank cannot allocate the slots for R&#8217;s load. What happens on the other three?</summary><p>The ranks reduce &#8220;allocation worked&#8221; with a MIN, so the answer is no everywhere. Every rank frees its slots, unpins and prefills R from its GPU hit, which keeps the ranks in step. <a href="#integration-tp">With tensor parallelism, every decision is a MIN</a></p></details>
+</section>
 
   </div></div>
 

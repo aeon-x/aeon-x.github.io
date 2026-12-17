@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SGLang's radix cache, for vLLM readers · LMCache explained</title>
-<meta name="description" content="Processes, the scheduler loop, a per-token slot table instead of block tables, and a tree that matches whole pages, splits where prompts part, and evicts unlocked leaves.">
+<title>How SGLang's radix cache works · LMCache explained</title>
+<meta name="description" content="How SGLang finds, shares, locks and evicts cached KV: a radix tree of token runs over a pool of per-token slots, worked through with one request, with hybrid models and the hooks LMCache uses.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -23,46 +23,186 @@
 <div class="ch-hero band"><div class="wrap">
     <div>
       <div class="kicker">Chapter 10</div>
-      <h1>SGLang's radix cache, for vLLM readers</h1>
-      <p class="lede">vLLM finds a cached prefix by hashing blocks. SGLang keeps a tree of token sequences instead, and every running request points into it. This chapter covers what a vLLM reader needs to follow the LMCache integration: where the scheduler runs, how KV slots are tracked, how the tree matches, inserts, locks and evicts, and which hooks an external cache can override.</p>
+      <h1>How SGLang's radix cache works</h1>
+      <p class="lede">Chapter 9 followed request R through SGLang and kept saying “the tree”. This chapter opens the tree up. By the end you should be able to take any prompt and work out how much of it SGLang already has on the GPU, what the tree looks like afterwards, and what is thrown away first when memory runs short.</p>
+      <div class="tldr"><b>TL;DR</b>
+        <ul>
+          <li>SGLang keeps cached KV in a <b>radix tree</b>. Each node holds a run of tokens and the KV slots for them, and a lookup walks down from the root comparing tokens.</li>
+          <li>KV lives in a pool of <b>per-token slots</b>. A request's row in <code>req_to_token</code> lists the slot of each of its tokens, and the tree stores the same slot numbers, so sharing a prefix copies numbers, not KV.</li>
+          <li>When a prompt parts from a node halfway through, the node is <b>split</b> so the shared half can be reused.</li>
+          <li>A running request <b>locks</b> its path to the root. Eviction removes only unlocked <b>leaves</b>, least recently used first, so a prefix never loses its beginning.</li>
+          <li>An external cache such as LMCache plugs in by subclassing the tree and answering a few <b>hooks</b>. The scheduler does not change.</li>
+        </ul>
+      </div>
       <nav class="onpage" aria-label="On this page"></nav>
     </div>
-    <figure class="scene" id="radix-hero" aria-label="Q's node is split by R's match, R inserts its own branch, and Q's branch is evicted" data-pace="3800">
-      <div class="stage">
-        <svg viewBox="0 0 460 290" role="img" aria-label="A radix tree. Q's 592-token node is split at 384 when R matches; R's branch is inserted under the shared node; later Q's unlocked branch is evicted.">
-          <rect class="bx" x="16" y="116" width="60" height="40" rx="8"/><text class="b" x="46" y="141" text-anchor="middle">root</text>
-          <path class="ln" d="M76 136H116"/>
-          <g data-show="1"><rect class="bx c1" x="116" y="116" width="300" height="40" rx="8"/><text x="130" y="141">Q · tokens 0 to 592</text></g>
-          <g data-show="2-"><rect class="bx c1" data-hi="3" x="116" y="116" width="124" height="40" rx="8"/><text x="130" y="141">0 to 384</text></g>
-          <path class="ln" data-show="2-4" d="M240 136H260V80H284"/>
-          <g data-show="2-4"><rect class="bx c1" x="284" y="60" width="160" height="40" rx="8"/><text x="298" y="85">Q · 384 to 592</text></g>
-          <path class="ln" data-show="4-" d="M240 136H260V192H284"/>
-          <g data-show="4-"><rect class="bx c1" data-hi="4-" x="284" y="172" width="160" height="40" rx="8"/><text x="298" y="197">R · 384 to 1,088</text></g>
-          <text class="sm" x="284" y="50" data-show="3-4">unlocked: evictable</text>
-          <text class="sm" x="284" y="228" data-show="4-">locked by R</text>
-          <text class="sm" x="116" y="176" data-show="3">locked by R</text>
-          <text x="16" y="272" data-show="1">The tree holds Q's prompt as one node.</text>
-          <text x="16" y="272" data-show="2">R shares 384 tokens: split the node there.</text>
-          <text x="16" y="272" data-show="3">R locks the path from root to its match.</text>
-          <text x="16" y="272" data-show="4">R's checkpoint inserts its own branch.</text>
-          <text x="16" y="272" data-show="5">Under pressure, Q's unlocked leaf goes first.</text>
-        </svg>
-      </div>
-      <ol class="caps">
-        <li>After Q finished, its page-aligned prompt is one node under the root.</li>
-        <li>R's match walks into Q's node and stops after 384 tokens, so the node is split into a shared parent and Q's remainder.</li>
-        <li>Admission locks R's match. The lock walks from the node to the root, so nothing on that path can be evicted.</li>
-        <li>After prefill, R's checkpoint inserts its tokens as a new branch, and R's lock moves to it.</li>
-        <li>When memory runs short, eviction takes unlocked leaves, least recently used first: Q's branch.</li>
-      </ol>
-    </figure>
   </div></div>
 
   <div class="band"><div class="wrap">
 
-    <section class="sec" id="radix-procs"><h2>One scheduler process per GPU holds the tree, the batch and the model</h2>
-      <p>The HTTP server, the engine and the <code>TokenizerManager</code> run in the main process. The scheduler and the <code>DetokenizerManager</code> are subprocesses, connected by ZMQ. There is one scheduler process per TP rank, and the model worker lives inside it: the scheduler calls the model directly. <span class="src">entrypoints/engine.py:270 · managers/scheduler.py:1412</span></p>
-      <p>So the radix tree, the batch and the forward pass share one Python thread per rank. Every rank runs the same scheduling decisions on its own tree, which is why the LMCache integration agrees on numbers with a MIN across ranks rather than trusting rank 0 alone (<a href="sglang-integration.html#integration-tp">Chapter 11</a>).</p>
+    <section class="sec" id="radix-why"><h2>The problem: finding the longest cached prefix</h2>
+      <p>The KV of a token depends only on that token and the tokens before it. So when two prompts start with the same tokens, their KV for those tokens is identical, and a request whose first <i>n</i> tokens were already computed by someone else can reuse that KV and compute only the rest. A prefix cache exists to answer one question, quickly, for every request that arrives: <b>how many leading tokens of this prompt do I already have KV for, and where is it?</b></p>
+      <p>You have seen vLLM's answer. Its prefix cache (APC) cuts a prompt into blocks of 16 tokens and gives each full block a hash of its own tokens and of the previous block's hash, so one hash stands for the whole prefix up to that block. A lookup hashes the prompt's blocks in order and probes a hash table until the first miss. The top half of <a class="fref" href="#radix-vs-hash">Figure 1</a> shows that chain. (This is background on vLLM; it is not read from this guide's pinned SGLang source.)</p>
+      <p>SGLang answers the same question with a tree. Every path from the root spells out a token sequence that some request has already computed, and each node stores a run of tokens together with the slots that hold their KV. A lookup starts at the root, follows the child whose tokens match the prompt, keeps comparing, and stops where the prompt and the tree part ways. The answer is how far it got. That is the bottom half of <a class="fref" href="#radix-vs-hash">Figure 1</a>.</p>
+      <figure class="fig narrow" id="radix-vs-hash">
+        <svg viewBox="0 0 480 232" role="img" aria-label="Top: vLLM's chain of block hashes, one per 16 tokens. Bottom: SGLang's tree with a root, one shared node for tokens 0 to 384, and two branches for Q and R.">
+          <text class="b" x="16" y="22">vLLM: one hash per 16-token block</text>
+          <g class="mono" text-anchor="middle">
+            <rect class="bx" x="16" y="34" width="56" height="30" rx="6"/><text x="44" y="54">h0</text>
+            <rect class="bx" x="88" y="34" width="56" height="30" rx="6"/><text x="116" y="54">h1</text>
+            <rect class="bx" x="160" y="34" width="56" height="30" rx="6"/><text x="188" y="54">h2</text>
+            <rect class="bx" x="232" y="34" width="56" height="30" rx="6"/><text x="260" y="54">h3</text>
+            <text x="320" y="54">…</text>
+          </g>
+          <g class="ln"><path d="M72 49H88"/><path d="M144 49H160"/><path d="M216 49H232"/><path d="M288 49H304"/></g>
+          <text class="sm" x="16" y="86">Each hash covers its block and every block before it.</text>
+          <text class="b" x="16" y="124">SGLang: one node per run of shared tokens</text>
+          <rect class="bx" x="16" y="160" width="52" height="30" rx="6"/><text class="sm" x="42" y="180" text-anchor="middle">root</text>
+          <path class="ln" d="M68 175H88"/>
+          <rect class="bx c1" x="88" y="160" width="112" height="30" rx="6"/><text x="100" y="180">0 to 384</text>
+          <path class="ln" d="M200 175H220V151H240"/><path class="ln" d="M220 175V199H240"/>
+          <rect class="bx c1" x="240" y="136" width="160" height="30" rx="6"/><text x="252" y="156">Q · 384 to 592</text>
+          <rect class="bx c2" x="240" y="184" width="160" height="30" rx="6"/><text x="252" y="204">R · 384 to 1,088</text>
+        </svg>
+        <figcaption>vLLM finds a prefix by looking up block hashes one at a time. SGLang walks a tree whose nodes hold runs of tokens of any length: the 384 tokens Q and R share are one node, and the tree branches only where the two prompts part.</figcaption>
+      </figure>
+      <p>Both designs find the same prefix. The tree differs in three ways that the rest of this chapter relies on:</p>
+      <ul>
+        <li>A run of shared tokens is <b>one node</b>, however long. The tree branches only where prompts really part.</li>
+        <li>The structure is <b>explicit</b>. A node's parent is the prefix its KV was computed from, so the tree knows which data it can drop without stranding anything else. That is why eviction takes leaves only (see <a href="#radix-evict">Keeping a match alive</a>).</li>
+        <li>The scheduler can <b>read the shape</b>. It can sort waiting requests by how much they match, or run requests on the same branch together (see <a href="#radix-policy">Who goes first</a>).</li>
+      </ul>
+      <p><b>The running example.</b> As in Chapter 9, Q is an earlier request that has finished, and its KV was kept in the tree. To keep the picture simple, assume the tree holds Q's first 592 tokens as a single node under the root. R is a 1,100-token prompt that shares Q's first 384 tokens. Pages are 16 tokens. This chapter follows R through every operation the tree has.</p>
+    </section>
+
+    <section class="sec" id="radix-pools"><h2>Where the KV lives: one slot per token</h2>
+      <p>Before the tree can point at KV, the KV needs an address. The simplest design gives each request one contiguous buffer, sized for the longest output it might produce. That wastes the space the request never uses, and two requests cannot share a prefix without copying it. vLLM fixes this with paging: the KV cache is cut into fixed-size blocks, and each request keeps a <i>block table</i> that lists its blocks in order.</p>
+      <p>SGLang goes one step finer. The KV pool is a large array of <b>slots</b>, one slot per token: in every layer, slot <i>s</i> holds one token's K and V, in <code>k_buffer[layer][s]</code> and <code>v_buffer[layer][s]</code>. Each request gets a row in a table called <code>req_to_token</code>, and entry <i>i</i> of that row is the slot of the request's token <i>i</i>. That row is the whole map from a request's tokens to its KV, and the attention kernels read it to find each token's K and V. <span class="src">mem_cache/memory_pool.py:494, :2568</span></p>
+      <p>Slots are still handed out a page at a time. The allocator keeps a free list of pages (16 slots each here), and a request that needs more slots fills its partly used last page before it takes a new one. So the page size decides how slots are allocated and, as the next section shows, where the tree may cut its keys. The row itself is per token. <span class="src">mem_cache/allocator/paged.py:133</span></p>
+      <p><b>Work it out for R.</b> 1,100 tokens need ⌈1,100 ÷ 16⌉ = 69 pages, and the last page holds 12 tokens with 4 slots free. R's row is filled from three sources, shown in <a class="fref" href="#radix-row">Figure 2</a>:</p>
+      <ul>
+        <li>entries 0 to 383 are copied from the tree: they point at Q's slots, which R now shares (24 pages);</li>
+        <li>entries 384 to 767 point at 24 new pages that LMCache fills (Chapter 9);</li>
+        <li>entries 768 to 1,099 point at 21 new pages for the 332 tokens R computes itself.</li>
+      </ul>
+      <p>That is 384 + 384 + 332 = 1,100 entries in 24 + 24 + 21 = 69 pages. <code>alloc_for_extend</code> does the first and third steps: it copies the tree's slots into the row, then allocates and writes slots for the new tokens. <span class="src">mem_cache/allocation.py:445</span></p>
+      <figure class="fig narrow" id="radix-row">
+        <svg viewBox="0 0 480 210" role="img" aria-label="R's row in req_to_token: 384 slots from the tree, 384 loaded slots and 332 new slots, each pointing into scattered pages of the KV pool.">
+          <text class="sm" x="16" y="30">R's row in req_to_token</text>
+          <rect class="fc1" x="16" y="40" width="148" height="26" rx="4"/><rect class="fc2" x="166" y="40" width="148" height="26"/><rect class="fink" x="316" y="40" width="148" height="26" rx="4"/>
+          <g class="sm" text-anchor="middle"><text x="90" y="82">tree: 384</text><text x="240" y="82">loaded: 384</text><text x="390" y="82">computed: 332</text></g>
+          <text class="sm" x="16" y="128">KV pool pages, every layer</text>
+          <g class="fmute"><rect x="16" y="140" width="24" height="20" rx="3"/><rect x="44" y="140" width="24" height="20" rx="3"/><rect x="100" y="140" width="24" height="20" rx="3"/><rect x="156" y="140" width="24" height="20" rx="3"/><rect x="240" y="140" width="24" height="20" rx="3"/><rect x="296" y="140" width="24" height="20" rx="3"/><rect x="380" y="140" width="24" height="20" rx="3"/><rect x="436" y="140" width="24" height="20" rx="3"/></g>
+          <g class="fc1"><rect x="72" y="140" width="24" height="20" rx="3"/><rect x="128" y="140" width="24" height="20" rx="3"/><rect x="212" y="140" width="24" height="20" rx="3"/></g>
+          <g class="fc2"><rect x="184" y="140" width="24" height="20" rx="3"/><rect x="268" y="140" width="24" height="20" rx="3"/><rect x="352" y="140" width="24" height="20" rx="3"/></g>
+          <g class="fink"><rect x="324" y="140" width="24" height="20" rx="3"/><rect x="408" y="140" width="24" height="20" rx="3"/></g>
+          <g class="ln soft"><path d="M90 88L84 136"/><path d="M240 88L280 136"/><path d="M390 88L420 136"/></g>
+          <text class="sm" x="16" y="190">Slots are not contiguous: the row is the only map.</text>
+        </svg>
+        <figcaption>R's row after its load and prefill. The three colours are the three sources listed above; the pages they point at can sit anywhere in the pool.</figcaption>
+      </figure>
+      <p>This is why sharing a prefix costs almost nothing in SGLang. To give R the 384 tokens Q computed, SGLang writes 384 slot numbers into R's row, and no KV moves. The tree stores exactly these numbers: a node's value is the list of slots for its tokens.</p>
+      <div class="callout new"><b>Coming from vLLM</b>
+        <p>A vLLM block table has one entry per 16 tokens; an SGLang row has one entry per token. In both, the page is the unit of allocation. When LMCache moves KV, the SGLang integration still hands the server page numbers taken from this row, as Chapter 9 showed for R.</p>
+      </div>
+      <p>For reference, the four pieces in the code:</p>
+      <table>
+        <tr><th>Piece</th><th>What it holds</th><th>Source</th></tr>
+        <tr><td><code>ReqToTokenPool</code></td><td><code>req_to_token</code>, int32, <code>[rows+1, row_width]</code>. Row 0 is padding for CUDA-graph batches.</td><td><span class="src">mem_cache/memory_pool.py:494, :533</span></td></tr>
+        <tr><td><code>MHATokenToKVPool</code></td><td>One K and one V tensor per layer, <code>[slots+page_size, heads, head_dim]</code>. The extra page absorbs padded writes.</td><td><span class="src">mem_cache/memory_pool.py:2568, :2966</span></td></tr>
+        <tr><td><code>PagedTokenToKVPoolAllocator</code></td><td>A free list of pages. A partial last page is filled before a new page is taken.</td><td><span class="src">mem_cache/allocator/paged.py:133</span></td></tr>
+        <tr><td><code>alloc_for_extend</code></td><td>Copies the tree's prefix slots into the row, then allocates slots for the new tokens.</td><td><span class="src">mem_cache/allocation.py:445</span></td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="radix-match"><h2>Looking up a prompt: walk, compare, split</h2>
+      <p>A node holds a <b>key</b> (its run of token IDs), a <b>value</b> (the slot of each of those tokens), and links to its parent and children. Children are indexed by their first page of tokens, so at each node the walk picks the next child with one dictionary lookup instead of trying every child. <span class="src">mem_cache/radix_cache.py:281, :741</span></p>
+      <p>A key also carries an <code>extra_key</code>, such as a LoRA adapter, and a <code>cache_salt</code>. Prompts with the same tokens but different extra keys never share nodes, because KV computed under one adapter is wrong under another. <span class="src">mem_cache/radix_cache.py:70, :450</span></p>
+      <p>Now R arrives. Its lookup takes four steps:</p>
+      <ol class="flow">
+        <li><p><b>Cap.</b> A match covers at most the prompt length minus one, so R's is capped at 1,099. At least one prompt token must go through the model, because the logits of the last prompt token produce the first output token. <span class="src">managers/req.py:1235</span></p></li>
+        <li><p><b>Cut to pages.</b> The key is cut down to whole pages: 1,099 becomes 1,088, which is 68 pages. The tree stores only whole pages, because a partly filled last page still belongs to the request writing into it. <span class="src">mem_cache/radix_cache.py:204, :627</span></p></li>
+        <li><p><b>Walk.</b> R's first page matches the first page of Q's node, so the walk enters that node and compares page by page. Pages 0 to 23 match. Page 24 does not, because R and Q part at token 384. <span class="src">mem_cache/radix_cache.py:741</span></p></li>
+        <li><p><b>Split.</b> The match ended inside Q's node, so the node is split in two: a new parent with tokens 0 to 384, and Q's remainder, 384 to 592, as its only child. No KV is copied; the slot list is just cut in two. The match returns 384 tokens and the new parent as <code>last_node</code>. <span class="src">mem_cache/radix_cache.py:767</span></p></li>
+      </ol>
+      <p>Steps 1 and 2 of <a class="fref" href="#radix-hero">Figure 3</a> show the tree before and after. The split looks like extra work, but it is what makes a partial match reusable: from now on, a match that covers Q's first 384 tokens ends exactly on a node boundary, and R's own tokens can hang off that node next to Q's.</p>
+      <figure class="scene narrow" id="radix-hero" aria-label="Q's node is split by R's match, R inserts its own branch, and Q's branch is evicted" data-pace="3800">
+        <div class="stage">
+          <svg viewBox="0 0 460 290" role="img" aria-label="A radix tree. Q's 592-token node is split at 384 when R matches; R's branch is inserted under the shared node; later Q's unlocked branch is evicted.">
+            <rect class="bx" x="16" y="116" width="60" height="40" rx="8"/><text class="b" x="46" y="141" text-anchor="middle">root</text>
+            <path class="ln" d="M76 136H116"/>
+            <g data-show="1"><rect class="bx c1" x="116" y="116" width="300" height="40" rx="8"/><text x="130" y="141">Q · tokens 0 to 592</text></g>
+            <g data-show="2-"><rect class="bx c1" data-hi="3" x="116" y="116" width="124" height="40" rx="8"/><text x="130" y="141">0 to 384</text></g>
+            <path class="ln" data-show="2-4" d="M240 136H260V80H284"/>
+            <g data-show="2-4"><rect class="bx c1" x="284" y="60" width="160" height="40" rx="8"/><text x="298" y="85">Q · 384 to 592</text></g>
+            <path class="ln" data-show="4-" d="M240 136H260V192H284"/>
+            <g data-show="4-"><rect class="bx c2" data-hi="4-" x="284" y="172" width="160" height="40" rx="8"/><text x="298" y="197">R · 384 to 1,088</text></g>
+            <text class="sm" x="284" y="50" data-show="3-4">unlocked: evictable</text>
+            <text class="sm" x="284" y="228" data-show="4-">locked by R</text>
+            <text class="sm" x="116" y="176" data-show="3">locked by R</text>
+            <text x="16" y="272" data-show="1">The tree holds Q's tokens as one node.</text>
+            <text x="16" y="272" data-show="2">R shares 384 tokens: split the node there.</text>
+            <text x="16" y="272" data-show="3">R locks the path from root to its match.</text>
+            <text x="16" y="272" data-show="4">R's checkpoint inserts its own branch.</text>
+            <text x="16" y="272" data-show="5">Under pressure, Q's unlocked leaf goes first.</text>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li>Before R arrives, Q's first 592 tokens are one node under the root.</li>
+          <li>R's match walks into Q's node and stops after 384 tokens, so the node is split into a shared parent and Q's remainder.</li>
+          <li>Admission locks R's match. The lock walks from the node to the root, so nothing on that path can be evicted.</li>
+          <li>After prefill, R's checkpoint inserts its tokens as a new branch, and R's lock moves to it.</li>
+          <li>When memory runs short, eviction takes unlocked leaves, least recently used first: Q's branch.</li>
+        </ol>
+        <figcaption>The life of Q's node while R arrives, runs and finishes. Steps 3 to 5 are explained in the next two sections.</figcaption>
+      </figure>
+      <p>R keeps two things from the match: <code>prefix_len</code> (384) and <code>last_node</code>. A lower tier can add a third, <code>host_hit_length</code>: tokens it holds beyond the GPU match. With LMCache, that is the 384 tokens it will load. The match result adds the GPU match and the host hit together, and the longest-prefix scheduling policy sorts by that sum, so an LMCache hit raises a request's priority just as a GPU hit does. <span class="src">mem_cache/common.py:217, :260</span></p>
+    </section>
+
+    <section class="sec" id="radix-evict"><h2>Keeping a match alive: locks and eviction</h2>
+      <p>Between R's match and the moment its batch runs, other requests allocate memory, and allocating can evict. If R's 384 tokens were evicted in that window, R would read slots that now hold someone else's KV. So a request <b>locks</b> its match as soon as it is admitted.</p>
+      <p>The lock is a counter on each node, <code>lock_ref</code>. <code>inc_lock_ref(node)</code> adds one to the node and to every ancestor up to the root. It must lock the whole path because a node's KV is useless without the KV before it: the KV of tokens 384 to 592 was computed by attending to tokens 0 to 383. Whenever a counter goes from 0 to 1, that node's tokens move from the tree's evictable total to its protected total, and <code>dec_lock_ref</code> does the reverse. <span class="src">mem_cache/radix_cache.py:672, :687</span></p>
+      <p>For R, the path has one node, the new 0-to-384 parent. Locking it lowers the evictable total by 384 tokens and raises the protected total by 384. That is step 3 of <a class="fref" href="#radix-hero">Figure 3</a>.</p>
+      <p><b>Eviction</b> runs when the allocator is short of free slots. It asks the tree to free some number of tokens, and the tree: <span class="src">mem_cache/radix_cache.py:642</span></p>
+      <ol class="flow">
+        <li><p>collects the <b>evictable leaves</b>: nodes with no children and a lock count of 0;</p></li>
+        <li><p>puts them in a heap ordered by the eviction policy. The default, <code>--radix-eviction-policy lru</code>, orders by each node's last access time. <span class="src">mem_cache/evict_policy.py:17 · arg_groups/fields/memory.py:25</span></p></li>
+        <li><p>pops the least recently used leaf, returns its slots to the allocator, and deletes the node;</p></li>
+        <li><p>if that leaves the parent childless and unlocked, pushes the parent onto the heap, and repeats until enough tokens are freed.</p></li>
+      </ol>
+      <p>Why leaves only? Deleting an inner node would strand every longer prefix below it: those tokens would still be in memory, but no walk could reach them, because a walk must pass through the inner node first. Taking leaves first drops the most specific, least shared data, and keeps common prefixes, such as a system prompt, alive as long as anything below them is in use.</p>
+      <p>Step 5 of <a class="fref" href="#radix-hero">Figure 3</a>: Q has finished, so nothing locks its branch (384 to 592), while R's branch is locked as long as R runs. When memory runs short, Q's branch is the only evictable leaf, so it goes. Even after R finishes, LRU would still choose Q's branch first. R's match touched Q's node just before splitting it, so Q's remainder carries the time R arrived, but R's own branch was touched again at R's later checkpoints. <span class="src">mem_cache/radix_cache.py:750</span></p>
+      <p>Other policies change only the heap's order. For example, <code>lfu</code> orders by hit count first, then by access time. <span class="src">mem_cache/evict_policy.py:22</span></p>
+      <div class="callout"><b>Why LMCache locks before it allocates</b>
+        <p>Allocating R's 24 load pages can trigger eviction. If R's 384-token match were unlocked at that moment, eviction could take it, and R would build on KV that is gone. So the LMCache subclass locks its anchor node first (<a href="sglang-journey.html#journey-load">Chapter 9</a>).</p>
+      </div>
+    </section>
+
+    <section class="sec" id="radix-checkpoint"><h2>Giving KV back to the tree: checkpoint and release</h2>
+      <p>After prefill, R's KV for tokens 384 to 1,099 sits in slots that only R's row knows about. For the next request to reuse them, they must enter the tree. That is what <code>checkpoint(req, up_to)</code> does: it inserts the request's tokens up to position <code>up_to</code>. Older SGLang had two functions, <code>cache_unfinished_req</code> and <code>cache_finished_req</code>; at this commit, one <code>checkpoint</code> does the inserting and <code>release_kv_cache</code> ends a request. <span class="src">mem_cache/base_prefix_cache.py:594 · mem_cache/radix_cache.py:594 · mem_cache/common.py:443</span></p>
+      <p>Follow R's checkpoint right after prefill, with <code>up_to</code> = 1,100:</p>
+      <ol class="flow">
+        <li><p><b>Cut to pages.</b> 1,100 becomes 1,088.</p></li>
+        <li><p><b>Insert.</b> The insert walks the same path a match would. Tokens 0 to 383 are already in the tree, and R's row already points at the tree's slots for them. Tokens 384 to 1,087 are new, so they become a new 704-token leaf (44 pages) under the 0-to-384 node: step 4 of <a class="fref" href="#radix-hero">Figure 3</a>.</p></li>
+        <li><p><b>Free duplicates.</b> If the tree already had some of the inserted pages, the request's own slots for them are freed. That happens when two requests computed the same tokens at once, for example in one batch: whichever inserts second finds the tokens there, and its copies are freed. R has none. <span class="src">mem_cache/radix_cache.py:587</span></p></li>
+        <li><p><b>Rewrite and protect.</b> R's row is rewritten to point at the tree's slots, and <code>cache_protected_len</code> becomes 1,088: the tree now owns R's first 1,088 slots. The last 12 tokens sit on a partial page, so they stay R's own. <span class="src">mem_cache/radix_cache.py:621, :629</span></p></li>
+        <li><p><b>Move the lock.</b> R unlocks its old node and locks the new leaf. The new leaf's path runs through the 0-to-384 node, so that node stays locked. <span class="src">mem_cache/radix_cache.py:631</span></p></li>
+      </ol>
+      <p>Checkpoint runs at three points in a request's life:</p>
+      <table>
+        <tr><th>Called when</th><th><code>up_to</code></th><th>Source</th></tr>
+        <tr><td>Between the chunks of a chunked prefill</td><td>The end of the chunk</td><td><span class="src">managers/scheduler.py:4889 · mem_cache/common.py:286</span></td></tr>
+        <tr><td>After a prefill that did not finish the request</td><td>The end of the extend: R's 1,100</td><td><span class="src">managers/scheduler_components/batch_result_processor.py:583</span></td></tr>
+        <tr><td>When the request finishes, inside <code>release_kv_cache</code></td><td>All the KV it owns: R's 1,150</td><td><span class="src">mem_cache/common.py:484</span></td></tr>
+      </table>
+      <p>R then decodes 50 output tokens, so it finishes with 1,100 + 50 = 1,150 tokens of KV. Release checkpoints all of them. 1,150 cut to pages is 1,136, so the tree gains 48 more tokens (3 pages) below R's branch. The insert splits the branch at the end of the prompt on purpose, so that eviction can drop the output without the prompt. Release then frees the slots of the last 14 tokens, which the tree did not take, unlocks R's node and returns the row. R's whole branch is now evictable. <span class="src">mem_cache/radix_cache.py:570 · mem_cache/common.py:443</span></p>
+      <p>Every one of these calls is also a point where LMCache stores KV (<a href="sglang-integration.html#integration-store">Chapter 11</a>).</p>
+    </section>
+
+    <section class="sec" id="radix-procs"><h2>Who runs the tree: one scheduler process per GPU</h2>
+      <p>The tree is not a shared service. The HTTP server, the engine and the <code>TokenizerManager</code> run in the main process. The scheduler and the <code>DetokenizerManager</code> are subprocesses, connected by ZMQ. There is one scheduler process per tensor-parallel (TP) rank, and the model worker lives inside it, so the scheduler calls the model directly. <span class="src">entrypoints/engine.py:270 · managers/scheduler.py:1412</span></p>
+      <p>That has two consequences. First, the tree, the batch and the forward pass share one Python thread per rank, so tree operations never race each other; the “locks” of the previous sections protect against eviction, not against threads. Second, every rank keeps its own tree and makes the same decisions on it. Where ranks could disagree, for example on how much LMCache holds, the integration takes the minimum across ranks rather than trusting rank 0 (<a href="sglang-integration.html#integration-tp">Chapter 11</a>).</p>
+      <p><a class="fref" href="#radix-loop">Figure 4</a> shows one scheduler step and where each tree operation from this chapter happens in it.</p>
       <figure class="scene narrow" id="radix-loop" aria-label="One scheduler step and where the LMCache hooks fire" data-pace="3600">
         <div class="stage">
           <svg viewBox="0 0 480 300" role="img" aria-label="Five stages of a scheduler step stacked top to bottom, each with the LMCache work that happens in it.">
@@ -81,84 +221,32 @@
           </svg>
         </div>
         <ol class="caps">
-          <li>New requests are received; TP rank 0 receives and broadcasts. Each is matched and, with LMCache on, gets a LOOKUP before it joins the waiting queue. <span class="src">managers/scheduler.py:2633 · :4588</span></li>
-          <li>Before choosing a batch, the scheduler polls tier events. For LMCache, these are finished retrieves and stores. <span class="src">managers/scheduler.py:5016</span></li>
-          <li>The prefill builder walks the waiting queue: a request whose lookup is pending is skipped; a hit gets its load started here. <span class="src">managers/scheduler.py:5335 · managers/scheduler_components/prefill_admission.py:1277</span></li>
+          <li>New requests arrive; TP rank 0 receives them and broadcasts. Each is matched against the tree and, with LMCache on, gets a LOOKUP before it joins the waiting queue. <span class="src">managers/scheduler.py:2633 · :4588</span></li>
+          <li>Before choosing a batch, the scheduler polls tier events. For LMCache these are finished retrieves and stores. <span class="src">managers/scheduler.py:5016</span></li>
+          <li>The prefill builder walks the waiting queue. A request whose lookup is pending is skipped; a hit is locked and its load started here. <span class="src">managers/scheduler.py:5335 · managers/scheduler_components/prefill_admission.py:1277</span></li>
           <li>The batch runs on the forward stream. With the overlap loop, the CPU prepares step N+1 while the GPU runs step N. <span class="src">managers/scheduler.py:6213 · :2493</span></li>
-          <li>Results come back: unfinished requests are checkpointed into the tree, finished ones released. <span class="src">managers/scheduler_components/batch_result_processor.py:576</span></li>
+          <li>Results come back: unfinished requests are checkpointed into the tree, and finished ones are released. <span class="src">managers/scheduler_components/batch_result_processor.py:576</span></li>
         </ol>
+        <figcaption>One scheduler step. The left column is the scheduler's own work; the right column is what LMCache does in each stage.</figcaption>
       </figure>
-      <p>The overlap loop is the default whenever pipeline parallelism is off. It is not a second thread: one thread launches batch N, then processes batch N−1's result, using separate schedule and forward CUDA streams. <span class="src">managers/scheduler.py:2493 · :1985</span></p>
+      <p>The overlap loop is the default whenever pipeline parallelism is off. It is not a second thread: one thread launches batch N, then processes batch N−1's results while the GPU runs, using separate CUDA streams for scheduling and for the forward pass. <span class="src">managers/scheduler.py:2493 · :1985</span></p>
     </section>
 
-    <section class="sec" id="radix-pools"><h2>Two tables replace vLLM's block table: one row per request, one slot per token</h2>
-      <p>vLLM gives each request a block table: one entry per block. SGLang gives each request a row in <code>req_to_token</code> that holds the KV slot of every single token. The slot indexes a per-layer K and V buffer. Page size constrains only how slots are handed out and how tree keys are cut.</p>
-      <table>
-        <tr><th>Piece</th><th>What it holds</th><th>Source</th></tr>
-        <tr><td><code>ReqToTokenPool</code></td><td><code>req_to_token</code>, int32, <code>[rows+1, row_width]</code>. Row 0 is padding for CUDA-graph batches.</td><td><span class="src">mem_cache/memory_pool.py:494, :533</span></td></tr>
-        <tr><td><code>MHATokenToKVPool</code></td><td>One K and one V tensor per layer, <code>[slots+page_size, heads, head_dim]</code> in NHD layout. The extra page absorbs padded writes.</td><td><span class="src">mem_cache/memory_pool.py:2568, :2966</span></td></tr>
-        <tr><td><code>PagedTokenToKVPoolAllocator</code></td><td>A free list of pages. A request's partial last page is filled before a new page is taken.</td><td><span class="src">mem_cache/allocator/paged.py:133</span></td></tr>
-        <tr><td><code>alloc_for_extend</code></td><td>Copies the tree's prefix slots into the request's row, then allocates and writes slots for the new tokens.</td><td><span class="src">mem_cache/allocation.py:445</span></td></tr>
-      </table>
-      <figure class="fig narrow">
-        <svg viewBox="0 0 480 210" role="img" aria-label="R's row in req_to_token: 384 slots from the tree, 384 loaded slots and 332 new slots, each pointing into scattered pages of the KV pool.">
-          <text class="sm" x="16" y="30">R's row in req_to_token</text>
-          <rect class="fc1" x="16" y="40" width="148" height="26" rx="4"/><rect class="fc2" x="166" y="40" width="148" height="26"/><rect class="fink" x="316" y="40" width="148" height="26" rx="4"/>
-          <g class="sm" text-anchor="middle"><text x="90" y="82">tree: 384</text><text x="240" y="82">loaded: 384</text><text x="390" y="82">new: 332</text></g>
-          <text class="sm" x="16" y="128">KV pool pages, every layer</text>
-          <g class="fmute"><rect x="16" y="140" width="24" height="20" rx="3"/><rect x="44" y="140" width="24" height="20" rx="3"/><rect x="100" y="140" width="24" height="20" rx="3"/><rect x="156" y="140" width="24" height="20" rx="3"/><rect x="240" y="140" width="24" height="20" rx="3"/><rect x="296" y="140" width="24" height="20" rx="3"/><rect x="380" y="140" width="24" height="20" rx="3"/><rect x="436" y="140" width="24" height="20" rx="3"/></g>
-          <g class="fc1"><rect x="72" y="140" width="24" height="20" rx="3"/><rect x="128" y="140" width="24" height="20" rx="3"/><rect x="212" y="140" width="24" height="20" rx="3"/></g>
-          <g class="fc2"><rect x="184" y="140" width="24" height="20" rx="3"/><rect x="268" y="140" width="24" height="20" rx="3"/><rect x="352" y="140" width="24" height="20" rx="3"/></g>
-          <g class="fink"><rect x="324" y="140" width="24" height="20" rx="3"/><rect x="408" y="140" width="24" height="20" rx="3"/></g>
-          <g class="ln soft"><path d="M90 88L84 136"/><path d="M240 88L280 136"/><path d="M390 88L420 136"/></g>
-          <text class="sm" x="16" y="190">Slots are not contiguous: the row is the only map.</text>
-        </svg>
-        <figcaption>R's row after its load and prefill. Each colour is one source; the pages it points at sit anywhere in the pool.</figcaption>
-      </figure>
+    <section class="sec" id="radix-policy"><h2>Who goes first: ordering the waiting queue</h2>
+      <p>The tree also helps decide which request runs next. <code>--schedule-policy</code> defaults to <code>fcfs</code>, first come, first served. <span class="src">arg_groups/fields/schedule.py:117</span></p>
+      <p>With <code>lpm</code> (longest prefix match), waiting requests are sorted by matched length, longest first. A request that matches more needs less compute, and running it while its prefix is still in the tree keeps that prefix from being evicted and recomputed later. Sorting needs a fresh match for every waiting request, so when more than 128 requests are waiting, <code>lpm</code> falls back to first come, first served to bound that work. <span class="src">managers/schedule_policies/planner.py:66, :392</span></p>
+      <p><code>lpm</code> also avoids computing the same prefix twice in one batch. A request with at most 32 cached tokens that shares at least 32 tokens with a request ahead of it is pushed back. The request ahead computes the shared tokens and checkpoints them into the tree, and the one behind finds them there on a later pass. <span class="src">managers/schedule_policies/planner.py:54, :60</span></p>
+      <p><code>dfs-weight</code> orders the queue by a depth-first walk of the tree, weighting each branch by how many waiting requests matched into it, so requests on the same branch run next to each other. <span class="src">mem_cache/base_prefix_cache.py:446</span></p>
     </section>
 
-    <section class="sec" id="radix-match"><h2>The tree matches whole pages, and splits a node where two prompts part</h2>
-      <p>A tree key is a <code>RadixKey</code>: token IDs plus an <code>extra_key</code> (LoRA or namespace) and a <code>cache_salt</code>. Keys are cut to whole pages, and a node's children are indexed by their first page of tokens. <span class="src">mem_cache/radix_cache.py:70, :204</span></p>
-      <ol class="flow">
-        <li><p><b>Cap.</b> The match is at most the prompt length minus one, so at least one token is computed and its logits exist. R: 1,099, cut to 1,088. <span class="src">managers/req.py:1235</span></p></li>
-        <li><p><b>Walk.</b> From the root, follow the child whose first page matches, and compare page by page. <span class="src">mem_cache/radix_cache.py:450</span></p></li>
-        <li><p><b>Split.</b> If the match ends inside a node, split it there: R's match ends 384 tokens into Q's node, so a new 384-token parent is made. <span class="src">mem_cache/radix_cache.py:767</span></p></li>
-        <li><p><b>Adopt.</b> The request takes <code>prefix_len</code> and <code>last_node</code> from the result, plus any <code>host_hit_length</code> a lower tier reports. <span class="src">mem_cache/common.py:217, :260</span></p></li>
-      </ol>
-      <p>The match result counts both: <code>num_matched_prefix_tokens</code> is the GPU match plus the host hit. The longest-prefix scheduling policy sorts by it, so an LMCache hit raises a request's priority just as a GPU hit does. <span class="src">mem_cache/common.py:260</span></p>
-    </section>
-
-    <section class="sec" id="radix-checkpoint"><h2><code>checkpoint()</code> moves a request's KV into the tree; release frees what the tree did not take</h2>
-      <p>Older SGLang code had <code>cache_finished_req</code> and <code>cache_unfinished_req</code>. At this commit both are gone: one <code>checkpoint(req, up_to)</code> inserts KV, and <code>release_kv_cache</code> ends a request. <span class="src">mem_cache/base_prefix_cache.py:594 · mem_cache/common.py:443</span></p>
-      <ol class="flow">
-        <li><p><b>Insert</b> the page-aligned prefix up to <code>up_to</code>. Where the tree already has a page, the request's duplicate slot is freed. <span class="src">mem_cache/radix_cache.py:594, :514</span></p></li>
-        <li><p><b>Rewrite</b> the request's row to point at the tree's slots. <span class="src">mem_cache/radix_cache.py:614</span></p></li>
-        <li><p><b>Protect</b>: the tree-owned part grows to the inserted length. A partial last page stays the request's own. <span class="src">mem_cache/radix_cache.py:626</span></p></li>
-        <li><p><b>Move the lock</b> to the new last node. <span class="src">mem_cache/radix_cache.py:631</span></p></li>
-      </ol>
-      <table>
-        <tr><th>Called when</th><th><code>up_to</code></th><th>Source</th></tr>
-        <tr><td>Between chunks of a chunked prefill</td><td>The end of the chunk</td><td><span class="src">managers/scheduler.py:4889 · mem_cache/common.py:286</span></td></tr>
-        <tr><td>After a prefill that did not finish the request</td><td>The end of the extend: R's 1,100</td><td><span class="src">managers/scheduler_components/batch_result_processor.py:583</span></td></tr>
-        <tr><td>When the request finishes, inside <code>release_kv_cache</code></td><td>All KV it owns: R's 1,150</td><td><span class="src">mem_cache/common.py:484</span></td></tr>
-      </table>
-      <p>After the final checkpoint, release frees the slots the tree did not take, unlocks the node and returns the row. Every one of these calls is also an LMCache store point (<a href="sglang-integration.html#integration-store">Chapter 11</a>). <span class="src">mem_cache/common.py:443</span></p>
-    </section>
-
-    <section class="sec" id="radix-evict"><h2>Locks protect whole paths; eviction takes unlocked leaves, least recently used first</h2>
-      <p><code>inc_lock_ref</code> walks from a node to the root and adds one to each node's lock count. When a count goes from 0 to 1, that node's tokens move from the evictable total to the protected total; <code>dec_lock_ref</code> does the reverse. <span class="src">mem_cache/radix_cache.py:672, :687</span></p>
-      <p>Eviction keeps a heap of leaves that are unlocked and have no live children, ordered by the eviction policy. The default, <code>--radix-eviction-policy lru</code>, orders by last access time. When a leaf goes, its parent may become a leaf and join the heap. The allocator calls eviction when it runs short. <span class="src">mem_cache/radix_cache.py:642 · mem_cache/evict_policy.py:17 · arg_groups/fields/memory.py:25</span></p>
-      <div class="callout"><b>Why LMCache locks before it allocates</b>
-        <p>Allocating R's 24 load pages can trigger eviction. If R's 384-token match were unlocked at that moment, eviction could take it. So the LMCache subclass locks its anchor node first (<a href="sglang-journey.html#journey-load">Chapter 9</a>).</p>
-      </div>
-    </section>
-
-    <section class="sec" id="radix-policy"><h2>The waiting queue is first come, first served by default</h2>
-      <p><code>--schedule-policy</code> defaults to <code>fcfs</code>. With <code>lpm</code>, requests are sorted by matched prefix length, falling back to FCFS when more than 128 are waiting, and a request sharing at least 32 tokens with one ahead of it is pushed back so the two do not compute the same prefix in one batch. <code>dfs-weight</code> orders by the tree's shape. <span class="src">arg_groups/fields/schedule.py:117 · managers/schedule_policies/planner.py:60, :392</span></p>
-    </section>
-
-    <section class="sec" id="radix-hybrid"><h2>One tree, several components: full KV, sliding-window KV and Mamba state</h2>
-      <p>The default tree is <code>UnifiedRadixCache</code>. Each node carries one record per component: <code>FULL</code> for full-attention KV, <code>SWA</code> for sliding-window KV, <code>MAMBA</code> for recurrent state, and <code>C128</code> for an NPU-only sidecar. A record whose value is <code>None</code> is a tombstone: the data was evicted but the node stays, because a longer path still needs it. <span class="src">mem_cache/registry.py:154 · mem_cache/unified_cache/component_type.py:96 · mem_cache/unified_cache/components/README.md:70</span></p>
+    <section class="sec" id="radix-hybrid"><h2>When a model has more than one kind of state</h2>
+      <p>Everything so far assumed every layer is full attention. To continue from token <i>n</i>, such a layer needs the KV of every token before <i>n</i>, so a matched prefix is valid wherever it ends. Two other kinds of layer break that assumption:</p>
+      <ul>
+        <li><b>Sliding-window attention (SWA)</b> layers attend only to the last <i>W</i> tokens. To continue from token <i>n</i> they need the KV of tokens <i>n</i>−<i>W</i> to <i>n</i>−1, not the whole prefix. Older SWA KV can be dropped while the full-attention KV for the same tokens is kept.</li>
+        <li><b>Mamba</b> (state-space) layers keep no per-token KV at all. They carry one fixed-size state that summarises everything read so far, so you can continue from token <i>n</i> only if the state at exactly <i>n</i> was saved.</li>
+      </ul>
+      <p>So SGLang's default tree, <code>UnifiedRadixCache</code>, keeps one record per <b>component</b> in each node: <code>FULL</code> for full-attention KV, <code>SWA</code> for sliding-window KV, <code>MAMBA</code> for recurrent state, and <code>C128</code> for an NPU-only sidecar. A record whose value is <code>None</code> is a <b>tombstone</b>: that component's data was evicted, but the node stays because other components, or longer paths, still need it. <span class="src">mem_cache/registry.py:154 · mem_cache/unified_cache/component_type.py:96 · mem_cache/unified_cache/components/README.md:70</span></p>
+      <p>A match can now end only at a node that every component accepts. <code>FULL</code> accepts any node. <code>SWA</code> accepts a node once the tokens since its last tombstone cover a full window. <code>MAMBA</code> accepts only nodes that hold a saved state. <a class="fref" href="#radix-hybrid-scene">Figure 5</a> walks a four-node path where these rules disagree.</p>
       <figure class="scene narrow" id="radix-hybrid-scene" aria-label="Where a match can stop in a hybrid model" data-pace="3800">
         <div class="stage">
           <svg viewBox="0 0 480 250" role="img" aria-label="A path of four nodes, A to D, with rows for full KV, sliding-window KV and Mamba state. Full KV is everywhere, SWA is a tombstone on A and B, Mamba state sits on B and C. The match stops at C.">
@@ -179,35 +267,59 @@
         </div>
         <ol class="caps">
           <li>Full-attention KV is present along the whole path.</li>
-          <li>SWA was evicted from A and B (tombstones). Its validator counts tokens since the last tombstone and accepts from C, where a full window is covered. <span class="src">mem_cache/unified_cache/components/swa.py:315</span></li>
-          <li>Mamba state lives only on some nodes, here B and C; the validator accepts only those. <span class="src">mem_cache/unified_cache/components/mamba.py:184</span></li>
-          <li>The match advances only through nodes every component accepts, so it stops at C. <span class="src">mem_cache/unified_cache/unified_tree_core.py:1058</span></li>
-          <li>Full KV continues to D. The result reports that length separately, so a lower tier, or a recompute of Mamba state, can use it.</li>
+          <li>SWA KV was evicted from A and B, leaving tombstones. The validator counts tokens since the last tombstone and accepts from C, where a full window is covered. <span class="src">mem_cache/unified_cache/components/swa.py:315</span></li>
+          <li>Mamba state was saved only on some nodes, here B and C, and the validator accepts only those. <span class="src">mem_cache/unified_cache/components/mamba.py:184</span></li>
+          <li>The match advances only through nodes that every component accepts, so it stops at C. <span class="src">mem_cache/unified_cache/unified_tree_core.py:1058</span></li>
+          <li>Full KV continues to D. The result reports that length separately, so a lower tier, or recomputing the Mamba state from C, can still use it.</li>
         </ol>
+        <figcaption>Where a match can stop in a hybrid model. Dashed boxes are tombstones.</figcaption>
       </figure>
+      <p>Eviction follows the same logic. On an inner node, the cheapest record goes first: Mamba state (priority 0), then SWA KV (1), then full KV (2). Evicting full KV takes the node's SWA and Mamba records with it, and evicting SWA KV takes the Mamba record. On a leaf, every component has priority 0, so evicting any of them deletes the node. <span class="src">mem_cache/unified_cache/components/README.md:176, :203 · mem_cache/unified_cache/components/base.py:655</span></p>
       <table>
-        <tr><th>Component</th><th>Lock covers</th><th>Evicted on an internal node</th></tr>
-        <tr><td>FULL</td><td>The path from node to root</td><td>Last (priority 2); takes SWA and Mamba with it</td></tr>
+        <tr><th>Component</th><th>A lock covers</th><th>Evicted on an inner node</th></tr>
+        <tr><td>FULL</td><td>The path from the node to the root</td><td>Last (priority 2); takes SWA and Mamba with it</td></tr>
         <tr><td>SWA</td><td>Nodes back to one window, tombstones included</td><td>Tombstoned (priority 1); takes Mamba with it</td></tr>
         <tr><td>MAMBA</td><td>The node only</td><td>Tombstoned first (priority 0)</td></tr>
       </table>
-      <p>On a leaf, every component has priority 0, so evicting any of them deletes the node. A matched Mamba state is copied into a per-request slot before use, so the cached checkpoint stays immutable. <span class="src">mem_cache/unified_cache/components/README.md:176, :203 · mem_cache/unified_cache/components/base.py:655 · mem_cache/unified_cache/components/mamba.py:229</span></p>
+      <p>The lock column follows from what each component needs to continue: full attention needs the whole path, SWA needs one window back, and Mamba needs only its own state. A matched Mamba state is copied into a per-request slot before use, so the cached copy never changes. <span class="src">mem_cache/unified_cache/components/mamba.py:229</span></p>
     </section>
 
-    <section class="sec" id="radix-hooks"><h2>An external cache overrides hooks on <code>BasePrefixCache</code>; it adds none to the scheduler</h2>
-      <p>The scheduler talks to its tree through <code>BasePrefixCache</code>. Its tier hooks were written for HiCache, but any subclass can answer them. <span class="src">mem_cache/base_prefix_cache.py:489</span></p>
+    <section class="sec" id="radix-hooks"><h2>Where an external cache plugs in</h2>
+      <p>This is the part that matters for LMCache. The scheduler never talks to a specific cache. It talks to <code>BasePrefixCache</code>, and the tree classes above are subclasses of it. Its tier hooks were written for HiCache, SGLang's own CPU and disk tier, so they already cover everything a lower tier needs: start a read when a request arrives, ask whether the read is done, load a hit into GPU pages, and store at each checkpoint. LMCache subclasses the tree and answers these hooks, and nothing in the scheduler changes. <span class="src">mem_cache/base_prefix_cache.py:489</span></p>
       <table>
         <tr><th>Hook</th><th>Called</th><th>Source</th></tr>
         <tr><td><code>match_prefix</code></td><td>At arrival and at every admission pass</td><td><span class="src">mem_cache/base_prefix_cache.py:549</span></td></tr>
         <tr><td><code>prefetch_from_storage</code></td><td>At arrival, to start a lower-tier read</td><td><span class="src">mem_cache/unified_radix_cache.py:3325</span></td></tr>
-        <tr><td><code>check_prefetch_progress</code></td><td>Each admission pass; False means skip this request</td><td><span class="src">mem_cache/unified_radix_cache.py:3756</span></td></tr>
+        <tr><td><code>check_prefetch_progress</code></td><td>Each admission pass; False means skip this request for now</td><td><span class="src">mem_cache/unified_radix_cache.py:3756</span></td></tr>
         <tr><td><code>init_load_back</code></td><td>At admission, when the match reports a host hit</td><td><span class="src">mem_cache/base_prefix_cache.py:808</span></td></tr>
         <tr><td><code>ready_to_load_host_cache</code></td><td>When the batch is built, to start queued copies</td><td><span class="src">mem_cache/base_prefix_cache.py:861</span></td></tr>
         <tr><td><code>check_hicache_events</code></td><td>At the start of every scheduler step</td><td><span class="src">mem_cache/base_prefix_cache.py:867</span></td></tr>
         <tr><td><code>checkpoint</code>, <code>evict</code>, <code>inc_lock_ref</code></td><td>Insert, free, protect</td><td><span class="src">mem_cache/base_prefix_cache.py:594, :638, :732</span></td></tr>
       </table>
-      <p>A new tree can also be registered without editing the factory: <code>register_radix_cache_backend(name, factory)</code>, selected with <code>--radix-cache-backend</code>. LMCache instead has its own branch in the factory, keyed on <code>--enable-lmcache</code>. <span class="src">mem_cache/registry.py:61, :104</span></p>
+      <p>A new tree can also be registered without editing the factory, with <code>register_radix_cache_backend(name, factory)</code>, and selected with <code>--radix-cache-backend</code>. LMCache does not use that route: it has its own branch in the factory, keyed on <code>--enable-lmcache</code>. <span class="src">mem_cache/registry.py:61, :104</span></p>
       <p><a href="sglang-integration.html">Next: how the LMCache subclass answers each hook</a></p>
+    </section>
+
+    <section class="sec end" id="radix-summary"><h2>Summary</h2>
+      <ul>
+        <li>A prefix cache answers one question per request: how many leading tokens already have KV, and where. vLLM answers with a chain of block hashes; SGLang walks a tree whose nodes hold runs of tokens of any length.</li>
+        <li>KV lives in per-token slots. A request's <code>req_to_token</code> row maps each token to its slot, and a tree node's value is a list of the same slots, so sharing a prefix copies slot numbers, not KV.</li>
+        <li>A match is capped at the prompt length minus one, cut to whole pages, and walked page by page. R's 1,100 tokens give a key of 1,088 and a match of 384.</li>
+        <li>When a match ends inside a node, the node is split there. No KV moves, and the shared half becomes a node that later prompts can branch from.</li>
+        <li>A lock walks from a node to the root, because KV is useless without the KV before it. Eviction takes only unlocked leaves, least recently used first, then lets the parent become a leaf.</li>
+        <li><code>checkpoint</code> inserts a request's whole pages, frees duplicate slots, moves the lock, and leaves a partial last page to the request. Release checkpoints everything, frees the rest and unlocks.</li>
+        <li>In hybrid models a match ends at the deepest node every component (full KV, SWA KV, Mamba state) accepts. An external cache like LMCache plugs in by subclassing the tree and answering the HiCache hooks.</li>
+      </ul>
+    </section>
+
+    <section class="sec end" id="radix-check"><h2>Check yourself</h2>
+      <p>Try to answer each question before you open it.</p>
+      <details class="q"><summary>A 500-token prompt arrives, and the tree already holds all 500 of its tokens. With 16-token pages, how long is the match, and how many tokens are computed?</summary><p>The cap is 499, and cutting to whole pages gives 496 (31 pages). The other 4 tokens are computed, and the last one produces the first output token. <a href="#radix-match">Looking up a prompt</a></p></details>
+      <details class="q"><summary>R's match ends 384 tokens into Q's 592-token node. What changes in the tree, and how much KV is copied?</summary><p>The node is split into a 384-token parent and a 208-token child holding the rest of Q. Only the slot list is cut in two; no KV is copied or moved. <a href="#radix-match">Looking up a prompt</a></p></details>
+      <details class="q"><summary>Why does <code>inc_lock_ref</code> walk all the way to the root instead of locking just the matched node?</summary><p>A node's KV was computed by attending to every token before it, so it is useless without its ancestors. If an ancestor could be evicted, the locked node's KV could not be used. <a href="#radix-evict">Keeping a match alive</a></p></details>
+      <details class="q"><summary>Why does eviction only ever remove leaves?</summary><p>A walk reaches a node only through its ancestors. Removing an inner node would leave every longer prefix below it in memory but unreachable. Taking leaves first also keeps widely shared prefixes alive the longest. <a href="#radix-evict">Keeping a match alive</a></p></details>
+      <details class="q"><summary>After R's checkpoint at 1,100 tokens, who owns the slots of tokens 1,088 to 1,099, and what happens to them when R finishes with 1,150 tokens?</summary><p>They sit on a partial page, so R owns them, not the tree. At release, 1,150 cuts to 1,136, which covers them, so the tree takes them then. Only the last 14 tokens' slots are freed. <a href="#radix-checkpoint">Giving KV back to the tree</a></p></details>
+      <details class="q"><summary>In a hybrid model, full KV covers nodes A to D, SWA is tombstoned on A and B, and Mamba state is saved only on B and C. Where does the match end, and what happens to D?</summary><p>It ends at C, the deepest node that every component accepts. D's full-attention length is reported separately as <code>full_kv_hit_length</code>, so a lower tier or a Mamba recompute can still use it. <a href="#radix-hybrid">When a model has more than one kind of state</a></p></details>
     </section>
 
   </div></div>

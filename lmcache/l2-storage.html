@@ -7,7 +7,7 @@
 <meta name="description" content="Every L2 backend stores one object per chunk per rank under one key; today every full chunk goes to every adapter, and nothing is fsynced.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -776,6 +776,28 @@
         <p>The Gandalf and MFlashKV numbers come from the earlier research notes on the papers; the papers were not re-read.</p>
       </div>
     </section>
+
+<section class="sec end" id="l2-storage-summary"><h2>Summary</h2>
+<ul>
+<li>Every L2 backend stores one object per chunk per rank, named by one <code>ObjectKey</code>. The chunk hash is chained over all earlier chunks, so an object matches only when the whole prefix before it matches.</li>
+<li>The payload is raw KV with two exceptions: <code>raw_block</code> writes a slot header, and a <b>serde</b> such as <code>fp8</code> or <code>aesgcm</code> rewrites the bytes. The partial tail chunk never reaches L2: it is read from L1 only.</li>
+<li>All 22 adapter types share one <b>non-blocking interface</b>: the caller submits a task, gets an id at once, waits on an event fd and collects the result. Both the store and the prefetch controller call an adapter, so it must be thread-safe.</li>
+<li>With the <code>default</code> store policy, every full chunk goes to every adapter, and the L1 copy stays. The controller submits while in-flight stores lock less than 64% of L1, so stores do not pin memory that L1 eviction needs.</li>
+<li>No store policy filters by expected reuse, counts bytes written or treats attention types differently. vLLM has one control LMCache lacks: a backpressure detector that can drop secondary-tier stores.</li>
+<li><b>L2 eviction</b> is opt-in per adapter. Global eviction needs a declared capacity, so <code>fs</code>, which declares none, can only be bounded by per-tenant quotas.</li>
+<li>File backends write a temp file and rename it, so readers never see a half-written file while the machine stays up, but no L2 path calls <code>fsync</code>. Tenants are separated only by <code>cache_salt</code> in the name unless the <code>aesgcm</code> serde adds encryption at rest.</li>
+</ul>
+</section>
+
+<section class="sec end" id="l2-storage-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>A model runs with TP=4. How many L2 objects does one chunk produce, and why?</summary><p>Four. The rank is one of the identity fields of the <code>ObjectKey</code>, so each rank writes its own object for the chunk. <a href="#l2-storage-object">One object per chunk, per rank</a></p></details>
+<details class="q"><summary>Two prompts have identical tokens in their third chunk but differ in their first chunk. Can the second prompt reuse the first prompt's object for chunk three?</summary><p>No. The chunk hash is chained over all earlier chunks, so a different first chunk gives a different hash for chunk three, and the object does not match. <a href="#l2-storage-object">One object per chunk, per rank</a></p></details>
+<details class="q"><summary>Why does the store controller stop submitting when in-flight stores lock 64% of L1, and what happens if a single group is larger than that budget?</summary><p>The limit, <code>trigger_watermark × (1 − eviction_ratio)</code> or 0.8 × 0.8 by default, keeps stores from pinning memory that L1 eviction needs. If nothing is in flight, one group goes even if it alone is larger. <a href="#l2-storage-write">Every full chunk goes to every adapter</a></p></details>
+<details class="q"><summary>You add an <code>eviction</code> block with <code>LRU</code> to an <code>fs</code> adapter. Will it ever evict?</summary><p>No. Global eviction compares the used fraction with the watermark and needs a declared capacity; <code>fs</code> declares none, so it is skipped with a warning. Only per-tenant quotas with <code>IsolatedLRU</code> can bound <code>fs</code>. <a href="#l2-storage-evict">L2 eviction is opt-in, per adapter</a></p></details>
+<details class="q"><summary>An <code>fs</code> write has just been renamed into place when the machine loses power. Is that chunk guaranteed to be on disk, and what protects a later load?</summary><p>It is not guaranteed: the rename only keeps readers from seeing a half-written file while the machine stays up, and no L2 path calls <code>fsync</code>. A load checks that it read the expected number of bytes, so a short file fails the load instead of returning bad KV. <a href="#l2-storage-durable">Writes are atomic, but nothing is fsynced</a></p></details>
+<details class="q"><summary>With <code>aesgcm</code> on an adapter, what can someone who reads the stored objects still learn, and what can they not do?</summary><p>The payloads are encrypted, but the salt still appears in plaintext in object names. A frame copied under another key fails to decrypt instead of loading as that key's KV; L1 and the GPU still hold plaintext. <a href="#l2-storage-tenant">Tenants are separated by name, unless you add aesgcm</a></p></details>
+</section>
 
   </div></div>
 

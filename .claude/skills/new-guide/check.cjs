@@ -117,7 +117,7 @@ const err = m => errors.push(m), warn = m => warns.push(m);
       page.on('pageerror', e => err(`[${m.name}/${scheme}] page error: ${e.message}`));
       await page.goto(url, { waitUntil: 'domcontentloaded' });
       // diagram text is measured, so wait for the web fonts (up to 8 s)
-      const fontsOk = await page.evaluate(() => Promise.race([document.fonts.ready.then(() => document.fonts.check('14px "Schibsted Grotesk"')), new Promise(r => setTimeout(() => r(false), 8000))]));
+      const fontsOk = await page.evaluate(() => Promise.race([document.fonts.ready.then(() => !document.querySelector('svg text') || document.fonts.check('14px "Schibsted Grotesk"')), new Promise(r => setTimeout(() => r(false), 8000))]));
       if (!fontsOk) warn(`[${m.name}/${scheme}] web fonts did not load: text measurements use fallback fonts`);
       for (const id of modes.views) {
         if (id) { await page.evaluate(id => { location.hash = id; }, id); }

@@ -83,8 +83,8 @@ window.SITE_NAV = {
       {
        "href": "lmcache/sglang-radix.html",
        "num": 10,
-       "title": "SGLang's radix cache, for vLLM readers",
-       "blurb": "Processes, the scheduler loop, a per-token slot table instead of block tables, and a tree that matches whole pages, splits where prompts part, and evicts unlocked leaves."
+       "title": "How SGLang's radix cache works",
+       "blurb": "How SGLang finds, shares, locks and evicts cached KV: a tree of token runs over a pool of per-token slots, worked through with one request."
       },
       {
        "href": "lmcache/sglang-integration.html",

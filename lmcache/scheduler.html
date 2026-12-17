@@ -7,7 +7,7 @@
 <meta name="description" content="vLLM&#x27;s scheduler asks LMCache a few fixed questions per step; a hit parks the request until the worker has copied its KV in.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -1061,6 +1061,28 @@
       </table>
       <p>How the lookup, retrieve and store messages cross into the server is in <a href="ipc.html">Chapter 4</a>; what the server does with them is in <a href="l1.html">Chapter 6</a>.</p>
     </section>
+
+<section class="sec end" id="scheduler-summary"><h2>Summary</h2>
+<ul>
+<li>Two limits decide how many requests get into a step: the <b>token budget</b> (<code>max_num_batched_tokens</code>) and the running slots (<code>max_num_seqs</code>). Cached tokens are free, and admission stops when either limit runs out.</li>
+<li>When the slots are full or the budget is spent, admission stops before the next request is looked up, so LMCache is not asked and nothing is prefetched for queued requests. <code>eager_prefetch</code> sends the lookup from <code>on_new_request</code> instead.</li>
+<li>LMCache answers a fixed list of hooks in a fixed order. Its loads start in <code>post_forward</code>, after the forward is launched, and the per-layer hooks do nothing because LMCache does not pipeline per layer.</li>
+<li>A lookup never blocks the scheduler. LOOKUP is one way, <code>get_num_new_matched_tokens</code> returns <code>(None, True)</code> until the hit is known, and a skipped request keeps its place at the front of <code>waiting</code>.</li>
+<li>The hit count comes back only in a <code>QUERY_PREFETCH_STATUS</code> reply after the prefetch finishes, so a hit means the chunks are in L1 and locked, and RETRIEVE never waits on L2.</li>
+<li>Every LMCache hit is an async load. The request gets blocks and is <b>parked</b> as <code>WAITING_FOR_REMOTE_KVS</code>: it uses no token budget and no running slot while it loads, and block holders are admitted first once the load is done.</li>
+<li>By default only full prompt chunks are stored. Only a failed GPU load reaches <code>kv_load_failure_policy</code>; L2 errors become smaller hits, and a server that misses <code>mq_timeout</code> is marked unhealthy so requests run as plain misses.</li>
+</ul>
+</section>
+
+<section class="sec end" id="scheduler-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>In the worked step, A finds 768 tokens in LMCache and B has nothing cached. Why does A cost 0 budget tokens this step while B takes the 808 left?</summary><p>A starts an async load: it gets GPU blocks and parks outside <code>running</code>, computing nothing this step. B must compute its prompt, so with chunked prefill it takes the remaining budget and continues next step. <a href="#scheduler-step">Two limits decide how many requests get in</a></p></details>
+<details class="q"><summary>The running batch is full for many steps. Does LMCache prefetch anything for the requests queued behind it?</summary><p>No. Admission stops before the next request is even looked up, so LMCache is never asked. Turning on <code>eager_prefetch</code> sends the lookup when the request arrives instead. <a href="#scheduler-practice">Latency and hit rate</a></p></details>
+<details class="q"><summary>Why does LMCache report the hit count in a later status reply instead of in the LOOKUP reply?</summary><p>The server answers only once its prefetch has finished, so chunks that were only in L2 are already in L1 and locked when vLLM hears about them. The cost is that the request waits whole scheduler steps. <a href="#scheduler-poll">LOOKUP is one way</a></p></details>
+<details class="q"><summary>The retrieve for a parked request runs while the forward pass for other requests is in flight. What keeps it from corrupting that forward?</summary><p>It waits only for GPU work before the bind event, and it writes blocks no running request reads this step. It also skips the first <code>num_vllm_hit_tokens</code>, so blocks shared through APC are never overwritten. <a href="#scheduler-hooks">LMCache answers a fixed list of hooks</a></p></details>
+<details class="q"><summary>For a plain-attention model, LMCache has the whole P-token prompt. What does it report, and why can the request not skip computing entirely?</summary><p>It reports all P, and vLLM recomputes the last token. vLLM has to run the last prompt token to sample the first output token. <a href="#scheduler-lookup">The lookup starts where APC stops</a></p></details>
+<details class="q"><summary>A parked request does not use a running slot. What can still delay it after its hit is ready?</summary><p>It still needs free KV blocks, after the blocks reserved by other in-flight loads. When the GPU KV cache is full, a hit waits like any request. <a href="#scheduler-practice">Latency and hit rate</a></p></details>
+</section>
 
   </div></div>
 

@@ -7,7 +7,7 @@
 <meta name="description" content="A lookup also starts a prefetch: L1 hits are locked, missing chunks are loaded from L2 into L1, and vLLM reads only once everything it was promised sits in host memory.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -867,6 +867,28 @@ free - lookup reserve &gt;= request</code></pre>
       <div class="callout warn"><b>Not confirmed</b><p>Read from code, not run. Operator CRD field names for these flags could not be checked (the operator repo was not available), so they are left out. The design doc <code>prefetch_controller.md</code> still lists "one L1 manager" as a limitation; the code supports several.</p></div>
       <p>Where loaded chunks go next: the store side and L2 adapters are in <a href="l2-storage.html">Chapter 7</a>.</p>
     </section>
+
+<section class="sec end" id="prefetch-summary"><h2>Summary</h2>
+<ul>
+<li>A lookup locks the chunks already in L1, loads the missing ones from L2 into L1 and locks those too. vLLM keeps scheduling and asks again each step, so it reads only once every promised chunk is in host memory.</li>
+<li>The <code>PrefetchController</code> treats a request as a grid of object groups by chunks, and every state is a <b>bitmap</b> over it. Because every step leaves the maps consistent, any error is handled one way: return every lock and publish zero hits.</li>
+<li>The plan takes L1 first, then the lowest-indexed L2 adapter that has a chunk, not the fastest to answer. The prefetch policy decides whether loaded chunks stay in L1 after the read: <code>default</code> keeps them, <code>skip_l1</code> deletes them.</li>
+<li>The fetching policy picks which found cells are worth loading: <code>"prefix"</code> cuts where any group first misses, <code>"full"</code> loads every found cell, and <code>"whole_chunk"</code> loads a chunk only if every group has it.</li>
+<li>Lock mode decides what happens between loaded and read: engine lookups use <code>LOCK</code> and hold chunks until vLLM reads them, while warm prefetch uses <code>NO_LOCK</code> and releases them at finish.</li>
+<li>Admission caps in-flight prefetch at a fraction of L1, the <b>watermark</b> (default 0.5), counting staging, lookup reserve, prefetch-locked bytes and the request's worst case. The queue is FIFO and only the head is checked.</li>
+<li>Locks protect chunks from eviction but do not refresh LRU, so finish touches the hit in chunk order and eviction drops trailing chunks first. A read lock lasts until the retrieve or the 300 s read TTL.</li>
+</ul>
+</section>
+
+<section class="sec end" id="prefetch-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>In the example request, adapter 0 has c2 and c3 and adapter 1 has c4. If adapter 1 also had c2 and answered first, which adapter would serve c2?</summary><p>Adapter 0. All adapters are asked in parallel, but the lowest-indexed one that has a chunk serves it, whatever order the answers arrive in. <a href="#prefetch-policy">The lowest-indexed L2 serves a chunk</a></p></details>
+<details class="q"><summary>Why does finish plan once more, on the L1 locks alone, after the loads are done?</summary><p>A load can fail or come up short. Planning again on what is actually locked in L1 means a short load leaves no unusable cell locked. <a href="#prefetch-path">Nine steps from LOOKUP to RETRIEVE</a></p></details>
+<details class="q"><summary>Under <code>"whole_chunk"</code>, why is a chunk that one group misses dropped before any L2 read?</summary><p>A blended chunk is useless unless all its object groups arrive. Dropping it early saves an L2 read for a chunk that could never be used. <a href="#prefetch-fetching">prefix, full and whole_chunk</a></p></details>
+<details class="q"><summary>A's worst case is 25% of L1, staging is 15% and prefetch-locked chunks are 20%. Why does A wait, and what lets it start?</summary><p>The total is 60%, over the 0.5 watermark, so A waits, and B behind it waits too because only the head is checked. Once vLLM reads earlier results and prefetch-locked drops to 5%, the total is 45% and A starts. <a href="#prefetch-admission">Admission</a></p></details>
+<details class="q"><summary><code>pending_queue_size</code> keeps growing while the L2 adapters sit idle. What is the likely cause?</summary><p>Locked chunks that vLLM has not read yet count against the watermark and hold the queue. They stay until vLLM reads them or the read TTL expires. <a href="#prefetch-watch">Watch the queue</a></p></details>
+<details class="q"><summary>If locks keep chunks safe, why does finish still touch the hit in chunk order?</summary><p>Locking does not refresh LRU recency, and a read lock lasts only until the retrieve or the read TTL. Touching the hit in chunk-major order across all rows makes eviction drop trailing chunks first. <a href="#prefetch-eviction">Locks protect chunks from eviction</a></p></details>
+</section>
 
   </div></div>
 
