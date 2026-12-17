@@ -19,6 +19,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--mute
 a.card{display:block;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:20px 22px;
 color:inherit;text-decoration:none;transition:border-color .15s}
 a.card:hover,a.card:focus-visible{border-color:var(--acc)}
+a.card+a.card{margin-top:14px}
 .card b{display:block;font-size:20px;margin-bottom:4px}
 .card b::after{content:" →";color:var(--acc)}
 .card span{color:var(--mute)}
@@ -34,6 +35,10 @@ footer{max-width:680px;margin:0 auto;padding:0 24px 48px;color:var(--mute);font-
 <a class="card" href="lmcache/">
 <b>LMCache explained</b>
 <span>How LMCache multiprocess mode stores, moves and reloads vLLM's KV cache. Eight chapters with step-by-step diagrams, starting with one request's full path.</span>
+</a>
+<a class="card" href="sglang-lmcache/">
+<b>SGLang + LMCache explained</b>
+<span>How SGLang's radix cache works and how LMCache plugs into it as an external tier. Four chapters: one request's path, the radix tree, the integration hooks, and HiCache or LMCache.</span>
 </a>
 </main>
 <footer>Hosted on GitHub Pages.</footer>
