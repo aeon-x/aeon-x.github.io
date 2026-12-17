@@ -42,7 +42,7 @@
 
     <section class="sec" id="radix-why"><h2>The problem: finding the longest cached prefix</h2>
       <p>The KV of a token depends only on that token and the tokens before it. So when two prompts start with the same tokens, their KV for those tokens is identical, and a request whose first <i>n</i> tokens were already computed by someone else can reuse that KV and compute only the rest. A prefix cache exists to answer one question, quickly, for every request that arrives: <b>how many leading tokens of this prompt do I already have KV for, and where is it?</b></p>
-      <p>You have seen vLLM's answer. Its prefix cache (APC) cuts a prompt into blocks of 16 tokens and gives each full block a hash of its own tokens and of the previous block's hash, so one hash stands for the whole prefix up to that block. A lookup hashes the prompt's blocks in order and probes a hash table until the first miss. The top half of <a class="fref" href="#radix-vs-hash">Figure 1</a> shows that chain. (This is background on vLLM; it is not read from this guide's pinned SGLang source.)</p>
+      <p>You have seen vLLM's answer. Its prefix cache (APC) cuts a prompt into blocks (16 tokens in this guide's examples; vLLM's default at its pinned commit is 64) and gives each full block a hash of its own tokens and of the previous block's hash, so one hash stands for the whole prefix up to that block. A lookup probes a hash table with the prompt's block hashes in order and stops at the first miss: with chained hashes, every later block must miss too. The top half of <a class="fref" href="#radix-vs-hash">Figure 1</a> shows that chain. <span class="src">vLLM 0e2881a: vllm/config/cache.py:201 · vllm/v1/core/kv_cache_utils.py:746 · vllm/v1/core/single_type_kv_cache_manager.py:939</span></p>
       <p>SGLang answers the same question with a tree. Every path from the root spells out a token sequence that some request has already computed, and each node stores a run of tokens together with the slots that hold their KV. A lookup starts at the root, follows the child whose tokens match the prompt, keeps comparing, and stops where the prompt and the tree part ways. The answer is how far it got. That is the bottom half of <a class="fref" href="#radix-vs-hash">Figure 1</a>.</p>
       <figure class="fig narrow" id="radix-vs-hash">
         <svg viewBox="0 0 480 232" role="img" aria-label="Top: vLLM's chain of block hashes, one per 16 tokens. Bottom: SGLang's tree with a root, one shared node for tokens 0 to 384, and two branches for Q and R.">
@@ -103,7 +103,7 @@
       </figure>
       <p>This is why sharing a prefix costs almost nothing in SGLang. To give R the 384 tokens Q computed, SGLang writes 384 slot numbers into R's row, and no KV moves. The tree stores exactly these numbers: a node's value is the list of slots for its tokens.</p>
       <div class="callout new"><b>Coming from vLLM</b>
-        <p>A vLLM block table has one entry per 16 tokens; an SGLang row has one entry per token. In both, the page is the unit of allocation. When LMCache moves KV, the SGLang integration still hands the server page numbers taken from this row, as Chapter 9 showed for R.</p>
+        <p>A vLLM block table has one entry per block of tokens; an SGLang row has one entry per token. In both, the page is the unit of allocation. When LMCache moves KV, the SGLang integration still hands the server page numbers taken from this row, as Chapter 9 showed for R.</p>
       </div>
       <p>For reference, the four pieces in the code:</p>
       <table>
