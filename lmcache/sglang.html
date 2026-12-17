@@ -24,7 +24,7 @@
 <div>
 <div class="kicker">Part 2 · LMCache with SGLang</div>
 <h1>How SGLang finds, loads and saves KV cache through LMCache</h1>
-<p class="lede">A guided tour of SGLang's prefix cache and its LMCache integration, for readers who know vLLM and the LMCache server. SGLang does not use a connector: one subclass of its radix tree answers the same hooks as SGLang's own tiered cache, HiCache. The guide follows one request through it, then takes the tree, the integration and the choice between HiCache and LMCache in turn.</p>
+<p class="lede">SGLang's prefix cache and its LMCache integration, for readers who know vLLM and the LMCache server. There is no connector: one radix-tree subclass answers the hooks of SGLang's own tiered cache, HiCache.</p>
 <div class="chips">
 <span class="chip"><b style="background:var(--c1)"></b>SGLang GPU KV pool</span>
 <span class="chip"><b style="background:var(--c2)"></b>LMCache L1: host memory</span>
@@ -115,36 +115,36 @@
 </svg>
 </div>
 <ol class="caps">
-<li>The radix cache matches the prompt against SGLang's GPU tree: 384 tokens are already there. Chapter 10.</li>
-<li>The LMCache subclass sends a LOOKUP for tokens 0 to 1,024. The scheduler skips the request and keeps scheduling others. Chapter 11.</li>
-<li>The server finds c0 and c1 in L1 and prefetches c2 from L2 into L1. The answer is 768 tokens.</li>
-<li>At admission, SGLang allocates 384 GPU slots and the server copies the cached KV straight into them. Chapter 11.</li>
-<li>The scheduler runs the prefill: only the last 332 of 1,100 tokens are computed.</li>
-<li>Right after prefill, the subclass stores c3, the one new full chunk. The tail is not stored. Chapter 11.</li>
-<li>The server writes c3 to L2 in the background, exactly as in Chapter 7.</li>
+<li>SGLang's GPU tree already holds 384 tokens of the prompt. Chapter 10.</li>
+<li>The LMCache subclass sends LOOKUP for tokens 0 to 1,024; the scheduler skips the request and runs others. Chapter 11.</li>
+<li>The server finds c0 and c1 in L1 and prefetches c2 from L2: 768 tokens.</li>
+<li>At admission, SGLang allocates 384 GPU slots and the server copies the KV straight in. Chapter 11.</li>
+<li>Prefill computes only the last 332 of 1,100 tokens.</li>
+<li>After prefill, the subclass stores c3, the one new full chunk, but not the tail. Chapter 11.</li>
+<li>The server writes c3 to L2 in the background, as in Chapter 7.</li>
 </ol>
 </figure>
 </div></div>
 
 <div class="band"><div class="wrap">
-<h2>Four chapters, in the order a request meets them</h2>
-<p>Chapter 9 follows one request end to end. Chapter 10 explains the SGLang side for a vLLM reader: processes, pools and the radix tree. Chapter 11 is the integration itself. Chapter 12 compares it with HiCache and names the pattern behind both. The LMCache server is the same one chapters 1 to 8 explain; these chapters link back there rather than repeat it.</p>
+<h2>Four chapters</h2>
+<p>Chapter 9 follows one request end to end, 10 explains SGLang's tree, 11 the integration, and 12 compares it with HiCache. The LMCache server is the one chapters 1 to 8 explain.</p>
 <div class="toc" data-part="1"></div>
 </div></div>
 
 <div class="band"><div class="wrap">
 <h2>Words you'll meet</h2>
 <dl class="gloss">
-<div><dt>Radix cache</dt><dd>SGLang's prefix cache: a tree of token sequences whose nodes hold KV slot indices. Plays the role of vLLM's APC.</dd></div>
-<div><dt>Page</dt><dd><code>--page-size</code> tokens of KV, the unit of allocation and of tree keys. 1 by default; 16 in this guide.</dd></div>
-<div><dt>Chunk</dt><dd>256 tokens: the unit LMCache stores and finds. A chunk is a whole number of pages.</dd></div>
-<div><dt><code>req_to_token</code></dt><dd>A table with one row per running request, holding the KV slot of every token. SGLang's block table.</dd></div>
-<div><dt>Lock reference</dt><dd><code>lock_ref</code> on a tree node. A node with a lock, or with locked descendants, cannot be evicted.</dd></div>
-<div><dt>Checkpoint</dt><dd><code>checkpoint(req, up_to)</code>: inserts a request's computed KV into the tree. The LMCache subclass stores from here.</dd></div>
-<div><dt>HiCache</dt><dd>SGLang's own GPU, host and storage tiers. Its hooks are the ones LMCache answers. The two cannot be on together.</dd></div>
-<div><dt>Flow</dt><dd><code>LMCacheExternalFlow</code>: one request's lookup and load, from LOOKUP until the loaded KV belongs to the tree.</dd></div>
+<div><dt>Radix cache</dt><dd>SGLang's prefix cache: a tree of token runs whose nodes hold KV slots. vLLM's APC, as a tree.</dd></div>
+<div><dt>Page</dt><dd><code>--page-size</code> tokens, the unit of allocation and tree keys. 1 by default; 16 here.</dd></div>
+<div><dt>Chunk</dt><dd>256 tokens, a whole number of pages: LMCache's unit.</dd></div>
+<div><dt><code>req_to_token</code></dt><dd>One row per running request, holding each token's KV slot. SGLang's block table.</dd></div>
+<div><dt>Lock reference</dt><dd><code>lock_ref</code> on a tree node. A locked node, or one with locked descendants, cannot be evicted.</dd></div>
+<div><dt>Checkpoint</dt><dd><code>checkpoint(req, up_to)</code>: inserts a request's KV into the tree. LMCache stores from here.</dd></div>
+<div><dt>HiCache</dt><dd>SGLang's own GPU, host and storage tiers, whose hooks LMCache answers. Not usable together with LMCache.</dd></div>
+<div><dt>Flow</dt><dd><code>LMCacheExternalFlow</code>: one request's lookup and load, until the loaded KV joins the tree.</dd></div>
 <div><dt>Host hit</dt><dd><code>host_hit_length</code>: tokens a lower tier can supply. LMCache reports its hit here.</dd></div>
-<div><dt>Forward stream</dt><dd>The CUDA stream the model runs on. LMCache's copy is ordered on it, so the GPU waits instead of the scheduler.</dd></div>
+<div><dt>Forward stream</dt><dd>The CUDA stream the model runs on. LMCache's copy is ordered on it, so the GPU waits, not the scheduler.</dd></div>
 </dl>
 </div></div>
 
