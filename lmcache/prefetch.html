@@ -1,0 +1,880 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L2 prefetch: from lookup to locked L1 · LMCache explained</title>
+<meta name="description" content="A lookup also starts a prefetch: L1 hits are locked, missing chunks are loaded from L2 into L1, and vLLM reads only once everything it was promised sits in host memory.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="has-sb" data-guide="lmcache">
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk-a" d="M0 0L10 5L0 10z"/></marker>
+</defs></svg>
+<header id="top"></header>
+<div class="shell">
+<aside id="sb" aria-label="Guide pages"></aside>
+<main id="main">
+<div class="ch-hero band"><div class="wrap">
+    <div>
+      <div class="kicker">Chapter 3</div>
+      <h1>L2 prefetch: from lookup to locked L1</h1>
+      <p class="lede">A lookup does more than count cached tokens. It locks the chunks already in L1, loads the missing ones from L2 into L1, and locks those too. vLLM keeps scheduling and asks again each step, so it only reads once every promised chunk is in host memory.</p>
+      <nav class="onpage" aria-label="On this page"></nav>
+    </div>
+    <figure class="scene" id="prefetch-hero" aria-label="The path of one prefetch request" data-pace="3800">
+      <div class="stage">
+        <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="A lookup from vLLM goes to the PrefetchController, which locks L1 hits, asks two L2 adapters, plans a grid, reserves L1 staging, loads, and publishes a hit that vLLM then retrieves into GPU memory">
+          <rect class="bx" data-hi="1,7,8" x="10" y="16" width="140" height="76" rx="8"/>
+          <text class="b" x="22" y="40">vLLM connector</text>
+          <text class="sm" x="22" y="58">scheduler side</text>
+          <text class="mono" x="22" y="80">polls each step</text>
+
+          <rect class="bx" data-hi="1,2,4,7" x="220" y="16" width="220" height="76" rx="8"/>
+          <text class="b" x="232" y="40">PrefetchController</text>
+          <text class="sm" x="232" y="58">own background thread</text>
+          <text class="mono" x="232" y="80" data-show="1-">spec: "prefix", LOCK</text>
+
+          <path id="prefetch-h-lookup" class="ln" data-hi="1" d="M150 44H220" marker-end="url(#ar)"/>
+          <text class="sm" x="185" y="34" text-anchor="middle">LOOKUP</text>
+          <path id="prefetch-h-hit" class="ln" data-hi="7" d="M220 72H150" marker-end="url(#ar)"/>
+          <text class="sm" x="185" y="88" text-anchor="middle">hit</text>
+
+          <rect class="bx l2" data-hi="3,6" x="466" y="16" width="152" height="76" rx="8"/>
+          <text class="b" x="478" y="38">L2 adapter 0</text>
+          <g class="fl2"><rect x="478" y="50" width="28" height="20" rx="3"/><rect x="512" y="50" width="28" height="20" rx="3"/></g>
+          <text class="mono" x="478" y="84">c2  c3</text>
+          <g class="facc" data-show="3-5"><circle cx="504" cy="52" r="4"/><circle cx="538" cy="52" r="4"/></g>
+
+          <rect class="bx l2" data-hi="3,6" x="466" y="112" width="152" height="76" rx="8"/>
+          <text class="b" x="478" y="134">L2 adapter 1</text>
+          <g class="fl2"><rect x="478" y="146" width="28" height="20" rx="3"/><rect x="512" y="146" width="28" height="20" rx="3"/><rect x="546" y="146" width="28" height="20" rx="3"/><rect x="580" y="146" width="28" height="20" rx="3"/></g>
+          <text class="mono" x="478" y="180">c2  c3  c4  c5</text>
+          <g class="facc"><circle data-show="3" cx="504" cy="148" r="4"/><circle data-show="3" cx="538" cy="148" r="4"/><circle data-show="3-5" cx="572" cy="148" r="4"/><circle data-show="3" cx="606" cy="148" r="4"/></g>
+
+          <path id="prefetch-h-l2a" class="ln" data-hi="3" d="M440 36H466" marker-end="url(#ar)"/>
+          <path id="prefetch-h-l2b" class="ln" data-hi="3" d="M440 70C453 70 453 150 466 150" marker-end="url(#ar)"/>
+
+          <rect class="grp" data-hi="4" x="220" y="104" width="220" height="142" rx="8"/>
+          <text class="b" x="232" y="124">Request grid</text>
+          <text class="sm" x="232" y="151">g0</text><text class="sm" x="232" y="177">g1</text>
+          <g class="fmute">
+            <rect x="256" y="136" width="24" height="20" rx="3"/><rect x="286" y="136" width="24" height="20" rx="3"/><rect x="316" y="136" width="24" height="20" rx="3"/><rect x="346" y="136" width="24" height="20" rx="3"/><rect x="376" y="136" width="24" height="20" rx="3"/><rect x="406" y="136" width="24" height="20" rx="3"/>
+            <rect x="256" y="162" width="24" height="20" rx="3"/><rect x="286" y="162" width="24" height="20" rx="3"/><rect x="316" y="162" width="24" height="20" rx="3"/><rect x="346" y="162" width="24" height="20" rx="3"/><rect x="376" y="162" width="24" height="20" rx="3"/><rect x="406" y="162" width="24" height="20" rx="3"/>
+          </g>
+          <g class="fl1" data-show="2-"><rect x="256" y="136" width="24" height="20" rx="3"/><rect x="286" y="136" width="24" height="20" rx="3"/><rect x="256" y="162" width="24" height="20" rx="3"/><rect x="286" y="162" width="24" height="20" rx="3"/></g>
+          <g class="fl2" data-show="3-5"><rect x="316" y="136" width="24" height="20" rx="3"/><rect x="346" y="136" width="24" height="20" rx="3"/><rect x="376" y="136" width="24" height="20" rx="3"/><rect x="316" y="162" width="24" height="20" rx="3"/><rect x="346" y="162" width="24" height="20" rx="3"/><rect x="376" y="162" width="24" height="20" rx="3"/></g>
+          <rect class="fl2" data-show="3-" data-dim="4-" x="406" y="136" width="24" height="20" rx="3"/>
+          <g class="fl1" data-show="6-"><rect x="316" y="136" width="24" height="20" rx="3"/><rect x="346" y="136" width="24" height="20" rx="3"/><rect x="376" y="136" width="24" height="20" rx="3"/><rect x="316" y="162" width="24" height="20" rx="3"/><rect x="346" y="162" width="24" height="20" rx="3"/><rect x="376" y="162" width="24" height="20" rx="3"/></g>
+          <path class="ln dash" data-show="4-" d="M403 130V188"/>
+          <text class="mono" x="268" y="202" text-anchor="middle">c0</text><text class="mono" x="298" y="202" text-anchor="middle">c1</text><text class="mono" x="328" y="202" text-anchor="middle">c2</text><text class="mono" x="358" y="202" text-anchor="middle">c3</text><text class="mono" x="388" y="202" text-anchor="middle">c4</text><text class="mono" x="418" y="202" text-anchor="middle">c5</text>
+          <g data-show="4-"><text class="sm" x="268" y="218" text-anchor="middle">L1</text><text class="sm" x="298" y="218" text-anchor="middle">L1</text><text class="sm" x="328" y="218" text-anchor="middle">A0</text><text class="sm" x="358" y="218" text-anchor="middle">A0</text><text class="sm" x="388" y="218" text-anchor="middle">A1</text><text class="sm" x="418" y="218" text-anchor="middle">cut</text></g>
+          <text class="b" x="232" y="238" data-show="7-" data-hi="7">hit: 5 chunks (2 L1 + 3 L2)</text>
+
+          <rect class="bx l1" data-hi="2,5,6" x="220" y="262" width="400" height="100" rx="8"/>
+          <text class="b" x="232" y="284">L1 · host memory</text>
+          <text class="sm" x="372" y="284">adapters' affinity L1</text>
+          <g class="fl1"><rect x="236" y="298" width="34" height="26" rx="4"/><rect x="276" y="298" width="34" height="26" rx="4"/></g>
+          <g data-show="5"><rect class="ln dash" x="336" y="298" width="34" height="26" rx="4"/><rect class="ln dash" x="376" y="298" width="34" height="26" rx="4"/><rect class="ln dash" x="416" y="298" width="34" height="26" rx="4"/></g>
+          <g class="fl1" data-show="6-"><rect x="336" y="298" width="34" height="26" rx="4"/><rect x="376" y="298" width="34" height="26" rx="4"/><rect x="416" y="298" width="34" height="26" rx="4"/></g>
+          <g class="fmute"><rect x="500" y="298" width="34" height="26" rx="4"/><rect x="540" y="298" width="34" height="26" rx="4"/><rect x="580" y="298" width="30" height="26" rx="4"/></g>
+          <g class="facc"><g data-show="2-7"><circle cx="267" cy="301" r="4"/><circle cx="307" cy="301" r="4"/></g><g data-show="6-7"><circle cx="367" cy="301" r="4"/><circle cx="407" cy="301" r="4"/><circle cx="447" cy="301" r="4"/></g></g>
+          <text class="mono" x="236" y="340">c0   c1    c2   c3   c4</text>
+          <text class="sm" x="500" y="340">other objects</text>
+          <text class="sm" x="336" y="356" data-show="5" data-hi="5">staging (reserve_write)</text>
+          <text class="mono" x="236" y="356" data-show="6" data-hi="6">finish_write_and_reserve_read</text>
+
+          <path id="prefetch-h-lda" class="ln" data-hi="6" d="M618 54H630V306H620" marker-end="url(#ar)"/>
+          <path id="prefetch-h-ldb" class="ln" data-hi="6" d="M542 188V262" marker-end="url(#ar)"/>
+
+          <rect class="bx gpu" data-hi="8" x="10" y="262" width="140" height="100" rx="8"/>
+          <text class="b" x="22" y="284">GPU KV blocks</text>
+          <g class="fgpu" data-show="8"><rect x="22" y="298" width="28" height="20" rx="3"/><rect x="56" y="298" width="28" height="20" rx="3"/><rect x="90" y="298" width="28" height="20" rx="3"/><rect x="22" y="326" width="28" height="20" rx="3"/><rect x="56" y="326" width="28" height="20" rx="3"/></g>
+          <path id="prefetch-h-ret" class="ln" data-hi="8" d="M220 312H150" marker-end="url(#ar)"/>
+          <text class="sm" x="185" y="304" text-anchor="middle">RETRIEVE</text>
+
+          <g transform="translate(10 392)">
+            <rect class="fl1" x="0" y="0" width="18" height="14" rx="3"/><text class="sm" x="24" y="12">in L1</text>
+            <rect class="fl2" x="80" y="0" width="18" height="14" rx="3"/><text class="sm" x="104" y="12">only in L2</text>
+            <rect class="ln dash" x="190" y="0" width="18" height="14" rx="3"/><text class="sm" x="214" y="12">staging</text>
+            <circle class="facc" cx="290" cy="7" r="5"/><text class="sm" x="300" y="12">L1 read lock or L2 pin</text>
+            <rect class="fmute" x="450" y="0" width="18" height="14" rx="3"/><text class="sm" x="474" y="12">not found / other</text>
+          </g>
+
+          <circle class="tok" r="8" data-path="prefetch-h-lookup" data-step="1"/>
+          <circle class="tok l2" r="7" data-path="prefetch-h-l2a" data-step="3" data-dur="900"/>
+          <circle class="tok l2" r="7" data-path="prefetch-h-l2b" data-step="3" data-dur="900"/>
+          <circle class="tok l1" r="8" data-path="prefetch-h-lda" data-step="6"/>
+          <circle class="tok l1" r="8" data-path="prefetch-h-ldb" data-step="6" data-delay="400"/>
+          <circle class="tok" r="8" data-path="prefetch-h-hit" data-step="7"/>
+          <circle class="tok l1" r="8" data-path="prefetch-h-ret" data-step="8"/>
+          <circle class="tok l1" r="8" data-path="prefetch-h-ret" data-step="8" data-delay="300"/>
+        </svg>
+<svg class="ph" viewBox="0 0 360 660" role="img" aria-label="A lookup from vLLM goes to the PrefetchController, which locks L1 hits, asks two L2 adapters, plans a grid, reserves L1 staging, loads, and publishes a hit that vLLM then retrieves into GPU memory">
+          <rect class="bx" data-hi="1,7,8" x="10" y="8" width="340" height="52" rx="8"/>
+          <text class="b" x="22" y="28">vLLM connector</text>
+          <text class="sm" x="22" y="48">scheduler side</text>
+          <text class="mono" x="338" y="48" text-anchor="end">polls each step</text>
+
+          <path id="prefetch-h-lookup-m" class="ln" data-hi="1" d="M110 60V92" marker-end="url(#ar)"/>
+          <text class="sm" x="100" y="80" text-anchor="end">LOOKUP</text>
+          <path id="prefetch-h-hit-m" class="ln" data-hi="7" d="M250 92V60" marker-end="url(#ar)"/>
+          <text class="sm" x="262" y="80">hit</text>
+
+          <rect class="bx" data-hi="1,2,4,7" x="10" y="92" width="340" height="198" rx="8"/>
+          <text class="b" x="22" y="114">PrefetchController</text>
+          <text class="sm" x="22" y="132">own background thread</text>
+          <text class="mono" x="338" y="132" text-anchor="end" data-show="1-">spec: "prefix", LOCK</text>
+
+          <rect class="grp" data-hi="4" x="20" y="142" width="320" height="138" rx="8"/>
+          <text class="b" x="32" y="162">Request grid</text>
+          <text class="sm" x="32" y="187">g0</text><text class="sm" x="32" y="213">g1</text>
+          <g class="fmute">
+            <rect x="56" y="172" width="36" height="20" rx="3"/><rect x="100" y="172" width="36" height="20" rx="3"/><rect x="144" y="172" width="36" height="20" rx="3"/><rect x="188" y="172" width="36" height="20" rx="3"/><rect x="232" y="172" width="36" height="20" rx="3"/><rect x="276" y="172" width="36" height="20" rx="3"/>
+            <rect x="56" y="198" width="36" height="20" rx="3"/><rect x="100" y="198" width="36" height="20" rx="3"/><rect x="144" y="198" width="36" height="20" rx="3"/><rect x="188" y="198" width="36" height="20" rx="3"/><rect x="232" y="198" width="36" height="20" rx="3"/><rect x="276" y="198" width="36" height="20" rx="3"/>
+          </g>
+          <g class="fl1" data-show="2-"><rect x="56" y="172" width="36" height="20" rx="3"/><rect x="100" y="172" width="36" height="20" rx="3"/><rect x="56" y="198" width="36" height="20" rx="3"/><rect x="100" y="198" width="36" height="20" rx="3"/></g>
+          <g class="fl2" data-show="3-5"><rect x="144" y="172" width="36" height="20" rx="3"/><rect x="188" y="172" width="36" height="20" rx="3"/><rect x="232" y="172" width="36" height="20" rx="3"/><rect x="144" y="198" width="36" height="20" rx="3"/><rect x="188" y="198" width="36" height="20" rx="3"/><rect x="232" y="198" width="36" height="20" rx="3"/></g>
+          <rect class="fl2" data-show="3-" data-dim="4-" x="276" y="172" width="36" height="20" rx="3"/>
+          <g class="fl1" data-show="6-"><rect x="144" y="172" width="36" height="20" rx="3"/><rect x="188" y="172" width="36" height="20" rx="3"/><rect x="232" y="172" width="36" height="20" rx="3"/><rect x="144" y="198" width="36" height="20" rx="3"/><rect x="188" y="198" width="36" height="20" rx="3"/><rect x="232" y="198" width="36" height="20" rx="3"/></g>
+          <path class="ln dash" data-show="4-" d="M272 166V224"/>
+          <text class="mono" x="74" y="238" text-anchor="middle">c0</text><text class="mono" x="118" y="238" text-anchor="middle">c1</text><text class="mono" x="162" y="238" text-anchor="middle">c2</text><text class="mono" x="206" y="238" text-anchor="middle">c3</text><text class="mono" x="250" y="238" text-anchor="middle">c4</text><text class="mono" x="294" y="238" text-anchor="middle">c5</text>
+          <g data-show="4-"><text class="sm" x="74" y="254" text-anchor="middle">L1</text><text class="sm" x="118" y="254" text-anchor="middle">L1</text><text class="sm" x="162" y="254" text-anchor="middle">A0</text><text class="sm" x="206" y="254" text-anchor="middle">A0</text><text class="sm" x="250" y="254" text-anchor="middle">A1</text><text class="sm" x="294" y="254" text-anchor="middle">cut</text></g>
+          <text class="b" x="32" y="274" data-show="7-" data-hi="7">hit: 5 chunks (2 L1 + 3 L2)</text>
+
+          <path id="prefetch-h-l2a-m" class="ln" data-hi="3" d="M92 290V322" marker-end="url(#ar)"/>
+          <path id="prefetch-h-l2b-m" class="ln" data-hi="3" d="M268 290V322" marker-end="url(#ar)"/>
+
+          <rect class="bx l2" data-hi="3,6" x="10" y="322" width="165" height="76" rx="8"/>
+          <text class="b" x="22" y="342">L2 adapter 0</text>
+          <g class="fl2"><rect x="22" y="352" width="28" height="20" rx="3"/><rect x="56" y="352" width="28" height="20" rx="3"/></g>
+          <text class="mono" x="36" y="390" text-anchor="middle">c2</text><text class="mono" x="70" y="390" text-anchor="middle">c3</text>
+          <g class="facc" data-show="3-5"><circle cx="48" cy="354" r="4"/><circle cx="82" cy="354" r="4"/></g>
+
+          <rect class="bx l2" data-hi="3,6" x="185" y="322" width="165" height="76" rx="8"/>
+          <text class="b" x="197" y="342">L2 adapter 1</text>
+          <g class="fl2"><rect x="197" y="352" width="28" height="20" rx="3"/><rect x="231" y="352" width="28" height="20" rx="3"/><rect x="265" y="352" width="28" height="20" rx="3"/><rect x="299" y="352" width="28" height="20" rx="3"/></g>
+          <text class="mono" x="211" y="390" text-anchor="middle">c2</text><text class="mono" x="245" y="390" text-anchor="middle">c3</text><text class="mono" x="279" y="390" text-anchor="middle">c4</text><text class="mono" x="313" y="390" text-anchor="middle">c5</text>
+          <g class="facc"><circle data-show="3" cx="223" cy="354" r="4"/><circle data-show="3" cx="257" cy="354" r="4"/><circle data-show="3-5" cx="291" cy="354" r="4"/><circle data-show="3" cx="325" cy="354" r="4"/></g>
+
+          <path id="prefetch-h-lda-m" class="ln" data-hi="6" d="M92 398V416H149V436" marker-end="url(#ar)"/>
+          <path id="prefetch-h-ldb-m" class="ln" data-hi="6" d="M268 398V416H209V436" marker-end="url(#ar)"/>
+
+          <rect class="bx l1" data-hi="2,5,6" x="10" y="436" width="340" height="94" rx="8"/>
+          <text class="b" x="22" y="456">L1 · host memory</text>
+          <text class="sm" x="338" y="456" text-anchor="end">adapters' affinity L1</text>
+          <g class="fl1"><rect x="22" y="466" width="34" height="26" rx="4"/><rect x="62" y="466" width="34" height="26" rx="4"/></g>
+          <g data-show="5"><rect class="ln dash" x="112" y="466" width="34" height="26" rx="4"/><rect class="ln dash" x="152" y="466" width="34" height="26" rx="4"/><rect class="ln dash" x="192" y="466" width="34" height="26" rx="4"/></g>
+          <g class="fl1" data-show="6-"><rect x="112" y="466" width="34" height="26" rx="4"/><rect x="152" y="466" width="34" height="26" rx="4"/><rect x="192" y="466" width="34" height="26" rx="4"/></g>
+          <g class="fmute"><rect x="252" y="466" width="38" height="26" rx="4"/><rect x="296" y="466" width="38" height="26" rx="4"/></g>
+          <g class="facc"><g data-show="2-7"><circle cx="53" cy="469" r="4"/><circle cx="93" cy="469" r="4"/></g><g data-show="6-7"><circle cx="143" cy="469" r="4"/><circle cx="183" cy="469" r="4"/><circle cx="223" cy="469" r="4"/></g></g>
+          <text class="mono" x="39" y="508" text-anchor="middle">c0</text><text class="mono" x="79" y="508" text-anchor="middle">c1</text><text class="mono" x="129" y="508" text-anchor="middle">c2</text><text class="mono" x="169" y="508" text-anchor="middle">c3</text><text class="mono" x="209" y="508" text-anchor="middle">c4</text>
+          <text class="sm" x="293" y="508" text-anchor="middle">other objects</text>
+          <text class="sm" x="112" y="524" data-show="5" data-hi="5">staging (reserve_write)</text>
+          <text class="mono" x="22" y="524" data-show="6" data-hi="6">finish_write_and_reserve_read</text>
+
+          <path id="prefetch-h-ret-m" class="ln" data-hi="8" d="M120 530V562" marker-end="url(#ar)"/>
+          <text class="sm" x="128" y="550">RETRIEVE</text>
+
+          <rect class="bx gpu" data-hi="8" x="10" y="562" width="340" height="44" rx="8"/>
+          <text class="b" x="22" y="589">GPU KV blocks</text>
+          <g class="fgpu" data-show="8"><rect x="150" y="574" width="28" height="20" rx="3"/><rect x="184" y="574" width="28" height="20" rx="3"/><rect x="218" y="574" width="28" height="20" rx="3"/><rect x="252" y="574" width="28" height="20" rx="3"/><rect x="286" y="574" width="28" height="20" rx="3"/></g>
+
+          <g transform="translate(10 620)">
+            <rect class="fl1" x="0" y="0" width="18" height="14" rx="3"/><text class="sm" x="24" y="12">in L1</text>
+            <rect class="fl2" x="80" y="0" width="18" height="14" rx="3"/><text class="sm" x="104" y="12">only in L2</text>
+            <rect class="ln dash" x="200" y="0" width="18" height="14" rx="3"/><text class="sm" x="224" y="12">staging</text>
+            <circle class="facc" cx="9" cy="29" r="5"/><text class="sm" x="24" y="34">L1 read lock or L2 pin</text>
+            <rect class="fmute" x="200" y="22" width="18" height="14" rx="3"/><text class="sm" x="224" y="34">not found / other</text>
+          </g>
+
+          <circle class="tok" r="8" data-path="prefetch-h-lookup-m" data-step="1"/>
+          <circle class="tok l2" r="7" data-path="prefetch-h-l2a-m" data-step="3" data-dur="900"/>
+          <circle class="tok l2" r="7" data-path="prefetch-h-l2b-m" data-step="3" data-dur="900"/>
+          <circle class="tok l1" r="8" data-path="prefetch-h-lda-m" data-step="6"/>
+          <circle class="tok l1" r="8" data-path="prefetch-h-ldb-m" data-step="6" data-delay="400"/>
+          <circle class="tok" r="8" data-path="prefetch-h-hit-m" data-step="7"/>
+          <circle class="tok l1" r="8" data-path="prefetch-h-ret-m" data-step="8"/>
+          <circle class="tok l1" r="8" data-path="prefetch-h-ret-m" data-step="8" data-delay="300"/>
+        </svg>
+      </div>
+      <ol class="caps">
+        <li><span>vLLM's connector sends LOOKUP and keeps scheduling. The server hashes the prompt into chunks and hands the PrefetchController a <code>"prefix"</code>, <code>LOCK</code> request.</span></li>
+        <li><span>Once admitted under the watermark, the controller read-locks the chunks already in L1 (c0, c1). Locked chunks cannot be evicted.</span></li>
+        <li><span>It calls <code>lookup_and_lock</code> on every eligible L2 adapter in parallel. Each adapter pins what it has and answers with a bitmap.</span></li>
+        <li><span>The policy plans the grid: L1 first, then the lowest-indexed adapter. Adapter 0 serves c2 and c3, adapter 1 only c4. Group g1 has no c5, so the prefix ends there. Pins outside the plan are released.</span></li>
+        <li><span>Staging buffers for c2 to c4 are reserved in each adapter's affinity L1. If a reservation fails, that pin is dropped and the request is planned again.</span></li>
+        <li><span>Each adapter gets one load task. When it finishes, <code>finish_write_and_reserve_read</code> turns the staging into cached, read-locked objects, and the L2 pins are released.</span></li>
+        <li><span>Finish: the controller plans once more on the L1 locks, touches the hit in chunk order for LRU, and publishes 5 chunks (2 from L1, 3 from L2).</span></li>
+        <li><span>vLLM's next status poll gets the hit. The worker's RETRIEVE copies the locked chunks from L1 to the GPU. It never waits on L2.</span></li>
+      </ol>
+    </figure>
+  </div></div>
+  <div class="band"><div class="wrap">
+
+    <section class="sec" id="prefetch-grid">
+      <h2>A request is a grid, and every state is a bitmap over it</h2>
+      <p>The <code>PrefetchController</code> runs on its own background thread. The <code>StorageManager</code> builds one per server, with the policy from <code>--l2-prefetch-policy</code> and the cap from <code>--l2-prefetch-inflight-watermark</code>. <span class="src">distributed/storage_controllers/prefetch_controller.py:568 · distributed/storage_manager.py:256</span></p>
+      <p>Each row of the grid is one object group on one KV rank. Each column is one chunk. Lock sets, lookup results and plans are all bitmaps over that grid. Paths on this page are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code> or <code>vllm/</code>.</p>
+      
+      <div class="two">
+        <div>
+          <h3>Three maps hold the request's state</h3>
+          <table>
+            <tr><th>Map</th><th>Indexed by</th><th>Cells it marks</th></tr>
+            <tr><td><code>l1_locked_keys</code></td><td>L1 manager</td><td>Read-locked in L1 (resident, or loaded from L2)</td></tr>
+            <tr><td><code>l2_locked_keys</code></td><td>L2 adapter</td><td>Pinned by the adapter for this request</td></tr>
+            <tr><td><code>l1_reserved_keys</code></td><td>L1 manager</td><td>Staging reserved for an L2 load</td></tr>
+          </table>
+          <p class="src">distributed/storage_controllers/prefetch_controller.py:437</p>
+          <p>Every step leaves the maps consistent, so any error is handled one way: return every lock they record and publish zero hits. <span class="src">prefetch_controller.py:1898</span></p>
+        </div>
+        <div>
+          <h3><code>PrefetchTaskSpec</code> options</h3>
+          <table>
+            <tr><th>Field</th><th>Default</th><th>Values</th></tr>
+            <tr><td><code>fetching_policy</code></td><td><code>"prefix"</code></td><td><code>prefix</code>, <code>full</code>, <code>whole_chunk</code></td></tr>
+            <tr><td><code>lock_mode</code></td><td><code>LOCK</code></td><td><code>LOCK</code>, <code>NO_LOCK</code></td></tr>
+            <tr><td><code>allowed_l1_memory_tags</code> / <code>allowed_l2_memory_tags</code></td><td><code>None</code> (all)</td><td>Which L1s count as hits, which L2s to ask; an empty set allows none</td></tr>
+            <tr><td><code>priority</code></td><td><code>NORMAL</code></td><td><code>NORMAL</code>, <code>HIGH</code></td></tr>
+            <tr><td><code>held_bytes</code></td><td>0</td><td>L1 bytes an earlier leg of the same lookup already holds locked</td></tr>
+          </table>
+          <p class="src">distributed/api.py:676</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="sec" id="prefetch-path">
+      <h2>Nine steps from LOOKUP to RETRIEVE, and what each one holds</h2>
+      <p>The hero scene above shows one request. This map adds the branches, and marks which L1 bytes each phase counts against the admission cap.</p>
+      <figure class="fig"><div class="stage">
+        <svg class="dk" viewBox="0 0 1040 400" role="img" aria-label="Flow of a prefetch: vLLM, admission queue, lock L1 hits, L2 lookup-and-lock, plan, reserve staging, load and admit, finish, then RETRIEVE frees L1 and wakes the loop">
+          <rect class="bx" x="10" y="30" width="150" height="92" rx="8"/><text class="b" x="22" y="54">vLLM scheduler</text><text class="sm" x="22" y="74">LOOKUP, then poll</text><text class="sm" x="22" y="92">each step;</text><text class="sm" x="22" y="110">(None, True) until done</text>
+          <rect class="bx" x="220" y="30" width="150" height="92" rx="8"/><text class="b" x="232" y="54">Admission</text><text class="sm" x="232" y="74">HIGH queue, then FIFO</text><text class="sm" x="232" y="92">head checked against</text><text class="sm" x="232" y="110">the watermark</text>
+          <rect class="bx l1" x="430" y="30" width="150" height="92" rx="8"/><text class="b" x="442" y="54">Lock L1 hits</text><text class="sm" x="442" y="74">read-lock resident keys</text><text class="b sm" x="442" y="110">= prefetch-locked</text>
+          <rect class="bx l2" x="640" y="30" width="150" height="92" rx="8"/><text class="b" x="652" y="54">L2 lookup + lock</text><text class="sm" x="652" y="74">every eligible adapter,</text><text class="sm" x="652" y="92">in parallel</text><text class="b sm" x="652" y="110">= lookup reserve</text>
+          <rect class="bx" x="850" y="30" width="150" height="92" rx="8"/><text class="b" x="862" y="54">Plan</text><text class="sm" x="862" y="74">L1 first, lowest L2;</text><text class="sm" x="862" y="92">prefix / full /</text><text class="sm" x="862" y="110">whole_chunk</text>
+          <rect class="bx l1" x="850" y="230" width="150" height="92" rx="8"/><text class="b" x="862" y="254">Reserve staging</text><text class="sm" x="862" y="274">in the adapter's</text><text class="sm" x="862" y="292">affinity L1</text><text class="b sm" x="862" y="310">= staging</text>
+          <rect class="bx l1" x="640" y="230" width="150" height="92" rx="8"/><text class="b" x="652" y="254">Load + admit</text><text class="sm" x="652" y="274">per adapter, as each</text><text class="sm" x="652" y="292">finishes</text><text class="b sm" x="652" y="310">→ prefetch-locked</text>
+          <rect class="bx" x="430" y="230" width="150" height="92" rx="8"/><text class="b" x="442" y="254">Finish</text><text class="sm" x="442" y="274">replan on L1 locks,</text><text class="sm" x="442" y="292">touch in chunk order,</text><text class="sm" x="442" y="310">publish L1/L2 split</text>
+          <rect class="bx gpu" x="10" y="230" width="150" height="92" rx="8"/><text class="b" x="22" y="254">RETRIEVE</text><text class="sm" x="22" y="274">copy locked L1</text><text class="sm" x="22" y="292">to GPU,</text><text class="sm" x="22" y="310">release locks</text>
+
+          <path class="ln" d="M160 66H220" marker-end="url(#ar)"/><text class="sm" x="190" y="58" text-anchor="middle">LOOKUP</text>
+          <path class="ln" d="M370 66H430" marker-end="url(#ar)"/><text class="sm" x="400" y="58" text-anchor="middle">admitted</text>
+          <path class="ln" d="M580 66H640" marker-end="url(#ar)"/><text class="sm" x="610" y="58" text-anchor="middle">else</text>
+          <path class="ln" d="M790 66H850" marker-end="url(#ar)"/><text class="sm" x="820" y="58" text-anchor="middle">answered</text>
+          <path class="ln" d="M505 122V230" marker-end="url(#ar)"/><text class="sm" x="512" y="180">L1 serves all</text>
+          <path class="ln" d="M890 122V230" marker-end="url(#ar)"/><text class="sm" x="882" y="180" text-anchor="end">L2 cells</text>
+          <path class="ln dash" d="M960 230V122" marker-end="url(#ar)"/><text class="sm" x="966" y="160">l1_oom /</text><text class="sm" x="966" y="176">l1_contended:</text><text class="sm" x="966" y="192">replan</text>
+          <path class="ln" d="M850 276H790" marker-end="url(#ar)"/><text class="sm" x="820" y="346" text-anchor="middle">load task</text>
+          <path class="ln" d="M640 276H580" marker-end="url(#ar)"/><text class="sm" x="610" y="346" text-anchor="middle">loads done</text>
+          <path class="ln" d="M430 262L130 122" marker-end="url(#ar)"/><text class="sm" x="300" y="190">hit tokens</text>
+          <path class="ln" d="M60 122V230" marker-end="url(#ar)"/><text class="sm" x="66" y="180">next step</text>
+          <path class="ln dash" d="M160 300H250V122" marker-end="url(#ar)"/><text class="sm" x="166" y="318">frees L1, wakes loop</text>
+          <text class="sm" x="10" y="380">Bold labels name the admission term each phase's L1 bytes count as. Staging that a new plan cuts is deleted before any L2 read.</text>
+        </svg>
+<svg class="ph" viewBox="0 0 360 740" role="img" aria-label="Flow of a prefetch: vLLM, admission queue, lock L1 hits, L2 lookup-and-lock, plan, reserve staging, load and admit, finish, then RETRIEVE frees L1 and wakes the loop">
+          <rect class="bx" x="10" y="10" width="170" height="86" rx="8"/><text class="b" x="22" y="32">vLLM scheduler</text><text class="sm" x="22" y="52">LOOKUP, then poll each</text><text class="sm" x="22" y="68">step; (None, True)</text><text class="sm" x="22" y="84">until done</text>
+          <rect class="bx gpu" x="240" y="10" width="110" height="86" rx="8"/><text class="b" x="252" y="32">RETRIEVE</text><text class="sm" x="252" y="52">copy locked</text><text class="sm" x="252" y="68">L1 to GPU,</text><text class="sm" x="252" y="84">release locks</text>
+          <rect class="bx" x="34" y="126" width="276" height="62" rx="8"/><text class="b" x="46" y="145">Admission</text><text class="sm" x="46" y="163">HIGH queue, then FIFO; head</text><text class="sm" x="46" y="179">checked against the watermark</text>
+          <rect class="bx l1" x="34" y="214" width="276" height="46" rx="8"/><text class="b" x="46" y="233">Lock L1 hits</text><text class="b sm" x="298" y="233" text-anchor="end">= prefetch-locked</text><text class="sm" x="46" y="251">read-lock resident keys</text>
+          <rect class="bx l2" x="34" y="286" width="276" height="46" rx="8"/><text class="b" x="46" y="305">L2 lookup + lock</text><text class="b sm" x="298" y="305" text-anchor="end">= lookup reserve</text><text class="sm" x="46" y="323">every eligible adapter, in parallel</text>
+          <rect class="bx" x="34" y="358" width="276" height="62" rx="8"/><text class="b" x="46" y="377">Plan</text><text class="sm" x="46" y="395">L1 first, lowest L2;</text><text class="sm" x="46" y="411">prefix / full / whole_chunk</text>
+          <rect class="bx l1" x="34" y="468" width="276" height="46" rx="8"/><text class="b" x="46" y="487">Reserve staging</text><text class="b sm" x="298" y="487" text-anchor="end">= staging</text><text class="sm" x="46" y="505">in the adapter's affinity L1</text>
+          <rect class="bx l1" x="34" y="540" width="276" height="46" rx="8"/><text class="b" x="46" y="559">Load + admit</text><text class="b sm" x="298" y="559" text-anchor="end">→ prefetch-locked</text><text class="sm" x="46" y="577">per adapter, as each finishes</text>
+          <rect class="bx" x="34" y="612" width="276" height="62" rx="8"/><text class="b" x="46" y="631">Finish</text><text class="sm" x="46" y="649">replan on L1 locks, touch in chunk</text><text class="sm" x="46" y="665">order, publish L1/L2 split</text>
+
+          <path class="ln" d="M180 60H240" marker-end="url(#ar)"/><text class="sm" x="210" y="50" text-anchor="middle">next step</text>
+          <path class="ln" d="M100 96V126" marker-end="url(#ar)"/><text class="sm" x="92" y="115" text-anchor="end">LOOKUP</text>
+          <path class="ln dash" d="M290 96V126" marker-end="url(#ar)"/><text class="sm" x="282" y="115" text-anchor="end">frees L1, wakes loop</text>
+          <path class="ln" d="M120 188V214" marker-end="url(#ar)"/><text class="sm" x="128" y="205">admitted</text>
+          <path class="ln" d="M120 260V286" marker-end="url(#ar)"/><text class="sm" x="128" y="277">else</text>
+          <path class="ln" d="M310 237H340V643H310" marker-end="url(#ar)"/><text class="sm" x="334" y="277" text-anchor="end">L1 serves all</text>
+          <path class="ln" d="M120 332V358" marker-end="url(#ar)"/><text class="sm" x="128" y="349">answered</text>
+          <path class="ln" d="M120 420V468" marker-end="url(#ar)"/><text class="sm" x="128" y="448">L2 cells</text>
+          <path class="ln dash" d="M280 468V420" marker-end="url(#ar)"/><text class="sm" x="272" y="434" text-anchor="end">l1_oom /</text><text class="sm" x="272" y="448" text-anchor="end">l1_contended:</text><text class="sm" x="272" y="462" text-anchor="end">replan</text>
+          <path class="ln" d="M120 514V540" marker-end="url(#ar)"/><text class="sm" x="128" y="531">load task</text>
+          <path class="ln" d="M120 586V612" marker-end="url(#ar)"/><text class="sm" x="128" y="603">loads done</text>
+          <path class="ln" d="M34 643H20V96" marker-end="url(#ar)"/><text class="sm" x="26" y="603">hit tokens</text>
+          <text class="sm" x="10" y="698">Bold labels name the admission term each</text>
+          <text class="sm" x="10" y="714">phase's L1 bytes count as. Staging that a new</text>
+          <text class="sm" x="10" y="730">plan cuts is deleted before any L2 read.</text>
+        </svg></div>
+        <figcaption>A prefetch holds L1 from admission until vLLM reads it, and the watermark counts all of it. A request that allows no L2 adapter, or a server with none attached, skips the queue: it runs lock, plan and finish on the caller's thread and is done when <code>submit_prefetch_request</code> returns. <span class="src">prefetch_controller.py:764</span></figcaption>
+      </figure>
+      <ol class="flow">
+        <li><div><b>vLLM sends LOOKUP and moves on.</b> <code>get_num_new_matched_tokens</code> calls <code>maybe_submit_lookup_request</code> from where vLLM's own prefix-cache hit ends, without waiting for the ack. With <code>lmcache.mp.eager_prefetch=true</code> the lookup goes out earlier, when the request enters the waiting queue. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1525, :1611</span></div></li>
+        <li><div><b>The server builds the spec.</b> It hashes the prompt into chunks and asks the KV load policy, which may decline. The prefix vLLM already holds is touched for LRU but not locked. The rest becomes a <code>"prefix"</code>, <code>LOCK</code> spec. <span class="src">multiprocess/modules/lookup.py:513, :575</span></div></li>
+        <li><div><b>Queue and admit.</b> The request waits in a FIFO until L1 has room (<a href="#prefetch-admission">below</a>).</div></li>
+        <li><div><b>Lock L1 hits.</b> Every key resident in an allowed L1 is read-locked once per reader of its row (<code>num_kv_readers</code>, e.g. 8 for a TP=8 group stored once). If L1 alone serves the request, it finishes here. <span class="src">prefetch_controller.py:1350, :411</span></div></li>
+        <li><div><b>Lookup-and-lock on every eligible L2 adapter, in parallel.</b> An adapter is skipped when it is draining or its memory tags are not allowed. The phase ends when the slowest adapter answers. <span class="src">prefetch_controller.py:1666</span></div></li>
+        <li><div><b>Plan.</b> The policy assigns each needed cell to one tier; every lock outside the plan is released. <span class="src">prefetch_controller.py:1401</span></div></li>
+        <li><div><b>Reserve staging</b> in each adapter's one affinity L1. A failed reservation (<code>l1_oom</code>, or <code>l1_contended</code>: the key sits in an L1 this request may not read) drops that L2 pin and the request is planned again. <span class="src">prefetch_controller.py:1485</span></div></li>
+        <li><div><b>Load and admit, per adapter.</b> Loaded objects become cached and read-locked; failed ones are deleted and counted as <code>not_found</code>. A fast adapter does not wait for a slow one. <span class="src">prefetch_controller.py:1701</span></div></li>
+        <li><div><b>Finish.</b> The policy plans once more on the L1 locks alone, so a short load leaves no unusable cell locked. The hit is touched in chunk order, then published with an L1/L2 split. <span class="src">prefetch_controller.py:1809</span></div></li>
+      </ol>
+    </section>
+
+    <section class="sec" id="prefetch-policy">
+      <h2>The lowest-indexed L2 serves a chunk; the policy decides if it stays in L1</h2>
+      <p>The prefetch policy is pure. <code>plan_load</code> turns the lock maps into a plan. <code>plan_l1_retention</code> decides whether each loaded key stays in L1 after vLLM reads it. <span class="src">distributed/storage_controllers/prefetch_policy.py:118</span></p>
+      <table>
+        <tr><th><code>--l2-prefetch-policy</code></th><th>Plan</th><th>Loaded chunks after the read</th></tr>
+        <tr><td><code>default</code></td><td>L1 first, then the lowest-indexed L2 adapter</td><td>Stay cached in L1</td></tr>
+        <tr><td><code>skip_l1</code></td><td>Same</td><td>Deleted once the reader finishes</td></tr>
+        <tr><td><code>retain</code></td><td>Deprecated alias of <code>default</code>; logs a warning</td><td>Stay cached</td></tr>
+      </table>
+      <div class="cards">
+        <div class="card"><span class="tag">Order, not speed</span><h3>First adapter wins</h3><p>All adapters are asked in parallel, but the lowest-indexed one that has a chunk serves it, not the fastest to answer.</p></div>
+        <div class="card"><span class="tag">L1 as a buffer</span><h3>Pair <code>skip_l1</code> with <code>skip_l1</code></h3><p>Use it with <code>--l2-store-policy skip_l1</code> when L1 is only a buffer in front of L2. <span class="src">prefetch_policy.py:308</span></p></div>
+        <div class="card"><span class="tag">NO_LOCK</span><h3>Always retained</h3><p>Under <code>NO_LOCK</code>, every loaded key is retained whatever the policy says. <span class="src">prefetch_controller.py:1651</span></p></div>
+      </div>
+    </section>
+
+    <section class="sec" id="prefetch-fetching">
+      <h2>prefix, full and whole_chunk choose which found cells are worth loading</h2>
+      <p>The fetching policy is set per request. It runs on the combined map of what L1 and the L2 adapters found. <span class="src">distributed/api.py:36</span></p>
+      <figure class="scene" id="prefetch-fetch" aria-label="Fetching policies on one found map" data-pace="4200">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 780 240" role="img" aria-label="A grid of three object groups by eight chunks; the prefix, full and whole_chunk policies each select a different set of cells">
+<text class="mono" x="116" y="48" text-anchor="middle">c0</text>
+<text class="mono" x="164" y="48" text-anchor="middle">c1</text>
+<text class="mono" x="212" y="48" text-anchor="middle">c2</text>
+<text class="mono" x="260" y="48" text-anchor="middle">c3</text>
+<text class="mono" x="308" y="48" text-anchor="middle">c4</text>
+<text class="mono" x="356" y="48" text-anchor="middle">c5</text>
+<text class="mono" x="404" y="48" text-anchor="middle">c6</text>
+<text class="mono" x="452" y="48" text-anchor="middle">c7</text>
+<text class="sm" x="82" y="78" text-anchor="end">group 0</text>
+<rect class="fl1" x="96" y="58" width="40" height="30" rx="4"/>
+<rect class="ln" x="93" y="55" width="46" height="36" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl1" x="144" y="58" width="40" height="30" rx="4"/>
+<rect class="ln" x="141" y="55" width="46" height="36" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="192" y="58" width="40" height="30" rx="4"/>
+<rect class="ln" x="189" y="55" width="46" height="36" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl1" x="240" y="58" width="40" height="30" rx="4"/>
+<rect class="ln" x="237" y="55" width="46" height="36" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="ln dash soft" x="288" y="58" width="40" height="30" rx="4"/>
+<rect class="fl2" x="336" y="58" width="40" height="30" rx="4" data-dim="2,4"/>
+<rect class="ln" x="333" y="55" width="46" height="36" rx="6" data-show="3" data-hi="3"/>
+<rect class="fl2" x="384" y="58" width="40" height="30" rx="4" data-dim="2"/>
+<rect class="ln" x="381" y="55" width="46" height="36" rx="6" data-show="3,4" data-hi="3,4"/>
+<rect class="fl2" x="432" y="58" width="40" height="30" rx="4" data-dim="2"/>
+<rect class="ln" x="429" y="55" width="46" height="36" rx="6" data-show="3,4" data-hi="3,4"/>
+<text class="sm" x="82" y="118" text-anchor="end">group 1</text>
+<rect class="fl1" x="96" y="98" width="40" height="30" rx="4"/>
+<rect class="ln" x="93" y="95" width="46" height="36" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl1" x="144" y="98" width="40" height="30" rx="4"/>
+<rect class="ln" x="141" y="95" width="46" height="36" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl1" x="192" y="98" width="40" height="30" rx="4"/>
+<rect class="ln" x="189" y="95" width="46" height="36" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="240" y="98" width="40" height="30" rx="4"/>
+<rect class="ln" x="237" y="95" width="46" height="36" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="288" y="98" width="40" height="30" rx="4" data-dim="2,4"/>
+<rect class="ln" x="285" y="95" width="46" height="36" rx="6" data-show="3" data-hi="3"/>
+<rect class="ln dash soft" x="336" y="98" width="40" height="30" rx="4"/>
+<rect class="fl2" x="384" y="98" width="40" height="30" rx="4" data-dim="2"/>
+<rect class="ln" x="381" y="95" width="46" height="36" rx="6" data-show="3,4" data-hi="3,4"/>
+<rect class="fl2" x="432" y="98" width="40" height="30" rx="4" data-dim="2"/>
+<rect class="ln" x="429" y="95" width="46" height="36" rx="6" data-show="3,4" data-hi="3,4"/>
+<text class="sm" x="82" y="158" text-anchor="end">group 2</text>
+<rect class="fl1" x="96" y="138" width="40" height="30" rx="4"/>
+<rect class="ln" x="93" y="135" width="46" height="36" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="144" y="138" width="40" height="30" rx="4"/>
+<rect class="ln" x="141" y="135" width="46" height="36" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="192" y="138" width="40" height="30" rx="4"/>
+<rect class="ln" x="189" y="135" width="46" height="36" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="240" y="138" width="40" height="30" rx="4"/>
+<rect class="ln" x="237" y="135" width="46" height="36" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="288" y="138" width="40" height="30" rx="4" data-dim="2,4"/>
+<rect class="ln" x="285" y="135" width="46" height="36" rx="6" data-show="3" data-hi="3"/>
+<rect class="fl2" x="336" y="138" width="40" height="30" rx="4" data-dim="2,4"/>
+<rect class="ln" x="333" y="135" width="46" height="36" rx="6" data-show="3" data-hi="3"/>
+<rect class="fl2" x="384" y="138" width="40" height="30" rx="4" data-dim="2"/>
+<rect class="ln" x="381" y="135" width="46" height="36" rx="6" data-show="3,4" data-hi="3,4"/>
+<rect class="fl2" x="432" y="138" width="40" height="30" rx="4" data-dim="2"/>
+<rect class="ln" x="429" y="135" width="46" height="36" rx="6" data-show="3,4" data-hi="3,4"/>
+<path class="ln dash" data-show="2" d="M284 52V178"/>
+<text class="sm" x="284" y="194" text-anchor="middle" data-show="2">prefix ends: group 0 misses c4</text>
+
+            <text class="sm b" x="332" y="194" text-anchor="middle" data-show="4">c4, c5 dropped</text>
+            <rect class="grp" x="520" y="40" width="250" height="122" rx="8"/>
+            <g data-show="1"><text class="b" x="536" y="70">What was found</text><text class="sm" x="536" y="94">22 cells across L1 and L2.</text><text class="sm" x="536" y="112">Dashed: no tier has it.</text></g>
+            <g data-show="2"><text class="b mono" x="536" y="70">"prefix"</text><text class="sm" x="536" y="94">Engine lookups. Loads 12 cells:</text><text class="sm" x="536" y="112">c0 to c3, where every group hits.</text><text class="sm" x="536" y="130">L1 and L2 hits mix freely.</text></g>
+            <g data-show="3"><text class="b mono" x="536" y="70">"full"</text><text class="sm" x="536" y="94">Warm prefetch, P2P. Loads all</text><text class="sm" x="536" y="112">22 found cells; groups are</text><text class="sm" x="536" y="130">independent.</text></g>
+            <g data-show="4"><text class="b mono" x="536" y="70">"whole_chunk"</text><text class="sm" x="536" y="94">CacheBlend sparse leg. Loads 18:</text><text class="sm" x="536" y="112">a chunk only if every group has it.</text><text class="sm" x="536" y="130">c4, c5 cost no L2 read.</text></g>
+            <g transform="translate(96 214)"><rect class="fl1" x="0" y="0" width="18" height="14" rx="3"/><text class="sm" x="24" y="12">found in L1</text><rect class="fl2" x="110" y="0" width="18" height="14" rx="3"/><text class="sm" x="134" y="12">found in L2</text><rect class="ln" x="230" y="0" width="18" height="14" rx="3"/><text class="sm" x="254" y="12">selected</text></g>
+          </svg>
+<svg class="ph" viewBox="0 0 360 284" role="img" aria-label="A grid of three object groups by eight chunks; the prefix, full and whole_chunk policies each select a different set of cells">
+<text class="mono" x="75" y="24" text-anchor="middle">c0</text>
+<text class="mono" x="111" y="24" text-anchor="middle">c1</text>
+<text class="mono" x="147" y="24" text-anchor="middle">c2</text>
+<text class="mono" x="183" y="24" text-anchor="middle">c3</text>
+<text class="mono" x="219" y="24" text-anchor="middle">c4</text>
+<text class="mono" x="255" y="24" text-anchor="middle">c5</text>
+<text class="mono" x="291" y="24" text-anchor="middle">c6</text>
+<text class="mono" x="327" y="24" text-anchor="middle">c7</text>
+<text class="sm" x="52" y="51" text-anchor="end">group 0</text>
+<rect class="fl1" x="60" y="34" width="30" height="26" rx="4"/>
+<rect class="ln" x="57" y="31" width="36" height="32" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl1" x="96" y="34" width="30" height="26" rx="4"/>
+<rect class="ln" x="93" y="31" width="36" height="32" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="132" y="34" width="30" height="26" rx="4"/>
+<rect class="ln" x="129" y="31" width="36" height="32" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl1" x="168" y="34" width="30" height="26" rx="4"/>
+<rect class="ln" x="165" y="31" width="36" height="32" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="ln dash soft" x="204" y="34" width="30" height="26" rx="4"/>
+<rect class="fl2" x="240" y="34" width="30" height="26" rx="4" data-dim="2,4"/>
+<rect class="ln" x="237" y="31" width="36" height="32" rx="6" data-show="3" data-hi="3"/>
+<rect class="fl2" x="276" y="34" width="30" height="26" rx="4" data-dim="2"/>
+<rect class="ln" x="273" y="31" width="36" height="32" rx="6" data-show="3,4" data-hi="3,4"/>
+<rect class="fl2" x="312" y="34" width="30" height="26" rx="4" data-dim="2"/>
+<rect class="ln" x="309" y="31" width="36" height="32" rx="6" data-show="3,4" data-hi="3,4"/>
+<text class="sm" x="52" y="87" text-anchor="end">group 1</text>
+<rect class="fl1" x="60" y="70" width="30" height="26" rx="4"/>
+<rect class="ln" x="57" y="67" width="36" height="32" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl1" x="96" y="70" width="30" height="26" rx="4"/>
+<rect class="ln" x="93" y="67" width="36" height="32" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl1" x="132" y="70" width="30" height="26" rx="4"/>
+<rect class="ln" x="129" y="67" width="36" height="32" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="168" y="70" width="30" height="26" rx="4"/>
+<rect class="ln" x="165" y="67" width="36" height="32" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="204" y="70" width="30" height="26" rx="4" data-dim="2,4"/>
+<rect class="ln" x="201" y="67" width="36" height="32" rx="6" data-show="3" data-hi="3"/>
+<rect class="ln dash soft" x="240" y="70" width="30" height="26" rx="4"/>
+<rect class="fl2" x="276" y="70" width="30" height="26" rx="4" data-dim="2"/>
+<rect class="ln" x="273" y="67" width="36" height="32" rx="6" data-show="3,4" data-hi="3,4"/>
+<rect class="fl2" x="312" y="70" width="30" height="26" rx="4" data-dim="2"/>
+<rect class="ln" x="309" y="67" width="36" height="32" rx="6" data-show="3,4" data-hi="3,4"/>
+<text class="sm" x="52" y="123" text-anchor="end">group 2</text>
+<rect class="fl1" x="60" y="106" width="30" height="26" rx="4"/>
+<rect class="ln" x="57" y="103" width="36" height="32" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="96" y="106" width="30" height="26" rx="4"/>
+<rect class="ln" x="93" y="103" width="36" height="32" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="132" y="106" width="30" height="26" rx="4"/>
+<rect class="ln" x="129" y="103" width="36" height="32" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="168" y="106" width="30" height="26" rx="4"/>
+<rect class="ln" x="165" y="103" width="36" height="32" rx="6" data-show="2,3,4" data-hi="2,3,4"/>
+<rect class="fl2" x="204" y="106" width="30" height="26" rx="4" data-dim="2,4"/>
+<rect class="ln" x="201" y="103" width="36" height="32" rx="6" data-show="3" data-hi="3"/>
+<rect class="fl2" x="240" y="106" width="30" height="26" rx="4" data-dim="2,4"/>
+<rect class="ln" x="237" y="103" width="36" height="32" rx="6" data-show="3" data-hi="3"/>
+<rect class="fl2" x="276" y="106" width="30" height="26" rx="4" data-dim="2"/>
+<rect class="ln" x="273" y="103" width="36" height="32" rx="6" data-show="3,4" data-hi="3,4"/>
+<rect class="fl2" x="312" y="106" width="30" height="26" rx="4" data-dim="2"/>
+<rect class="ln" x="309" y="103" width="36" height="32" rx="6" data-show="3,4" data-hi="3,4"/>
+<path class="ln dash" data-show="2" d="M201 28V138"/>
+<text class="sm" x="201" y="154" text-anchor="middle" data-show="2">prefix ends: group 0 misses c4</text>
+<text class="sm b" x="237" y="154" text-anchor="middle" data-show="4">c4, c5 dropped</text>
+<rect class="grp" x="10" y="166" width="340" height="86" rx="8"/>
+<g data-show="1"><text class="b" x="24" y="190">What was found</text><text class="sm" x="24" y="210">22 cells across L1 and L2.</text><text class="sm" x="24" y="226">Dashed: no tier has it.</text></g>
+<g data-show="2"><text class="b mono" x="24" y="190">"prefix"</text><text class="sm" x="24" y="210">Engine lookups. Loads 12 cells:</text><text class="sm" x="24" y="226">c0 to c3, where every group hits.</text><text class="sm" x="24" y="242">L1 and L2 hits mix freely.</text></g>
+<g data-show="3"><text class="b mono" x="24" y="190">"full"</text><text class="sm" x="24" y="210">Warm prefetch, P2P. Loads all</text><text class="sm" x="24" y="226">22 found cells; groups are</text><text class="sm" x="24" y="242">independent.</text></g>
+<g data-show="4"><text class="b mono" x="24" y="190">"whole_chunk"</text><text class="sm" x="24" y="210">CacheBlend sparse leg. Loads 18:</text><text class="sm" x="24" y="226">a chunk only if every group has it.</text><text class="sm" x="24" y="242">c4, c5 cost no L2 read.</text></g>
+<g transform="translate(10 264)"><rect class="fl1" x="0" y="0" width="18" height="14" rx="3"/><text class="sm" x="24" y="12">found in L1</text><rect class="fl2" x="116" y="0" width="18" height="14" rx="3"/><text class="sm" x="140" y="12">found in L2</text><rect class="ln" x="232" y="0" width="18" height="14" rx="3"/><text class="sm" x="256" y="12">selected</text></g>
+</svg>
+        </div>
+        <ol class="caps">
+          <li><span>The found map after L1 locks and L2 <code>lookup_and_lock</code>: three object groups by eight chunks, each cell found in L1, in L2, or nowhere.</span></li>
+          <li><span><code>"prefix"</code> (engine lookups): vLLM can only use a contiguous prefix. Hits from all tiers are combined and cut where any group first misses (c4). An L2 prefix can continue with L1 chunks. Sliding-window and recurrent groups only need their last few chunks before the cut.</span></li>
+          <li><span><code>"full"</code> (warm prefetch, P2P): every found cell is loaded. Rows are independent, so group 0's c5 is loaded although group 1 misses it.</span></li>
+          <li><span><code>"whole_chunk"</code> (CacheBlend sparse leg): like <code>"full"</code>, but a chunk is loaded only if every group has it. A blended chunk is useless unless all its object groups arrive, so c4 and c5 are dropped before any L2 read.</span></li>
+        </ol>
+      </figure>
+      <div class="cards">
+        <div class="card"><h3>No sliding windows outside prefix</h3><p><code>"full"</code> and <code>"whole_chunk"</code> refuse sliding-window rows and return an empty plan. <span class="src">prefetch_policy.py:259</span></p></div>
+        <div class="card"><h3>Whole chunk is checked twice</h3><p>A chunk some group misses, or cannot stage in L1, is dropped before it costs an L2 read. <span class="src">prefetch_policy.py:268</span></p></div>
+        <div class="card"><h3>Staging is per whole object</h3><p>A request's worst case is the size of every object in every row. <span class="src">prefetch_controller.py:102</span></p></div>
+      </div>
+    </section>
+
+    <section class="sec" id="prefetch-lock">
+      <h2>LOCK holds chunks until vLLM reads them; NO_LOCK lets them go at finish</h2>
+      <p>Lock mode decides what happens between "loaded" and "read". Engine lookups use <code>LOCK</code>; warm prefetch uses <code>NO_LOCK</code>. <span class="src">distributed/api.py:267</span></p>
+      <figure class="fig"><div class="stage">
+        <svg class="dk" viewBox="0 0 860 240" role="img" aria-label="Two timelines: under LOCK the chunks stay read-locked from load until vLLM's RETRIEVE; under NO_LOCK the locks are released at finish and the chunks are resident but evictable">
+          <g class="sm"><path class="ln dash soft" d="M160 20V196"/><path class="ln dash soft" d="M300 20V196"/><path class="ln dash soft" d="M440 20V196"/><path class="ln dash soft" d="M640 20V196"/></g>
+          <text class="sm" x="160" y="214" text-anchor="middle">admitted</text><text class="sm" x="300" y="214" text-anchor="middle">load lands</text><text class="sm" x="440" y="214" text-anchor="middle">finish, publish</text><text class="sm" x="640" y="214" text-anchor="middle">vLLM RETRIEVE</text>
+          <text class="b" x="10" y="50">LOCK</text><text class="sm" x="10" y="68">engine lookups</text>
+          <rect class="bx l2" x="160" y="44" width="140" height="30" rx="5"/><text class="sm" x="170" y="64">L2 pinned, staging</text>
+          <rect class="bx l1 on" x="300" y="44" width="340" height="30" rx="5"/><text class="sm" x="312" y="64">read-locked: not evictable; counts as prefetch-locked</text>
+          <rect class="grp" x="640" y="44" width="200" height="30" rx="5"/><text class="sm" x="650" y="64">unlocked; policy keeps or deletes</text>
+          <text class="b" x="10" y="140">NO_LOCK</text><text class="sm" x="10" y="158">warm prefetch</text>
+          <rect class="bx l2" x="160" y="134" width="140" height="30" rx="5"/><text class="sm" x="170" y="154">L2 pinned, staging</text>
+          <rect class="bx l1 on" x="300" y="134" width="140" height="30" rx="5"/><text class="sm" x="310" y="154">locked inside prefetch</text>
+          <rect class="grp" x="440" y="134" width="400" height="30" rx="5"/><text class="sm" x="450" y="154">resident and unlocked: evictable at once; always retained</text>
+          <text class="sm" x="446" y="184">finish_read releases the locks</text>
+        </svg>
+<svg class="ph" viewBox="0 0 360 400" role="img" aria-label="Two timelines: under LOCK the chunks stay read-locked from load until vLLM's RETRIEVE; under NO_LOCK the locks are released at finish and the chunks are resident but evictable">
+          <text class="sm" x="8" y="36">time ↓</text>
+          <text class="b" x="147" y="20" text-anchor="middle">LOCK</text><text class="sm" x="147" y="36" text-anchor="middle">engine lookups</text>
+          <text class="b" x="289" y="20" text-anchor="middle">NO_LOCK</text><text class="sm" x="289" y="36" text-anchor="middle">warm prefetch</text>
+          <g><path class="ln dash soft" d="M8 52H356"/><path class="ln dash soft" d="M8 122H356"/><path class="ln dash soft" d="M8 202H356"/><path class="ln dash soft" d="M8 312H356"/></g>
+          <text class="sm" x="8" y="68">admitted</text><text class="sm" x="8" y="138">load</text><text class="sm" x="8" y="154">lands</text><text class="sm" x="8" y="218">finish,</text><text class="sm" x="8" y="234">publish</text><text class="sm" x="8" y="328">vLLM</text><text class="sm" x="8" y="344">RETRIEVE</text>
+
+          <rect class="bx l2" x="80" y="55" width="134" height="64" rx="5"/><text class="sm" x="88" y="76">L2 pinned,</text><text class="sm" x="88" y="92">staging</text>
+          <rect class="bx l1 on" x="80" y="125" width="134" height="184" rx="5"/><text class="sm" x="88" y="146">read-locked:</text><text class="sm" x="88" y="162">not evictable;</text><text class="sm" x="88" y="178">counts as</text><text class="sm" x="88" y="194">prefetch-locked</text>
+          <rect class="grp" x="80" y="315" width="134" height="76" rx="5"/><text class="sm" x="88" y="336">unlocked; policy</text><text class="sm" x="88" y="352">keeps or deletes</text>
+
+          <rect class="bx l2" x="222" y="55" width="134" height="64" rx="5"/><text class="sm" x="230" y="76">L2 pinned,</text><text class="sm" x="230" y="92">staging</text>
+          <rect class="bx l1 on" x="222" y="125" width="134" height="74" rx="5"/><text class="sm" x="230" y="146">locked inside</text><text class="sm" x="230" y="162">prefetch</text>
+          <rect class="grp" x="222" y="205" width="134" height="186" rx="5"/>
+          <text class="mono" x="230" y="226">finish_read</text><text class="sm" x="230" y="242">releases the locks</text>
+          <text class="sm" x="230" y="270">resident and</text><text class="sm" x="230" y="286">unlocked:</text><text class="sm" x="230" y="302">evictable at once;</text><text class="sm" x="230" y="318">always retained</text>
+        </svg></div>
+        <figcaption>Under <code>NO_LOCK</code>, finish releases the locks the prefetch took with <code>finish_read</code>. It never loads into a shadow L1 (a borrowed view of a peer's memory), because a view cannot outlive the locks it gives up. <span class="src">prefetch_controller.py:1831, :1677</span></figcaption>
+      </figure>
+    </section>
+
+    <section class="sec" id="prefetch-admission">
+      <h2>Admission: prefetch may hold at most half of L1</h2>
+      <p>Each in-flight prefetch holds L1 that nobody can use yet. Too much crowds out cached chunks; too little leaves L2 bandwidth idle. So the cap is a fraction of L1, not a request count.</p>
+      <p>The head of the queue starts only when both rules hold in every L1 that an active L2 adapter loads into. <span class="src">prefetch_controller.py:1239</span></p>
+      <pre><code>staging + lookup reserve + prefetch-locked + request &lt;= watermark x L1 capacity
+free - lookup reserve &gt;= request</code></pre>
+      <figure class="scene" id="prefetch-admit" aria-label="Watermark admission with a FIFO and a HIGH queue" data-pace="4400">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 780 330" role="img" aria-label="Two queues feed an admission check against an L1 bar with a watermark line at half capacity">
+            <text class="b" x="10" y="44">HIGH queue</text>
+            <rect class="grp" x="130" y="22" width="300" height="34" rx="6"/>
+            <text class="b" x="10" y="92">NORMAL FIFO</text>
+            <rect class="grp" x="130" y="70" width="300" height="34" rx="6"/>
+            <g data-show="4"><rect class="bx" data-hi="4" x="136" y="27" width="62" height="24" rx="4"/><text x="167" y="44" text-anchor="middle" class="b">H 10%</text></g>
+            <g data-show="1"><rect class="bx" data-hi="1" x="136" y="75" width="62" height="24" rx="4"/><text x="167" y="92" text-anchor="middle">A 25%</text><rect class="bx" x="204" y="75" width="62" height="24" rx="4"/><text x="235" y="92" text-anchor="middle">B 10%</text><rect class="bx" x="272" y="75" width="62" height="24" rx="4"/><text x="303" y="92" text-anchor="middle">C</text></g>
+            <g data-show="2-4"><rect class="bx" data-hi="3" x="136" y="75" width="62" height="24" rx="4"/><text x="167" y="92" text-anchor="middle">B 10%</text><rect class="bx" x="204" y="75" width="62" height="24" rx="4"/><text x="235" y="92" text-anchor="middle">C</text></g>
+            <g data-show="5"><rect class="bx" data-hi="5" x="136" y="75" width="62" height="24" rx="4"/><text x="167" y="92" text-anchor="middle">R 70%</text></g>
+            <text class="sm" x="136" y="122">head is the left chip; only the head is checked</text>
+            <rect class="bx" x="560" y="22" width="210" height="82" rx="8"/>
+            <text class="b" x="572" y="44">In flight</text>
+            <text class="sm" x="572" y="66" data-show="1">earlier requests, unread</text>
+            <text class="sm" x="572" y="66" data-show="2-4">A (lookup phase)</text>
+            <text class="sm" x="572" y="84" data-show="4">next: H, before B</text>
+            <text class="sm" x="572" y="66" data-show="5">nothing</text>
+            <path class="ln" d="M430 63H560" marker-end="url(#ar)"/><text class="sm" x="495" y="56" text-anchor="middle">admit?</text>
+
+            <text class="b" x="60" y="152">One L1 that an L2 adapter loads into</text>
+            <rect class="bx l1" x="60" y="162" width="600" height="40" rx="4"/>
+            <rect class="fmute" x="540" y="164" width="118" height="36"/><text class="sm" x="600" y="186" text-anchor="middle">other cached</text>
+            <g data-show="1"><rect class="fl2" x="62" y="164" width="88" height="36"/><rect class="fl1" x="150" y="164" width="120" height="36"/><rect class="ln dash" data-hi="1" x="270" y="164" width="150" height="36"/><text class="b" x="345" y="187" text-anchor="middle" data-hi="1">A</text></g>
+            <g data-show="2"><rect class="fl2" x="62" y="164" width="88" height="36"/><rect class="fl1" x="150" y="164" width="30" height="36"/><rect class="ln dash" data-hi="2" x="180" y="164" width="150" height="36"/><text class="b" x="255" y="187" text-anchor="middle">A</text></g>
+            <g data-show="3"><rect class="fl2" x="62" y="164" width="88" height="36"/><rect class="fl1" x="150" y="164" width="30" height="36"/><rect class="w" x="180" y="164" width="150" height="36"/><rect class="grp" x="180" y="164" width="150" height="36"/><text class="sm" x="255" y="187" text-anchor="middle">A lookup reserve</text><rect class="ln dash" data-hi="3" x="330" y="164" width="60" height="36"/><text class="b" x="344" y="187" text-anchor="middle">B</text></g>
+            <g data-show="4"><rect class="fl2" x="62" y="164" width="88" height="36"/><rect class="grp" x="150" y="164" width="150" height="36"/><text class="sm" x="225" y="187" text-anchor="middle">A lookup reserve</text><rect class="ln dash" data-hi="4" x="300" y="164" width="60" height="36"/><text class="b" x="330" y="187" text-anchor="middle">H</text><rect class="fl1" x="360" y="164" width="30" height="36" data-dim="4"/></g>
+            <g data-show="5"><rect class="ln dash" data-hi="5" x="62" y="164" width="420" height="36"/><text class="b" x="270" y="187" text-anchor="middle">R</text></g>
+            <rect class="facc" x="359" y="148" width="3" height="66"/>
+            <text class="sm b" x="360" y="230" text-anchor="middle">watermark 0.5</text>
+            <text class="sm" x="60" y="230">0</text><text class="sm" x="660" y="230" text-anchor="end">capacity</text>
+
+            <text x="60" y="262" data-show="1">15 + 20 + 25 = 60% &gt; 50%: A waits, and B waits behind it.</text>
+            <text x="60" y="262" data-show="2">15 + 5 + 25 = 45% ≤ 50%, and free room fits A: A starts.</text>
+            <text x="60" y="262" data-show="3">15 + 5 + 25 + 10 = 55% &gt; 50%: B waits, though staging still reads 15%.</text>
+            <text x="60" y="262" data-show="4">15 + 25 + 10 = 50% ≤ 50%: H's own prefix locks (held_bytes) don't count.</text>
+            <text x="60" y="262" data-show="5">Nothing in flight, nothing prefetch-locked: R starts anyway.</text>
+
+            <g transform="translate(60 290)"><rect class="fl2" x="0" y="0" width="18" height="14" rx="3"/><text class="sm" x="24" y="12">staging</text><rect class="grp" x="90" y="0" width="18" height="14" rx="3"/><text class="sm" x="114" y="12">lookup reserve</text><rect class="fl1" x="226" y="0" width="18" height="14" rx="3"/><text class="sm" x="250" y="12">prefetch-locked</text><rect class="ln dash" x="366" y="0" width="18" height="14" rx="3"/><text class="sm" x="390" y="12">request (worst case)</text><rect class="fmute" x="530" y="0" width="18" height="14" rx="3"/><text class="sm" x="554" y="12">other cached</text></g>
+          </svg>
+<svg class="ph" viewBox="0 0 360 414" role="img" aria-label="Two queues feed an admission check against an L1 bar with a watermark line at half capacity">
+            <text class="b" x="10" y="32">HIGH queue</text>
+            <rect class="grp" x="116" y="10" width="234" height="34" rx="6"/>
+            <text class="b" x="10" y="76">NORMAL FIFO</text>
+            <rect class="grp" x="116" y="54" width="234" height="34" rx="6"/>
+            <g data-show="4"><rect class="bx" data-hi="4" x="122" y="15" width="62" height="24" rx="4"/><text x="153" y="32" text-anchor="middle" class="b">H 10%</text></g>
+            <g data-show="1"><rect class="bx" data-hi="1" x="122" y="59" width="62" height="24" rx="4"/><text x="153" y="76" text-anchor="middle">A 25%</text><rect class="bx" x="190" y="59" width="62" height="24" rx="4"/><text x="221" y="76" text-anchor="middle">B 10%</text><rect class="bx" x="258" y="59" width="62" height="24" rx="4"/><text x="289" y="76" text-anchor="middle">C</text></g>
+            <g data-show="2-4"><rect class="bx" data-hi="3" x="122" y="59" width="62" height="24" rx="4"/><text x="153" y="76" text-anchor="middle">B 10%</text><rect class="bx" x="190" y="59" width="62" height="24" rx="4"/><text x="221" y="76" text-anchor="middle">C</text></g>
+            <g data-show="5"><rect class="bx" data-hi="5" x="122" y="59" width="62" height="24" rx="4"/><text x="153" y="76" text-anchor="middle">R 70%</text></g>
+            <text class="sm" x="10" y="106">head is the left chip; only the head is checked</text>
+            <path class="ln" d="M60 112V140" marker-end="url(#ar)"/><text class="sm" x="68" y="130">admit?</text>
+            <rect class="bx" x="10" y="140" width="340" height="56" rx="8"/>
+            <text class="b" x="22" y="162">In flight</text>
+            <text class="sm" x="22" y="184" data-show="1">earlier requests, unread</text>
+            <text class="sm" x="22" y="184" data-show="2-4">A (lookup phase)</text>
+            <text class="sm" x="338" y="184" text-anchor="end" data-show="4">next: H, before B</text>
+            <text class="sm" x="22" y="184" data-show="5">nothing</text>
+
+            <text class="b" x="10" y="222">One L1 that an L2 adapter loads into</text>
+            <rect class="bx l1" x="10" y="238" width="340" height="40" rx="4"/>
+            <rect class="fmute" x="282" y="240" width="67" height="36"/><text class="sm" x="315" y="255" text-anchor="middle">other</text><text class="sm" x="315" y="269" text-anchor="middle">cached</text>
+            <g data-show="1"><rect class="fl2" x="11" y="240" width="50" height="36"/><rect class="fl1" x="61" y="240" width="68" height="36"/><rect class="ln dash" data-hi="1" x="129" y="240" width="85" height="36"/><text class="b" x="171" y="263" text-anchor="middle" data-hi="1">A</text></g>
+            <g data-show="2"><rect class="fl2" x="11" y="240" width="50" height="36"/><rect class="fl1" x="61" y="240" width="17" height="36"/><rect class="ln dash" data-hi="2" x="78" y="240" width="85" height="36"/><text class="b" x="120" y="263" text-anchor="middle">A</text></g>
+            <g data-show="3"><rect class="fl2" x="11" y="240" width="50" height="36"/><rect class="fl1" x="61" y="240" width="17" height="36"/><rect class="w" x="78" y="240" width="85" height="36"/><rect class="grp" x="78" y="240" width="85" height="36"/><text class="sm" x="120" y="255" text-anchor="middle">A lookup</text><text class="sm" x="120" y="269" text-anchor="middle">reserve</text><rect class="ln dash" data-hi="3" x="163" y="240" width="34" height="36"/><text class="b" x="171" y="263" text-anchor="end">B</text></g>
+            <g data-show="4"><rect class="fl2" x="11" y="240" width="50" height="36"/><rect class="grp" x="61" y="240" width="85" height="36"/><text class="sm" x="103" y="255" text-anchor="middle">A lookup</text><text class="sm" x="103" y="269" text-anchor="middle">reserve</text><rect class="ln dash" data-hi="4" x="146" y="240" width="34" height="36"/><text class="b" x="163" y="263" text-anchor="middle">H</text><rect class="fl1" x="180" y="240" width="17" height="36" data-dim="4"/></g>
+            <g data-show="5"><rect class="ln dash" data-hi="5" x="11" y="240" width="237" height="36"/><text class="b" x="129" y="263" text-anchor="middle">R</text></g>
+            <rect class="facc" x="179" y="230" width="3" height="58"/>
+            <text class="sm b" x="180" y="304" text-anchor="middle">watermark 0.5</text>
+            <text class="sm" x="10" y="304">0</text><text class="sm" x="350" y="304" text-anchor="end">capacity</text>
+
+            <g data-show="1"><text x="10" y="332">15 + 20 + 25 = 60% &gt; 50%:</text><text x="10" y="352">A waits, and B waits behind it.</text></g>
+            <g data-show="2"><text x="10" y="332">15 + 5 + 25 = 45% ≤ 50%, and free</text><text x="10" y="352">room fits A: A starts.</text></g>
+            <g data-show="3"><text x="10" y="332">15 + 5 + 25 + 10 = 55% &gt; 50%: B waits,</text><text x="10" y="352">though staging still reads 15%.</text></g>
+            <g data-show="4"><text x="10" y="332">15 + 25 + 10 = 50% ≤ 50%: H's own</text><text x="10" y="352">prefix locks (held_bytes) don't count.</text></g>
+            <g data-show="5"><text x="10" y="332">Nothing in flight, nothing</text><text x="10" y="352">prefetch-locked: R starts anyway.</text></g>
+
+            <g transform="translate(10 372)"><rect class="fl2" x="0" y="0" width="18" height="14" rx="3"/><text class="sm" x="24" y="12">staging</text><rect class="grp" x="96" y="0" width="18" height="14" rx="3"/><text class="sm" x="120" y="12">lookup reserve</text><rect class="fl1" x="0" y="22" width="18" height="14" rx="3"/><text class="sm" x="24" y="34">prefetch-locked</text><rect class="ln dash" x="132" y="22" width="18" height="14" rx="3"/><text class="sm" x="156" y="34">request (worst case)</text><rect class="fmute" x="236" y="0" width="18" height="14" rx="3"/><text class="sm" x="260" y="12">other cached</text></g>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li><span>A's worst case (every cell from L2) is 25% of L1. With 15% staging and 20% prefetch-locked chunks nobody has read yet, that is 60%, over the 0.5 watermark. A waits, and B behind it waits too: the queue is FIFO and only the head is checked.</span></li>
+          <li><span>vLLM reads earlier results, so prefetch-locked drops to 5%. Now 45% fits, and free L1 minus the lookup reserve still covers A. A starts its L2 lookup.</span></li>
+          <li><span>Until A's lookup ends, its worst case counts as lookup reserve. B would bring the total to 55%, so it waits. Without the reserve a burst would all get in while staging still reads 15%.</span></li>
+          <li><span>A <code>HIGH</code> request goes to its own queue, and no <code>NORMAL</code> request starts while one waits. CacheBlend uses it for the sparse leg of an admitted lookup and passes <code>held_bytes</code>, so the leg does not wait for its own prefix's locks.</span></li>
+          <li><span>Never stuck: with nothing in flight and nothing prefetch-locked in that L1, the head starts anyway. An oversized request then fails some staging and gets a shorter hit.</span></li>
+        </ol>
+      </figure>
+      <table>
+        <tr><th>Term</th><th>Meaning</th></tr>
+        <tr><td>staging</td><td>L1 reserved for loads in progress, not yet visible</td></tr>
+        <tr><td>lookup reserve</td><td>Worst-case size of admitted requests still in the L2 lookup phase</td></tr>
+        <tr><td>prefetch-locked</td><td>Objects a prefetch locked (L1 hits and L2 loads) for a request that has not read them yet, minus the spec's <code>held_bytes</code> <span class="src">distributed/l1_manager/base.py:1086</span></td></tr>
+        <tr><td>request</td><td>Worst case: every cell loaded from L2</td></tr>
+      </table>
+      <div class="big">
+        <div><b>0.5</b>default watermark, must be in (0, 1]</div>
+        <div><b>500 ms</b>longest gap between rechecks</div>
+        <div><b>FIFO</b>head-only check; HIGH queue first</div>
+      </div>
+      <ul>
+        <li><b>Rechecks</b> run on every loop pass, at least every 500 ms. An L1 listener also wakes the loop when a read finishes, a key is deleted or a write completes. <span class="src">prefetch_controller.py:79, :537</span></li>
+        <li><b>Shadow L1s</b> (views of a peer's memory, capacity 0) are skipped.</li>
+        <li><b>Config.</b> <code>--l2-prefetch-inflight-watermark</code> defaults to 0.5. <code>--l2-prefetch-max-in-flight</code> is still accepted, with a warning, and ignored. <span class="src">distributed/config.py:928</span></li>
+      </ul>
+      <div class="callout"><b>Reading a stuck queue</b><p>Locked chunks vLLM has not read hold the queue until it reads them or the read TTL expires. A growing <code>pending_queue_size</code> with idle adapters usually means exactly this.</p></div>
+    </section>
+
+    <section class="sec" id="prefetch-eviction">
+      <h2>Locks protect chunks from eviction, but do not refresh their recency</h2>
+      <figure class="fig"><div class="stage">
+        <svg class="dk" viewBox="0 0 860 250" role="img" aria-label="An LRU list of ten keys; eviction takes int of 0.2 times ten, two keys, oldest first, skipping a locked key. Below, finish touches a hit in reverse chunk order so the first chunk ends most recent">
+          <text class="b" x="20" y="26">Every 1 s, if L1 usage ≥ 0.8: evict int(0.2 × tracked keys), oldest first, skipping locked keys</text>
+          <text class="sm" x="20" y="58">oldest</text><text class="sm" x="840" y="58" text-anchor="end">newest</text>
+          <g>
+            <rect class="bx l1 on" x="20" y="68" width="66" height="36" rx="5"/><text class="mono" x="53" y="91" text-anchor="middle">k1</text>
+            <rect class="bx l1" x="102" y="68" width="66" height="36" rx="5"/><text class="mono" x="135" y="91" text-anchor="middle">k2</text><circle class="facc" cx="162" cy="72" r="5"/>
+            <rect class="bx l1 on" x="184" y="68" width="66" height="36" rx="5"/><text class="mono" x="217" y="91" text-anchor="middle">k3</text>
+            <rect class="bx l1" x="266" y="68" width="66" height="36" rx="5"/><text class="mono" x="299" y="91" text-anchor="middle">k4</text>
+            <rect class="bx l1" x="348" y="68" width="66" height="36" rx="5"/><text class="mono" x="381" y="91" text-anchor="middle">k5</text>
+            <rect class="bx l1" x="430" y="68" width="66" height="36" rx="5"/><text class="mono" x="463" y="91" text-anchor="middle">k6</text>
+            <rect class="bx l1" x="512" y="68" width="66" height="36" rx="5"/><text class="mono" x="545" y="91" text-anchor="middle">k7</text>
+            <rect class="bx l1" x="594" y="68" width="66" height="36" rx="5"/><text class="mono" x="627" y="91" text-anchor="middle">k8</text>
+            <rect class="bx l1" x="676" y="68" width="66" height="36" rx="5"/><text class="mono" x="709" y="91" text-anchor="middle">k9</text>
+            <rect class="bx l1" x="758" y="68" width="66" height="36" rx="5"/><text class="mono" x="791" y="91" text-anchor="middle">k10</text>
+          </g>
+          <text class="sm b" x="53" y="122" text-anchor="middle">evicted</text><text class="sm" x="135" y="122" text-anchor="middle">locked: skip</text><text class="sm b" x="217" y="122" text-anchor="middle">evicted</text>
+          <text class="sm" x="266" y="122">10 tracked keys × 0.2 = 2 evicted</text>
+          <text class="b" x="20" y="164">Finish touches a hit c0..c3 in reverse, so c0 ends most recent</text>
+          <path class="ln soft" d="M20 210H500" marker-end="url(#ar)"/><text class="sm" x="20" y="232">older</text><text class="sm" x="500" y="232" text-anchor="end">newer</text>
+          <rect class="fl1" x="300" y="180" width="44" height="26" rx="4"/><text class="mono w" x="322" y="198" text-anchor="middle">c3</text>
+          <rect class="fl1" x="350" y="180" width="44" height="26" rx="4"/><text class="mono w" x="372" y="198" text-anchor="middle">c2</text>
+          <rect class="fl1" x="400" y="180" width="44" height="26" rx="4"/><text class="mono w" x="422" y="198" text-anchor="middle">c1</text>
+          <rect class="fl1" x="450" y="180" width="44" height="26" rx="4"/><text class="mono w" x="472" y="198" text-anchor="middle">c0</text>
+          <text class="sm" x="530" y="198">trailing chunks go first, so the prefix survives longest</text>
+        </svg>
+<svg class="ph" viewBox="0 0 360 404" role="img" aria-label="An LRU list of ten keys; eviction takes int of 0.2 times ten, two keys, oldest first, skipping a locked key. Below, finish touches a hit in reverse chunk order so the first chunk ends most recent">
+<text class="b" x="10" y="20">Every 1 s, if L1 usage ≥ 0.8: evict</text>
+<text class="b" x="10" y="38">int(0.2 × tracked keys), oldest first,</text>
+<text class="b" x="10" y="56">skipping locked keys</text>
+<text class="sm" x="10" y="84">oldest</text>
+<rect class="bx l1 on" x="10" y="92" width="60" height="34" rx="5"/><text class="mono" x="40" y="114" text-anchor="middle">k1</text>
+<rect class="bx l1" x="78" y="92" width="60" height="34" rx="5"/><text class="mono" x="108" y="114" text-anchor="middle">k2</text>
+<circle class="facc" cx="132" cy="96" r="5"/>
+<rect class="bx l1 on" x="146" y="92" width="60" height="34" rx="5"/><text class="mono" x="176" y="114" text-anchor="middle">k3</text>
+<rect class="bx l1" x="214" y="92" width="60" height="34" rx="5"/><text class="mono" x="244" y="114" text-anchor="middle">k4</text>
+<rect class="bx l1" x="282" y="92" width="60" height="34" rx="5"/><text class="mono" x="312" y="114" text-anchor="middle">k5</text>
+<rect class="bx l1" x="10" y="162" width="60" height="34" rx="5"/><text class="mono" x="40" y="184" text-anchor="middle">k6</text>
+<rect class="bx l1" x="78" y="162" width="60" height="34" rx="5"/><text class="mono" x="108" y="184" text-anchor="middle">k7</text>
+<rect class="bx l1" x="146" y="162" width="60" height="34" rx="5"/><text class="mono" x="176" y="184" text-anchor="middle">k8</text>
+<rect class="bx l1" x="214" y="162" width="60" height="34" rx="5"/><text class="mono" x="244" y="184" text-anchor="middle">k9</text>
+<rect class="bx l1" x="282" y="162" width="60" height="34" rx="5"/><text class="mono" x="312" y="184" text-anchor="middle">k10</text>
+<text class="sm b" x="40" y="142" text-anchor="middle">evicted</text><text class="sm" x="108" y="142" text-anchor="middle">locked: skip</text><text class="sm b" x="176" y="142" text-anchor="middle">evicted</text>
+<text class="sm" x="350" y="212" text-anchor="end">newest</text>
+<text class="sm" x="10" y="236">10 tracked keys × 0.2 = 2 evicted</text>
+<text class="b" x="10" y="274">Finish touches a hit c0..c3 in reverse,</text>
+<text class="b" x="10" y="292">so c0 ends most recent</text>
+<path class="ln soft" d="M10 340H350" marker-end="url(#ar)"/><text class="sm" x="10" y="358">older</text><text class="sm" x="350" y="358" text-anchor="end">newer</text>
+<rect class="fl1" x="150" y="306" width="44" height="26" rx="4"/><text class="mono w" x="172" y="324" text-anchor="middle">c3</text>
+<rect class="fl1" x="200" y="306" width="44" height="26" rx="4"/><text class="mono w" x="222" y="324" text-anchor="middle">c2</text>
+<rect class="fl1" x="250" y="306" width="44" height="26" rx="4"/><text class="mono w" x="272" y="324" text-anchor="middle">c1</text>
+<rect class="fl1" x="300" y="306" width="44" height="26" rx="4"/><text class="mono w" x="322" y="324" text-anchor="middle">c0</text>
+<text class="sm" x="10" y="380">trailing chunks go first,</text><text class="sm" x="10" y="396">so the prefix survives longest</text>
+</svg></div>
+        <figcaption>The L1 eviction loop wakes every second; past <code>--eviction-trigger-watermark</code> 0.8 it asks the LRU policy for <code>--eviction-ratio</code> 0.2 of the <em>tracked keys</em> (a key count, not bytes), oldest first, passing a filter that skips locked keys. <span class="src">distributed/storage_controllers/eviction_controller.py:160 · distributed/eviction_policy/lru.py:168, :107</span></figcaption>
+      </figure>
+      <div class="cards">
+        <div class="card"><h3>Locks are not recency</h3><p>Locking does not refresh LRU. Finish touches the hit in chunk-major order across all rows, so eviction drops trailing chunks first.</p></div>
+        <div class="card"><h3>Protected until read</h3><p>A read lock lasts until the retrieve or <code>--l1-read-ttl-seconds</code> (300). Staging lasts until <code>--l1-write-ttl-seconds</code> (600); after that it can be reclaimed and the load fails.</p></div>
+        <div class="card"><h3>Room to load into</h3><p>The free-space rule relies on normal L1 eviction to make room. <span class="src">distributed/config.py:1223</span></p></div>
+        <div class="card"><h3>L2 pins vary by adapter</h3><p>The filesystem adapter keeps no pins. A delete between lookup and load turns the load into a miss. <span class="src">distributed/l2_adapters/fs_l2_adapter.py:388</span></p></div>
+        <div class="card"><h3>One affinity L1 per adapter</h3><p>Each adapter is bound at startup to the first L1 whose memory tags match its preference list, by default local DRAM then local CXL. Loads always land there, even if the request may not read that L1. <span class="src">distributed/storage_controllers/utils.py:414</span></p></div>
+      </div>
+    </section>
+
+    <section class="sec" id="prefetch-unfull">
+      <h2>Unfull chunks are probed in L1 only</h2>
+      <p>With <code>lmcache.mp.save_unfull_chunk</code>, a hit can end with a partial chunk. These live in a separate DRAM pool sized by <code>--unfull-chunk-l1-size-gb</code> (default 0, which stores none) and are never written to L2. <span class="src">distributed/api.py:884</span></p>
+      <p>Once the full-chunk hit is known, the server probes for the partial chunk with an L1-only prefetch, longest candidate first. <span class="src">multiprocess/modules/lookup.py:1075</span></p>
+    </section>
+
+    <section class="sec" id="prefetch-wait">
+      <h2>vLLM polls each step; it never waits on L2</h2>
+      <figure class="fig"><div class="stage">
+        <svg class="dk" viewBox="0 0 860 230" role="img" aria-label="Timeline: the scheduler sends LOOKUP, skips the request while the prefetch runs, then gets n tokens and the worker retrieves from locked L1">
+          <text class="b" x="10" y="44">vLLM scheduler</text>
+          <text class="b" x="10" y="164">LMCache server</text>
+          <path class="ln soft" d="M150 40H850"/><path class="ln soft" d="M150 160H850"/>
+          <rect class="bx l2" x="190" y="146" width="380" height="28" rx="5"/><text class="sm" x="200" y="165">prefetch running: lock, L2 lookup, load</text>
+          <rect class="bx l1 on" x="570" y="146" width="260" height="28" rx="5"/><text class="sm" x="580" y="165">published, chunks locked in L1</text>
+          <g><circle class="fink" cx="180" cy="40" r="5"/><text class="sm" x="180" y="24" text-anchor="middle">step 1</text>
+          <circle class="fink" cx="360" cy="40" r="5"/><text class="sm" x="360" y="24" text-anchor="middle">step 2</text>
+          <circle class="fink" cx="540" cy="40" r="5"/><text class="sm" x="540" y="24" text-anchor="middle">step 3</text>
+          <circle class="facc" cx="680" cy="40" r="5"/><text class="sm" x="680" y="24" text-anchor="middle">step 4</text></g>
+          <path class="ln" d="M180 46L196 146" marker-end="url(#ar)"/><text class="sm" x="198" y="112">LOOKUP</text>
+          <path class="ln dash" d="M360 46V146" marker-end="url(#ar)"/><text class="sm" x="366" y="112">QUERY: not yet</text>
+          <path class="ln dash" d="M540 46V146" marker-end="url(#ar)"/><text class="sm" x="546" y="112">QUERY: not yet</text>
+          <path class="ln on" d="M680 146V46" marker-end="url(#ar)"/><text class="sm" x="686" y="124">n tokens</text>
+          <text class="sm" x="192" y="68">(None, True): skip</text><text class="sm" x="368" y="68">skip</text><text class="sm" x="548" y="68">skip</text>
+          <text class="sm" x="690" y="68">WAITING_FOR_REMOTE_KVS,</text><text class="sm" x="690" y="84">blocks allocated</text>
+          <text class="sm" x="700" y="220" text-anchor="middle">worker RETRIEVE copies locked L1 to GPU</text>
+          <path class="ln" d="M700 174V204" marker-end="url(#ar)"/>
+        </svg>
+<svg class="ph" viewBox="0 0 360 410" role="img" aria-label="Timeline: the scheduler sends LOOKUP, skips the request while the prefetch runs, then gets n tokens and the worker retrieves from locked L1">
+          <text class="b" x="10" y="20">vLLM scheduler</text>
+          <text class="b" x="350" y="20" text-anchor="end">LMCache server</text>
+          <path class="ln soft" d="M60 34V300"/>
+          <rect class="bx l2" x="226" y="48" width="124" height="222" rx="5"/><text class="sm" x="236" y="70">prefetch running:</text><text class="sm" x="236" y="86">lock, L2 lookup,</text><text class="sm" x="236" y="102">load</text>
+          <rect class="bx l1 on" x="226" y="270" width="124" height="70" rx="5"/><text class="sm" x="236" y="298">published, chunks</text><text class="sm" x="236" y="314">locked in L1</text>
+          <g><circle class="fink" cx="60" cy="60" r="5"/><text class="sm" x="50" y="64" text-anchor="end">step 1</text>
+          <circle class="fink" cx="60" cy="140" r="5"/><text class="sm" x="50" y="144" text-anchor="end">step 2</text>
+          <circle class="fink" cx="60" cy="220" r="5"/><text class="sm" x="50" y="224" text-anchor="end">step 3</text>
+          <circle class="facc" cx="60" cy="294" r="5"/><text class="sm" x="50" y="298" text-anchor="end">step 4</text></g>
+          <path class="ln" d="M66 60H226" marker-end="url(#ar)"/><text class="sm" x="74" y="52">LOOKUP</text><text class="sm" x="74" y="76">(None, True): skip</text>
+          <path class="ln dash" d="M66 140H226" marker-end="url(#ar)"/><text class="sm" x="74" y="132">QUERY: not yet</text><text class="sm" x="74" y="156">skip</text>
+          <path class="ln dash" d="M66 220H226" marker-end="url(#ar)"/><text class="sm" x="74" y="212">QUERY: not yet</text><text class="sm" x="74" y="236">skip</text>
+          <path class="ln on" d="M226 294H66" marker-end="url(#ar)"/><text class="sm" x="74" y="286">n tokens</text><text class="sm" x="10" y="322">WAITING_FOR_REMOTE_KVS,</text><text class="sm" x="10" y="338">blocks allocated</text>
+          <path class="ln" d="M288 340V366" marker-end="url(#ar)"/>
+          <text class="sm" x="350" y="384" text-anchor="end">worker RETRIEVE copies</text><text class="sm" x="350" y="400" text-anchor="end">locked L1 to GPU</text>
+        </svg></div>
+        <figcaption>Until the result arrives, <code>get_num_new_matched_tokens</code> returns <code>(None, True)</code> and the scheduler skips the request for this step. With <code>n</code> tokens it moves the request to <code>WAITING_FOR_REMOTE_KVS</code> and allocates blocks. <span class="src">vllm/v1/core/sched/scheduler.py:1300, :1732</span></figcaption>
+      </figure>
+      <ul>
+        <li><b>Polling.</b> The scheduler-side <code>LookupState</code> sends <code>QUERY_PREFETCH_STATUS</code> to each server once that server acks LOOKUP, at most once per scheduler check. With <code>lmcache.mp.nonblocking_lookup_status</code> (default true) the check does not wait for replies. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:929</span></li>
+        <li><b>Blocking variant.</b> The server also offers <code>WAIT_PREFETCH_STATUS</code>, which blocks until the result is published. The vLLM connector does not use it. <span class="src">multiprocess/modules/lookup.py:645</span></li>
+        <li><b>Timeouts are per RPC.</b> A LOOKUP or status RPC unanswered within <code>lmcache.mp.mq_timeout</code> (300 s) marks the server unhealthy and lookups return 0. There is no per-request deadline on the server, so a hung adapter keeps its request in flight, holding staging.</li>
+        <li><b>Unread results.</b> If a request ends before vLLM reads its result, session teardown abandons the prefetch. A finished one hands its locks back for release, unless they are older than the read TTL. One still running publishes nothing and releases its own locks when it finishes. <span class="src">multiprocess/modules/lookup.py:1173 · prefetch_controller.py:1873</span></li>
+      </ul>
+      <p>See <a href="scheduler.html">Chapter 2</a> for how the scheduler handles <code>WAITING_FOR_REMOTE_KVS</code>, and <a href="l1.html">Chapter 6</a> for L1 read locks and TTLs.</p>
+    </section>
+
+    <section class="sec" id="prefetch-warm">
+      <h2>Warm a node's L1 ahead of time through the coordinator</h2>
+      <p>An operator who knows a node will soon serve a prompt can load its chunks from L2 into L1 first. The coordinator forwards the request to one MP server. <span class="src">mp_coordinator/http_apis/cache_api.py:42</span></p>
+      <figure class="scene" id="prefetch-warmsc" aria-label="Warm prefetch through the coordinator" data-pace="4000">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 780 300" role="img" aria-label="An operator posts to the coordinator, which forwards to one MP server; the server loads L2 chunks into L1 unlocked; the operator polls until completed">
+            <rect class="bx" data-hi="1,4,5" x="10" y="40" width="150" height="70" rx="8"/><text class="b" x="22" y="66">Operator</text><text class="sm" x="22" y="86">script or tool</text>
+            <rect class="bx" data-hi="1,2,4" x="240" y="40" width="210" height="70" rx="8"/><text class="b" x="252" y="66">Coordinator</text><text class="mono" x="252" y="88">/cache/prefetches</text>
+            <rect class="grp" x="530" y="14" width="240" height="270" rx="10"/><text class="b" x="544" y="38">MP server (instance_id)</text>
+            <rect class="bx" data-hi="2,3" x="546" y="52" width="208" height="56" rx="6"/><text class="b" x="558" y="74">Prefetch queue</text><text class="mono" x="558" y="96">"full", NO_LOCK</text>
+            <rect class="bx l1" data-hi="3" x="546" y="124" width="208" height="64" rx="6"/><text class="b" x="558" y="146">L1</text>
+            <g class="fl1" data-show="3-"><rect x="558" y="156" width="30" height="22" rx="3"/><rect x="594" y="156" width="30" height="22" rx="3"/><rect x="630" y="156" width="30" height="22" rx="3"/></g>
+            <text class="sm" x="668" y="172" data-show="3-">unlocked</text>
+            <rect class="bx l2" x="546" y="214" width="208" height="56" rx="6"/><text class="b" x="558" y="236">L2 adapters</text>
+            <g class="fl2"><rect x="558" y="244" width="30" height="18" rx="3"/><rect x="594" y="244" width="30" height="18" rx="3"/><rect x="630" y="244" width="30" height="18" rx="3"/></g>
+            <path id="prefetch-w-post" class="ln" data-hi="1,4" d="M160 64H240" marker-end="url(#ar)"/>
+            <path id="prefetch-w-fwd" class="ln" data-hi="2,4" d="M450 64H546" marker-end="url(#ar)"/>
+            <path id="prefetch-w-back" class="ln dash" data-hi="2,4,5" d="M546 96H450" marker-end="url(#ar)"/>
+            <path id="prefetch-w-back2" class="ln dash" data-hi="2,4,5" d="M240 96H160" marker-end="url(#ar)"/>
+            <path id="prefetch-w-load" class="ln" data-hi="3" d="M720 214V188" marker-end="url(#ar)"/>
+            <text class="mono" x="200" y="56" text-anchor="middle" data-show="1-3">POST</text><text class="mono" x="200" y="56" text-anchor="middle" data-show="4-">GET</text>
+            <text class="sm" x="200" y="114" text-anchor="middle" data-show="2-3">request_id</text>
+            <text class="sm" x="200" y="114" text-anchor="middle" data-show="4">"completed"</text>
+            <text class="sm b" x="200" y="114" text-anchor="middle" data-show="5">404</text>
+            <g data-show="1"><text class="mono" x="10" y="150">instance_id +</text><text class="mono" x="10" y="168">token_ids, model_name, world_size</text><text class="mono" x="10" y="186">or keys (≤ 10,000)</text></g>
+            <g data-show="2-3"><text class="sm" x="10" y="150">404 if instance_id is unknown,</text><text class="sm" x="10" y="168">502 if the server is unreachable</text></g>
+            <g data-show="4"><text class="mono" x="10" y="150">GET /cache/prefetches/</text><text class="mono" x="10" y="168">  {instance_id}/{request_id}</text><text class="sm" x="10" y="190">"pending", then "completed" with</text><text class="sm" x="10" y="208">found_keys and total_keys</text></g>
+            <g data-show="5"><text class="sm" x="10" y="150">The completing poll dropped the job.</text><text class="sm" x="10" y="168">Later polls for that id get 404.</text></g>
+            <circle class="tok" r="7" data-path="prefetch-w-post" data-step="1"/>
+            <circle class="tok" r="7" data-path="prefetch-w-fwd" data-step="2"/>
+            <circle class="tok" r="7" data-path="prefetch-w-back" data-step="2" data-delay="900"/>
+            <circle class="tok" r="7" data-path="prefetch-w-back2" data-step="2" data-delay="1700"/>
+            <circle class="tok l2" r="7" data-path="prefetch-w-load" data-step="3"/>
+            <circle class="tok" r="7" data-path="prefetch-w-post" data-step="4,5"/>
+            <circle class="tok" r="7" data-path="prefetch-w-fwd" data-step="4,5" data-delay="700"/>
+          </svg>
+<svg class="ph" viewBox="0 0 360 424" role="img" aria-label="An operator posts to the coordinator, which forwards to one MP server; the server loads L2 chunks into L1 unlocked; the operator polls until completed">
+            <rect class="bx" data-hi="1,4,5" x="10" y="10" width="130" height="56" rx="8"/><text class="b" x="22" y="34">Operator</text><text class="sm" x="22" y="54">script or tool</text>
+            <rect class="bx" data-hi="1,2,4" x="200" y="10" width="150" height="56" rx="8"/><text class="b" x="212" y="34">Coordinator</text><text class="mono" x="212" y="54">/cache/prefetches</text>
+            <rect class="grp" x="10" y="110" width="340" height="222" rx="10"/><text class="b" x="24" y="132">MP server (instance_id)</text>
+            <rect class="bx" data-hi="2,3" x="24" y="144" width="312" height="48" rx="6"/><text class="b" x="36" y="164">Prefetch queue</text><text class="mono" x="36" y="182">"full", NO_LOCK</text>
+            <rect class="bx l1" data-hi="3" x="24" y="204" width="312" height="46" rx="6"/><text class="b" x="36" y="232">L1</text>
+            <g class="fl1" data-show="3-"><rect x="70" y="216" width="30" height="22" rx="3"/><rect x="106" y="216" width="30" height="22" rx="3"/><rect x="142" y="216" width="30" height="22" rx="3"/></g>
+            <text class="sm" x="182" y="232" data-show="3-">unlocked</text>
+            <rect class="bx l2" x="24" y="274" width="312" height="46" rx="6"/><text class="b" x="36" y="302">L2 adapters</text>
+            <g class="fl2"><rect x="140" y="288" width="30" height="18" rx="3"/><rect x="176" y="288" width="30" height="18" rx="3"/><rect x="212" y="288" width="30" height="18" rx="3"/></g>
+            <path id="prefetch-w-post-m" class="ln" data-hi="1,4" d="M140 30H200" marker-end="url(#ar)"/>
+            <path id="prefetch-w-fwd-m" class="ln" data-hi="2,4" d="M250 66V144" marker-end="url(#ar)"/>
+            <path id="prefetch-w-back-m" class="ln dash" data-hi="2,4,5" d="M320 144V66" marker-end="url(#ar)"/>
+            <path id="prefetch-w-back2-m" class="ln dash" data-hi="2,4,5" d="M200 52H140" marker-end="url(#ar)"/>
+            <path id="prefetch-w-load-m" class="ln" data-hi="3" d="M300 274V250" marker-end="url(#ar)"/>
+            <text class="mono" x="170" y="22" text-anchor="middle" data-show="1-3">POST</text><text class="mono" x="170" y="22" text-anchor="middle" data-show="4-">GET</text>
+            <text class="sm" x="170" y="86" text-anchor="middle" data-show="2-3">request_id</text>
+            <text class="sm" x="170" y="86" text-anchor="middle" data-show="4">"completed"</text>
+            <text class="sm b" x="170" y="86" text-anchor="middle" data-show="5">404</text>
+            <g data-show="1"><text class="mono" x="10" y="356">instance_id +</text><text class="mono" x="10" y="374">token_ids, model_name, world_size</text><text class="mono" x="10" y="392">or keys (≤ 10,000)</text></g>
+            <g data-show="2-3"><text class="sm" x="10" y="356">404 if instance_id is unknown,</text><text class="sm" x="10" y="374">502 if the server is unreachable</text></g>
+            <g data-show="4"><text class="mono" x="10" y="356">GET /cache/prefetches/</text><text class="mono" x="10" y="374">  {instance_id}/{request_id}</text><text class="sm" x="10" y="396">"pending", then "completed" with</text><text class="sm" x="10" y="414">found_keys and total_keys</text></g>
+            <g data-show="5"><text class="sm" x="10" y="356">The completing poll dropped the job.</text><text class="sm" x="10" y="374">Later polls for that id get 404.</text></g>
+            <circle class="tok" r="7" data-path="prefetch-w-post-m" data-step="1"/>
+            <circle class="tok" r="7" data-path="prefetch-w-fwd-m" data-step="2"/>
+            <circle class="tok" r="7" data-path="prefetch-w-back-m" data-step="2" data-delay="900"/>
+            <circle class="tok" r="7" data-path="prefetch-w-back2-m" data-step="2" data-delay="1700"/>
+            <circle class="tok l2" r="7" data-path="prefetch-w-load-m" data-step="3"/>
+            <circle class="tok" r="7" data-path="prefetch-w-post-m" data-step="4,5"/>
+            <circle class="tok" r="7" data-path="prefetch-w-fwd-m" data-step="4,5" data-delay="700"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li><span><code>POST /cache/prefetches</code> on the coordinator names one MP server by <code>instance_id</code>, plus either <code>token_ids</code> with <code>model_name</code> and <code>world_size</code>, or up to 10,000 <code>keys</code> naming chunks.</span></li>
+          <li><span>The coordinator forwards it to that server and returns the server's <code>request_id</code>. An unknown instance is 404; an unreachable server is 502. A token sequence shorter than one chunk comes back with status <code>"noop"</code>.</span></li>
+          <li><span>On the server the job is a <code>"full"</code>, <code>NO_LOCK</code> prefetch through the same queue and watermark. Loaded chunks are retained but unlocked, so they are evictable at once, and an unpolled job holds no L1. A warm never loads into a shadow L1.</span></li>
+          <li><span>The client polls <code>GET /cache/prefetches/{instance_id}/{request_id}</code> until <code>"completed"</code>, which reports <code>found_keys</code> and <code>total_keys</code>.</span></li>
+          <li><span>The first poll that sees completion drops the job, so later polls get 404.</span></li>
+        </ol>
+      </figure>
+      <div class="compare">
+        <div><h3>Keys form</h3><p>Clears sliding windows, so it can warm a chunk in the middle of a prompt.</p></div>
+        <div><h3>Tokens form</h3><p>Keeps the windows, so for a sliding-window model <code>"full"</code> plans nothing.</p></div>
+      </div>
+      <p>One <code>instance_id</code> is one node: a model spread across nodes needs one warm per node. <span class="src">multiprocess/warm_prefetch.py:89 · prefetch_controller.py:1677</span></p>
+      <div class="callout warn"><b>Not confirmed</b><p>Read from code, not run: <code>warm_prefetch.py</code> says an abandoned (never polled) job "lingers until a later cleanup", but no sweeper was found. An unpolled job holds no L1, only a table entry.</p></div>
+    </section>
+
+    <section class="sec" id="prefetch-watch">
+      <h2>Watch the queue, the loads and the failure reasons</h2>
+      <table>
+        <tr><th>Where</th><th>What</th></tr>
+        <tr><td><code>GET /status</code> → <code>storage_manager.prefetch_controller</code></td><td><code>pending_queue_size</code>, <code>high_priority_queue_size</code>, <code>in_flight_request_count</code>, <code>lookup_phase_count</code>, <code>load_phase_count</code>, <code>inflight_watermark</code>, <code>num_active_adapters</code>, <code>num_draining_adapters</code> <span class="src">prefetch_controller.py:843</span></td></tr>
+        <tr><td>Gauges</td><td><code>lmcache_mp.num_inflight_l2_loads</code>, <code>lmcache_mp.inflight_load_memory_usage_bytes</code> (per adapter), <code>lmcache_mp.l2_prefetch_adapters{state}</code>, <code>lmcache_mp.active_prefetch_jobs</code></td></tr>
+        <tr><td>Counters</td><td><code>lmcache_mp.l2_prefetch_lookup</code>, <code>l2_prefetch_load_submitted</code>, <code>l2_prefetch_load_completed</code>, <code>l2_prefetch_failure{reason=l1_oom,l1_contended,not_found}</code></td></tr>
+        <tr><td>Logs</td><td>INFO <code>Prefetch request completed (L1+L2): N/M retained keys (a L1, b L2)</code> <span class="src">distributed/storage_manager.py:626</span>; WARNING <code>... L1 reservations failed with out-of-memory</code>; INFO <code>Warm prefetch ... completed</code></td></tr>
+      </table>
+      <div class="cards">
+        <div class="card"><span class="tag">Symptom</span><h3>Frequent <code>l1_oom</code></h3><p>L1 is too small for the prefetch load.</p></div>
+        <div class="card"><span class="tag">Symptom</span><h3>Queue grows, adapters idle</h3><p>Locked chunks wait for vLLM to read them, or for the read TTL to expire.</p></div>
+      </div>
+      <div class="callout warn"><b>Not confirmed</b><p>Read from code, not run. Operator CRD field names for these flags could not be checked (the operator repo was not available), so they are left out. The design doc <code>prefetch_controller.md</code> still lists "one L1 manager" as a limitation; the code supports several.</p></div>
+      <p>Where loaded chunks go next: the store side and L2 adapters are in <a href="l2-storage.html">Chapter 7</a>.</p>
+    </section>
+
+  </div></div>
+
+<footer class="band"><div class="wrap"><p>Written from the source of LMCache (<code>dev</code>, <code>0eb1f77</code>) and vLLM (<code>main</code>, <code>0e2881a</code>). Notes marked “Not confirmed” were read from code but not run.</p></div></footer>
+</main>
+</div>
+<div id="scrim"></div>
+<script src="../assets/nav.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

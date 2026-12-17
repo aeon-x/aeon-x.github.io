@@ -1,21 +1,24 @@
 #!/usr/bin/env node
 /*
-  QA for an aeon-x guide page.
+  QA for aeon-x pages.
 
-    node .claude/skills/new-guide/check.cjs <slug>/index.html [--out DIR] [--shots]
+    node .claude/skills/new-guide/check.cjs [page.html | dir ...] [--out DIR] [--shots]
 
-  Static checks (whole file):
+  With no page, checks every .html page of the site (skipping .claude/, node_modules/ and
+  redirect stubs marked noindex). A directory means every page in it.
+  Static checks (per page):
     - duplicate ids
     - tokens whose data-path names no element
     - scene attributes (data-show / data-hi / data-dim / data-step) that name a step
       past the scene's last caption
     - svg.dk wider than 500 units with no svg.ph phone version next to it (warning)
     - svg role="img" without aria-label
-  Per chapter, at desktop and phone width, in light and dark:
+    - local links (including the ones site.js draws) that name a missing page or #id
+  Per page (per view for old single-file guides), at desktop and phone width, in light and dark:
     - console errors and page errors
     - horizontal overflow of the page
     - SVG text that runs outside its viewBox (checked at every scene step)
-  --shots saves a full-page screenshot per chapter: desktop/light and phone/dark.
+  --shots saves a full-page screenshot per page: desktop/light and phone/dark.
   Exits 1 when there is an error; warnings alone exit 0.
 */
 const { chromium, devices } = require('playwright');
@@ -23,18 +26,31 @@ const path = require('path');
 const fs = require('fs');
 
 const args = process.argv.slice(2);
-const file = args.find(a => !a.startsWith('--'));
-if (!file) { console.error('usage: check.cjs <page.html> [--out DIR] [--shots]'); process.exit(2); }
 const outIdx = args.indexOf('--out');
-const out = outIdx >= 0 ? args[outIdx + 1] : path.join(path.dirname(path.resolve(file)), '.shots');
+const targets = args.filter((a, i) => !a.startsWith('--') && !(outIdx >= 0 && i === outIdx + 1));
+const ROOT = path.resolve(__dirname, '../../..');
+const out = outIdx >= 0 ? args[outIdx + 1] : path.join(ROOT, '.shots');
 const shots = args.includes('--shots');
-const url = 'file://' + path.resolve(file);
+const walk = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => {
+  const p = path.join(d, e.name);
+  if (e.isDirectory()) return ['.git', '.claude', 'node_modules', '.shots'].includes(e.name) ? [] : walk(p);
+  return e.name.endsWith('.html') ? [p] : [];
+});
+const isStub = f => /name="robots" content="noindex"/.test(fs.readFileSync(f, 'utf8'));
+const files = (targets.length ? targets : [ROOT]).flatMap(t => fs.statSync(t).isDirectory() ? walk(path.resolve(t)).filter(f => !isStub(f)) : [path.resolve(t)]);
+const idsOf = new Map();
+const hasId = (f, id) => { if (!idsOf.has(f)) idsOf.set(f, fs.existsSync(f) ? new Set([...fs.readFileSync(f, 'utf8').matchAll(/\sid="([^"]+)"/g)].map(m => m[1])) : null); const s = idsOf.get(f); return s && s.has(id); };
 
 const errors = [], warns = [];
 const err = m => errors.push(m), warn = m => warns.push(m);
 
 (async () => {
   const browser = await chromium.launch();
+  let nviews = 0;
+  for (const file of files) {
+  const url = 'file://' + file;
+  const rel = path.relative(ROOT, file);
+  const err = m => errors.push(`${rel}: ${m}`), warn = m => warns.push(`${rel}: ${m}`);
   const modes = [
     { name: 'desktop', ctx: { viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1 } },
     { name: 'phone', ctx: { ...devices['iPhone 13'] } },
@@ -75,10 +91,19 @@ const err = m => errors.push(m), warn = m => warns.push(m);
       });
       document.querySelectorAll('svg[role=img]').forEach(s => { if (!s.getAttribute('aria-label')) out.e.push(`svg role=img without aria-label in #${s.closest('[id]')?.id}`); });
       out.views = [...document.querySelectorAll('.view')].map(v => v.dataset.id);
+      if (!out.views.length) out.views = [null];
+      out.links = [...document.querySelectorAll('a[href]')].map(a => a.href).filter(h => h.startsWith('file:'));
       return out;
     });
     r.e.forEach(err); r.w.forEach(warn);
     modes.views = r.views;
+    for (const h of new Set(r.links)) {
+      const u = new URL(h); let f = decodeURIComponent(u.pathname);
+      if (f.endsWith('/')) f += 'index.html';
+      const id = decodeURIComponent(u.hash.slice(1));
+      if (!fs.existsSync(f)) err(`link to missing page ${path.relative(ROOT, f)}`);
+      else if (id && id !== 'main' && !hasId(f, id) && !(f === file && modes.views.includes(id))) err(`link to missing #${id} in ${path.relative(ROOT, f)}`);
+    }
     await ctx.close();
   }
 
@@ -95,14 +120,14 @@ const err = m => errors.push(m), warn = m => warns.push(m);
       const fontsOk = await page.evaluate(() => Promise.race([document.fonts.ready.then(() => document.fonts.check('14px "Schibsted Grotesk"')), new Promise(r => setTimeout(() => r(false), 8000))]));
       if (!fontsOk) warn(`[${m.name}/${scheme}] web fonts did not load: text measurements use fallback fonts`);
       for (const id of modes.views) {
-        await page.evaluate(id => { location.hash = id; }, id);
+        if (id) { await page.evaluate(id => { location.hash = id; }, id); }
         await page.waitForTimeout(250);
-        const tag = `[${m.name}/${scheme}] #${id}`;
+        const tag = `[${m.name}/${scheme}]${id ? ' #' + id : ''}`;
         const ov = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
         if (ov > 1) err(`${tag}: page overflows sideways by ${ov}px`);
         // text outside viewBox, at every step of every scene in this view
         const spills = await page.evaluate(async () => {
-          const v = document.querySelector('.view.act'); const res = new Set();
+          const v = document.querySelector('.view.act') || document.querySelector('main') || document.body; const res = new Set();
           const scan = () => v.querySelectorAll('figure svg').forEach(svg => {
             if (!svg.getClientRects().length) return;
             const vb = svg.viewBox.baseVal; if (!vb || !vb.width) return;
@@ -121,19 +146,22 @@ const err = m => errors.push(m), warn = m => warns.push(m);
           }
           return [...res];
         });
-        spills.forEach(s => (m.name === 'desktop' && scheme === 'light') && err(`#${id} ${s}`));
+        spills.forEach(s => (m.name === 'desktop' && scheme === 'light') && err(`${id ? '#' + id + ' ' : ''}${s}`));
         if (shots && ((m.name === 'desktop' && scheme === 'light') || (m.name === 'phone' && scheme === 'dark'))) {
-          await page.screenshot({ path: path.join(out, `${id}-${m.name}-${scheme}.png`), fullPage: true });
+          const name = rel.replace(/\.html$/, '').replace(/[\/]/g, '_') + (id ? '_' + id : '');
+          await page.screenshot({ path: path.join(out, `${name}-${m.name}-${scheme}.png`), fullPage: true });
         }
       }
       await ctx.close();
     }
+  }
+  nviews += modes.views.length;
   }
   await browser.close();
 
   const uniq = a => [...new Set(a)];
   uniq(warns).forEach(w => console.log('warn  ' + w));
   uniq(errors).forEach(e => console.log('ERROR ' + e));
-  console.log(`\n${modes.views.length} views, ${uniq(errors).length} errors, ${uniq(warns).length} warnings${shots ? `, screenshots in ${out}` : ''}`);
+  console.log(`\n${files.length} pages, ${nviews} views, ${uniq(errors).length} errors, ${uniq(warns).length} warnings${shots ? `, screenshots in ${out}` : ''}`);
   process.exit(errors.length ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(2); });

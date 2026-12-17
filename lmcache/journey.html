@@ -1,0 +1,996 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>One request, every hop · LMCache explained</title>
+<meta name="description" content="One 1,400-token request followed from vLLM&#x27;s admission to its new chunk sitting in L2, with every hop linked to the chapter that explains it. Start here.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="has-sb" data-guide="lmcache">
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk-a" d="M0 0L10 5L0 10z"/></marker>
+</defs></svg>
+<header id="top"></header>
+<div class="shell">
+<aside id="sb" aria-label="Guide pages"></aside>
+<main id="main">
+<div class="ch-hero band"><div class="wrap">
+    <div>
+      <div class="kicker">Chapter 1</div>
+      <h1>One request, every hop</h1>
+      <p class="lede">This page follows one request through the whole system: from the moment vLLM admits the prompt to the moment its one new chunk is in L2. Read it first for the whole picture; each hop links to the chapter that explains it in depth. The idea to remember: KV moves only between tiers that LMCache owns, and vLLM never waits on L2.</p>
+      <nav class="onpage" aria-label="On this page"></nav>
+    </div>
+    <figure class="scene" id="journey-hero" aria-label="One request through vLLM, the LMCache server, L1 and L2" data-pace="4200">
+      <div class="stage">
+        <svg class="dk" viewBox="0 0 640 480" role="img" aria-label="Map of the vLLM engine core, the LMCache server with its controllers and L1, and an fs L2 adapter. Chunks c0 to c4 and a tail of request R move between them step by step.">
+          <!-- vLLM side -->
+          <rect class="grp" x="8" y="8" width="212" height="326" rx="10"/>
+          <text class="b" x="20" y="30">vLLM engine core</text>
+          <rect class="bx" data-hi="1,2,7,9" x="20" y="42" width="188" height="88" rx="7"/>
+          <text class="b" x="32" y="62">Scheduler</text>
+          <text class="mono" x="32" y="84" data-show="1">WAITING</text>
+          <text class="mono" x="32" y="84" data-show="2-6">WAITING (skipped)</text>
+          <text class="mono" x="32" y="84" data-show="7-8">WAITING_FOR_REMOTE_KVS</text>
+          <text class="mono" x="32" y="84" data-show="9-12">RUNNING</text>
+          <text class="mono" x="32" y="84" data-show="13">FINISHED</text>
+          <text class="sm" x="32" y="106" data-show="1">in the waiting queue</text>
+          <text class="sm" x="32" y="106" data-show="2-6">asks again every step</text>
+          <text class="sm" x="32" y="106" data-show="7-8">parked, holds its blocks</text>
+          <text class="sm" x="32" y="106" data-show="9-10">376 tokens to prefill</text>
+          <text class="sm" x="32" y="106" data-show="11-12">blocks kept until store ends</text>
+          <text class="sm" x="32" y="106" data-show="13">blocks freed</text>
+          <text class="sm" x="32" y="122" data-show="2-6">APC hit: 256 tokens</text>
+          <text class="sm" x="32" y="122" data-show="7-8">hit 1,024 · load 768</text>
+
+          <rect class="bx" data-hi="8,10,11" x="20" y="140" width="188" height="56" rx="7"/>
+          <text class="b" x="32" y="160">Worker</text>
+          <text class="sm" x="32" y="182" data-show="1-7,9,12-13">same process at TP=1</text>
+          <text class="mono" x="32" y="182" data-show="8">start_load_kv</text>
+          <text class="mono" x="32" y="182" data-show="10">forward: c4 + tail</text>
+          <text class="mono" x="32" y="182" data-show="11">wait_for_save</text>
+
+          <rect class="bx gpu" data-hi="8,10,11" x="20" y="206" width="188" height="118" rx="7"/>
+          <text class="b" x="32" y="226">GPU KV blocks</text>
+          <g class="ln dash soft" data-show="1-7"><rect x="61" y="240" width="26" height="26" rx="3"/><rect x="90" y="240" width="26" height="26" rx="3"/><rect x="119" y="240" width="26" height="26" rx="3"/></g><g class="ln dash soft" data-show="1-9"><rect x="148" y="240" width="26" height="26" rx="3"/><rect x="177" y="240" width="16" height="26" rx="3"/></g>
+          <rect class="fgpu" x="32" y="240" width="26" height="26" rx="3"/>
+          <g class="fgpu" data-show="8-"><rect x="61" y="240" width="26" height="26" rx="3"/><rect x="90" y="240" width="26" height="26" rx="3"/><rect x="119" y="240" width="26" height="26" rx="3"/></g>
+          <g class="fgpu" data-show="10-"><rect x="148" y="240" width="26" height="26" rx="3"/><rect x="177" y="240" width="16" height="26" rx="3"/></g>
+          <g class="mono"><text x="45" y="284" text-anchor="middle">c0</text><text x="74" y="284" text-anchor="middle">c1</text><text x="103" y="284" text-anchor="middle">c2</text><text x="132" y="284" text-anchor="middle">c3</text><text x="161" y="284" text-anchor="middle">c4</text><text x="185" y="284" text-anchor="middle">t</text></g>
+          <text class="sm" x="32" y="310" data-show="1-7">c0 from vLLM's own APC</text>
+          <text class="sm" x="32" y="310" data-show="8-9">c1 to c3 loaded</text>
+          <text class="sm" x="32" y="310" data-show="10-">c4 and tail computed</text>
+
+          <!-- request bar -->
+          <rect class="grp" x="8" y="346" width="212" height="126" rx="10"/>
+          <text class="b" x="20" y="368">R · 1,400 tokens</text>
+          <rect class="fgpu" x="20" y="380" width="32" height="22" rx="3"/>
+          <rect class="fl1" x="54" y="380" width="32" height="22" rx="3"/>
+          <rect class="fl2" x="88" y="380" width="32" height="22" rx="3"/>
+          <rect class="fl2" x="122" y="380" width="32" height="22" rx="3"/>
+          <rect class="fink" x="156" y="380" width="32" height="22" rx="3"/>
+          <rect class="fink" x="190" y="380" width="16" height="22" rx="3"/>
+          <g class="facc">
+            <rect data-show="2" x="20" y="405" width="32" height="4"/>
+            <rect data-show="3,5" x="54" y="405" width="134" height="4"/>
+            <rect data-show="4,8" x="54" y="405" width="32" height="4"/>
+            <rect data-show="5-6,8" x="88" y="405" width="66" height="4"/>
+            <rect data-show="10" x="156" y="405" width="50" height="4"/>
+            <rect data-show="11-12" x="156" y="405" width="32" height="4"/>
+          </g>
+          <g class="mono"><text x="36" y="424" text-anchor="middle">c0</text><text x="70" y="424" text-anchor="middle">c1</text><text x="104" y="424" text-anchor="middle">c2</text><text x="138" y="424" text-anchor="middle">c3</text><text x="172" y="424" text-anchor="middle">c4</text><text x="198" y="424" text-anchor="middle">t</text></g>
+          <rect class="fgpu" x="20" y="438" width="10" height="10" rx="2"/><text class="sm" x="34" y="448">APC</text>
+          <rect class="fl1" x="70" y="438" width="10" height="10" rx="2"/><text class="sm" x="84" y="448">L1</text>
+          <rect class="fl2" x="108" y="438" width="10" height="10" rx="2"/><text class="sm" x="122" y="448">fs</text>
+          <rect class="fink" x="146" y="438" width="10" height="10" rx="2"/><text class="sm" x="160" y="448">new</text>
+
+          <!-- LMCache server -->
+          <rect class="grp" x="262" y="8" width="370" height="326" rx="10"/>
+          <text class="b" x="274" y="30">LMCache server</text>
+          <rect class="bx" data-hi="2,3,7,8,11" x="274" y="40" width="346" height="52" rx="7"/>
+          <text class="b" x="286" y="60">Server modules (gRPC)</text>
+          <text class="sm" x="286" y="80">lookup · retrieve · store handlers</text>
+
+          <rect class="bx" data-hi="3,4,5,6" x="274" y="102" width="168" height="50" rx="7"/>
+          <text class="b" x="286" y="122">PrefetchController</text>
+          <text class="sm" x="286" y="142" data-show="1-4,7-">own thread</text>
+          <text class="mono" x="286" y="142" data-show="5">c1:L1  c2 c3:fs</text>
+          <text class="mono" x="286" y="142" data-show="6">hit: 1,024</text>
+
+          <rect class="bx" data-hi="12" x="452" y="102" width="168" height="50" rx="7"/>
+          <text class="b" x="464" y="122">StoreController</text>
+          <text class="sm" x="464" y="142" data-show="1-11,13">one per L1</text>
+          <text class="mono" x="464" y="142" data-show="12">c4 → fs</text>
+
+          <rect class="bx l1" data-hi="4,6,8,11,12,13" x="274" y="162" width="346" height="160" rx="7"/>
+          <text class="b" x="608" y="182" text-anchor="end">L1 · DRAM, LRU</text>
+          <g class="mono"><text x="310" y="200" text-anchor="middle">c1</text><text x="356" y="200" text-anchor="middle">c2</text><text x="402" y="200" text-anchor="middle">c3</text><text x="448" y="200" text-anchor="middle">c4</text></g>
+          <text class="sm" x="486" y="200">other objects</text>
+          <g class="ln dash soft" data-show="1-5"><rect x="336" y="206" width="40" height="28" rx="4"/><rect x="382" y="206" width="40" height="28" rx="4"/></g><rect class="ln dash soft" data-show="1-10" x="428" y="206" width="40" height="28" rx="4"/>
+          <rect class="fl1" data-dim="13" x="290" y="206" width="40" height="28" rx="4"/>
+          <g class="fl1" data-show="6-" data-dim="13"><rect x="336" y="206" width="40" height="28" rx="4"/><rect x="382" y="206" width="40" height="28" rx="4"/></g>
+          <rect class="fl1" data-show="11-" data-dim="13" x="428" y="206" width="40" height="28" rx="4"/>
+          <g class="fmute"><rect x="486" y="206" width="40" height="28" rx="4"/><rect x="532" y="206" width="40" height="28" rx="4"/><rect x="578" y="206" width="30" height="28" rx="4"/></g>
+          <g class="facc">
+            <circle data-show="4-8" cx="326" cy="210" r="4"/>
+            <circle data-show="6-8" cx="372" cy="210" r="4"/>
+            <circle data-show="6-8" cx="418" cy="210" r="4"/>
+            <circle data-show="12" cx="464" cy="210" r="4"/>
+          </g>
+          <text class="sm" x="486" y="262" data-show="1-3">c1 resident</text>
+          <text class="sm" x="486" y="262" data-show="4-5">c1 read-locked</text>
+          <text class="sm" x="486" y="262" data-show="6-7">c2, c3 staged,</text><text class="sm" x="486" y="280" data-show="6-7">loaded and locked</text>
+          <text class="sm" x="486" y="262" data-show="8">copied to GPU,</text><text class="sm" x="486" y="280" data-show="8">locks released</text>
+          <text class="sm" x="486" y="262" data-show="9-10">c1 to c3 cached</text>
+          <text class="sm" x="486" y="262" data-show="11">c4 staged, then</text><text class="sm" x="486" y="280" data-show="11">admitted</text>
+          <text class="sm" x="486" y="262" data-show="12">c4 read-locked</text><text class="sm" x="486" y="280" data-show="12">for the L2 write</text>
+          <text class="sm" x="486" y="262" data-show="13">evictable once</text><text class="sm" x="486" y="280" data-show="13">unlocked</text>
+
+          <!-- L2 -->
+          <rect class="bx l2" data-hi="5,6,12,13" x="262" y="356" width="370" height="116" rx="8"/>
+          <text class="b" x="486" y="380">L2 · fs adapter</text>
+          <text class="sm" x="486" y="398">one file per chunk</text>
+          <text class="sm" x="486" y="414">own asyncio thread</text>
+          <g class="fl2"><rect x="290" y="408" width="40" height="28" rx="4"/><rect x="336" y="408" width="40" height="28" rx="4"/><rect x="382" y="408" width="40" height="28" rx="4"/></g>
+          <rect class="ln dash soft" data-show="1-11" x="428" y="408" width="40" height="28" rx="4"/>
+          <rect class="fl2" data-show="12-" x="428" y="408" width="40" height="28" rx="4"/>
+          <g class="mono"><text x="310" y="458" text-anchor="middle">c1</text><text x="356" y="458" text-anchor="middle">c2</text><text x="402" y="458" text-anchor="middle">c3</text><text x="448" y="458" text-anchor="middle">c4</text></g>
+
+          <!-- paths -->
+          <path id="journey-h-lookup" class="ln" data-hi="2" d="M208 58H274" marker-end="url(#ar)"/>
+          <text class="sm" x="241" y="52" text-anchor="middle">LOOKUP</text>
+          <path id="journey-h-hit" class="ln" data-hi="7" d="M274 72H208" marker-end="url(#ar)"/>
+          <path id="journey-h-rpc" class="ln" data-hi="8,11" d="M208 168H250V86H274" marker-end="url(#ar)"/>
+          <path id="journey-h-lock" class="ln" data-hi="4" d="M293 152V206" marker-end="url(#ar)"/>
+          <path id="journey-h-q" class="ln" data-hi="5" d="M274 136H268V356" marker-end="url(#ar)"/>
+          <path id="journey-h-ld1" class="ln" data-hi="6" d="M356 408V234" marker-end="url(#ar)"/>
+          <path id="journey-h-ld2" class="ln" data-hi="6" d="M402 408V234" marker-end="url(#ar)"/>
+          <path id="journey-h-ret" class="ln" data-hi="8" d="M274 252H208" marker-end="url(#ar)"/>
+          <path id="journey-h-st" class="ln" data-hi="11" d="M208 300H274" marker-end="url(#ar)"/>
+          <path id="journey-h-wt" class="ln" data-hi="12" d="M620 136H626V426H468" marker-end="url(#ar)"/>
+
+          <circle class="tok" r="7" data-path="journey-h-lookup" data-step="2"/>
+          <circle class="tok" r="7" data-path="journey-h-lock" data-step="4"/>
+          <circle class="tok" r="7" data-path="journey-h-q" data-step="5"/>
+          <circle class="tok l2" r="7" data-path="journey-h-ld1" data-step="6"/>
+          <circle class="tok l2" r="7" data-path="journey-h-ld2" data-step="6" data-delay="250"/>
+          <circle class="tok" r="7" data-path="journey-h-hit" data-step="7"/>
+          <circle class="tok" r="7" data-path="journey-h-rpc" data-step="8,11" data-dur="900"/>
+          <circle class="tok l1" r="7" data-path="journey-h-ret" data-step="8" data-delay="900" data-dur="900"/>
+          <circle class="tok l1" r="7" data-path="journey-h-ret" data-step="8" data-delay="1200" data-dur="900"/>
+          <circle class="tok l1" r="7" data-path="journey-h-ret" data-step="8" data-delay="1500" data-dur="900"/>
+          <circle class="tok" r="7" data-path="journey-h-st" data-step="11" data-delay="900" data-dur="900"/>
+          <circle class="tok l1" r="7" data-path="journey-h-wt" data-step="12" data-dur="1800"/>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 730" role="img" aria-label="Map of the vLLM engine core, the LMCache server with its controllers and L1, and an fs L2 adapter, stacked top to bottom. Chunks c0 to c4 and a tail of request R move between them step by step.">
+          <rect class="grp" x="4" y="4" width="352" height="232" rx="10"/>
+          <text class="b" x="20" y="24">vLLM engine core</text>
+          <rect class="bx gpu" data-hi="8,10,11" x="22" y="34" width="300" height="82" rx="7"/>
+          <text class="b" x="34" y="54">GPU KV blocks</text>
+          <text class="sm" x="310" y="54" text-anchor="end" data-show="1-7">c0 from vLLM's own APC</text>
+          <text class="sm" x="310" y="54" text-anchor="end" data-show="8-9">c1 to c3 loaded</text>
+          <text class="sm" x="310" y="54" text-anchor="end" data-show="10-">c4 and tail computed</text>
+          <g class="ln dash soft" data-show="1-7"><rect x="80" y="64" width="42" height="26" rx="3"/><rect x="126" y="64" width="42" height="26" rx="3"/><rect x="172" y="64" width="42" height="26" rx="3"/></g><g class="ln dash soft" data-show="1-9"><rect x="218" y="64" width="42" height="26" rx="3"/><rect x="264" y="64" width="24" height="26" rx="3"/></g>
+          <rect class="fgpu" x="34" y="64" width="42" height="26" rx="3"/>
+          <g class="fgpu" data-show="8-"><rect x="80" y="64" width="42" height="26" rx="3"/><rect x="126" y="64" width="42" height="26" rx="3"/><rect x="172" y="64" width="42" height="26" rx="3"/></g>
+          <g class="fgpu" data-show="10-"><rect x="218" y="64" width="42" height="26" rx="3"/><rect x="264" y="64" width="24" height="26" rx="3"/></g>
+          <g class="mono"><text x="55" y="106" text-anchor="middle">c0</text><text x="101" y="106" text-anchor="middle">c1</text><text x="147" y="106" text-anchor="middle">c2</text><text x="193" y="106" text-anchor="middle">c3</text><text x="239" y="106" text-anchor="middle">c4</text><text x="276" y="106" text-anchor="middle">t</text></g>
+
+          <rect class="bx" data-hi="8,10,11" x="22" y="124" width="300" height="40" rx="7"/>
+          <text class="b" x="34" y="149">Worker</text>
+          <text class="sm" x="100" y="149" data-show="1-7,9,12-13">same process at TP=1</text>
+          <text class="mono" x="100" y="149" data-show="8">start_load_kv</text>
+          <text class="mono" x="100" y="149" data-show="10">forward: c4 + tail</text>
+          <text class="mono" x="100" y="149" data-show="11">wait_for_save</text>
+
+          <rect class="bx" data-hi="1,2,7,9" x="22" y="172" width="300" height="56" rx="7"/>
+          <text class="b" x="34" y="192">Scheduler</text>
+          <text class="mono" x="112" y="192" data-show="1">WAITING</text>
+          <text class="mono" x="112" y="192" data-show="2-6">WAITING (skipped)</text>
+          <text class="mono" x="112" y="192" data-show="7-8">WAITING_FOR_REMOTE_KVS</text>
+          <text class="mono" x="112" y="192" data-show="9-12">RUNNING</text>
+          <text class="mono" x="112" y="192" data-show="13">FINISHED</text>
+          <text class="sm" x="34" y="214" data-show="1">in the waiting queue</text>
+          <text class="sm" x="34" y="214" data-show="2-6">asks again every step</text>
+          <text class="sm" x="34" y="214" data-show="7-8">parked, holds its blocks</text>
+          <text class="sm" x="34" y="214" data-show="9-10">376 tokens to prefill</text>
+          <text class="sm" x="34" y="214" data-show="11-12">blocks kept until store ends</text>
+          <text class="sm" x="34" y="214" data-show="13">blocks freed</text>
+          <text class="sm" x="310" y="214" text-anchor="end" data-show="2-6">APC hit: 256 tokens</text>
+          <text class="sm" x="310" y="214" text-anchor="end" data-show="7-8">hit 1,024 · load 768</text>
+
+          <rect class="grp" x="4" y="258" width="352" height="268" rx="10"/>
+          <text class="b" x="20" y="278">LMCache server</text>
+          <rect class="bx" data-hi="2,3,7,8,11" x="22" y="288" width="300" height="36" rx="7"/>
+          <text class="b" x="34" y="311">Server modules (gRPC)</text>
+
+          <rect class="bx l1" data-hi="4,6,8,11,12,13" x="22" y="334" width="300" height="100" rx="7"/>
+          <text class="b" x="34" y="354">L1 · DRAM, LRU</text>
+          <g class="sm" text-anchor="end">
+            <text x="310" y="354" data-show="1-3">c1 resident</text>
+            <text x="310" y="354" data-show="4-5">c1 read-locked</text>
+            <text x="310" y="354" data-show="6-7">c2, c3 staged,</text><text x="310" y="370" data-show="6-7">loaded and locked</text>
+            <text x="310" y="354" data-show="8">copied to GPU,</text><text x="310" y="370" data-show="8">locks released</text>
+            <text x="310" y="354" data-show="9-10">c1 to c3 cached</text>
+            <text x="310" y="354" data-show="11">c4 staged, then</text><text x="310" y="370" data-show="11">admitted</text>
+            <text x="310" y="354" data-show="12">c4 read-locked</text><text x="310" y="370" data-show="12">for the L2 write</text>
+            <text x="310" y="354" data-show="13">evictable once</text><text x="310" y="370" data-show="13">unlocked</text>
+          </g>
+          <text class="sm" x="34" y="390">other objects</text>
+          <g class="mono"><text x="126" y="390" text-anchor="middle">c1</text><text x="166" y="390" text-anchor="middle">c2</text><text x="206" y="390" text-anchor="middle">c3</text><text x="246" y="390" text-anchor="middle">c4</text></g>
+          <g class="fmute"><rect x="34" y="396" width="22" height="28" rx="4"/><rect x="60" y="396" width="22" height="28" rx="4"/><rect x="86" y="396" width="16" height="28" rx="4"/></g>
+          <g class="ln dash soft" data-show="1-5"><rect x="148" y="396" width="36" height="28" rx="4"/><rect x="188" y="396" width="36" height="28" rx="4"/></g><rect class="ln dash soft" data-show="1-10" x="228" y="396" width="36" height="28" rx="4"/>
+          <rect class="fl1" data-dim="13" x="108" y="396" width="36" height="28" rx="4"/>
+          <g class="fl1" data-show="6-" data-dim="13"><rect x="148" y="396" width="36" height="28" rx="4"/><rect x="188" y="396" width="36" height="28" rx="4"/></g>
+          <rect class="fl1" data-show="11-" data-dim="13" x="228" y="396" width="36" height="28" rx="4"/>
+          <g class="facc">
+            <circle data-show="4-8" cx="140" cy="400" r="4"/>
+            <circle data-show="6-8" cx="180" cy="400" r="4"/>
+            <circle data-show="6-8" cx="220" cy="400" r="4"/>
+            <circle data-show="12" cx="260" cy="400" r="4"/>
+          </g>
+
+          <rect class="bx" data-hi="3,4,5,6" x="22" y="456" width="132" height="62" rx="7"/>
+          <text class="b" x="34" y="476">Prefetch</text><text class="b" x="34" y="492">Controller</text>
+          <text class="sm" x="34" y="510" data-show="1-4,7-">own thread</text>
+          <text class="mono" x="34" y="510" data-show="5">c1:L1 c2 c3:fs</text>
+          <text class="mono" x="34" y="510" data-show="6">hit: 1,024</text>
+          <rect class="bx" data-hi="12" x="222" y="456" width="100" height="62" rx="7"/>
+          <text class="b" x="234" y="476">Store</text><text class="b" x="234" y="492">Controller</text>
+          <text class="sm" x="234" y="510" data-show="1-11,13">one per L1</text>
+          <text class="mono" x="234" y="510" data-show="12">c4 → fs</text>
+
+          <rect class="bx l2" data-hi="5,6,12,13" x="4" y="546" width="352" height="86" rx="8"/>
+          <g class="fl2"><rect x="108" y="556" width="36" height="28" rx="4"/><rect x="148" y="556" width="36" height="28" rx="4"/><rect x="188" y="556" width="36" height="28" rx="4"/></g>
+          <rect class="ln dash soft" data-show="1-11" x="228" y="556" width="36" height="28" rx="4"/>
+          <rect class="fl2" data-show="12-" x="228" y="556" width="36" height="28" rx="4"/>
+          <g class="mono"><text x="126" y="600" text-anchor="middle">c1</text><text x="166" y="600" text-anchor="middle">c2</text><text x="206" y="600" text-anchor="middle">c3</text><text x="246" y="600" text-anchor="middle">c4</text></g>
+          <text class="b" x="16" y="622">L2 · fs adapter</text>
+          <text class="sm" x="344" y="622" text-anchor="end">one file per chunk</text>
+
+          <rect class="grp" x="4" y="644" width="352" height="82" rx="10"/>
+          <text class="b" x="16" y="664">R · 1,400 tokens</text>
+          <rect class="fgpu" x="176" y="655" width="10" height="10" rx="2"/><text class="sm" x="190" y="664">APC</text>
+          <rect class="fl1" x="224" y="655" width="10" height="10" rx="2"/><text class="sm" x="238" y="664">L1</text>
+          <rect class="fl2" x="260" y="655" width="10" height="10" rx="2"/><text class="sm" x="274" y="664">fs</text>
+          <rect class="fink" x="294" y="655" width="10" height="10" rx="2"/><text class="sm" x="308" y="664">new</text>
+          <rect class="fgpu" x="16" y="672" width="56" height="22" rx="3"/>
+          <rect class="fl1" x="75" y="672" width="56" height="22" rx="3"/>
+          <rect class="fl2" x="134" y="672" width="56" height="22" rx="3"/>
+          <rect class="fl2" x="193" y="672" width="56" height="22" rx="3"/>
+          <rect class="fink" x="252" y="672" width="56" height="22" rx="3"/>
+          <rect class="fink" x="311" y="672" width="30" height="22" rx="3"/>
+          <g class="facc">
+            <rect data-show="2" x="16" y="697" width="56" height="4"/>
+            <rect data-show="3,5" x="75" y="697" width="233" height="4"/>
+            <rect data-show="4,8" x="75" y="697" width="56" height="4"/>
+            <rect data-show="5-6,8" x="134" y="697" width="115" height="4"/>
+            <rect data-show="10" x="252" y="697" width="89" height="4"/>
+            <rect data-show="11-12" x="252" y="697" width="56" height="4"/>
+          </g>
+          <g class="mono"><text x="44" y="718" text-anchor="middle">c0</text><text x="103" y="718" text-anchor="middle">c1</text><text x="162" y="718" text-anchor="middle">c2</text><text x="221" y="718" text-anchor="middle">c3</text><text x="280" y="718" text-anchor="middle">c4</text><text x="326" y="718" text-anchor="middle">t</text></g>
+
+          <path id="journey-h-lookup-m" class="ln" data-hi="2" d="M150 228V288" marker-end="url(#ar)"/>
+          <text class="sm" x="144" y="251" text-anchor="end">LOOKUP</text>
+          <path id="journey-h-hit-m" class="ln" data-hi="7" d="M176 288V228" marker-end="url(#ar)"/>
+          <path id="journey-h-rpc-m" class="ln" data-hi="8,11" d="M22 144H12V306H22" marker-end="url(#ar)"/>
+          <path id="journey-h-lock-m" class="ln" data-hi="4" d="M126 456V424" marker-end="url(#ar)"/>
+          <path id="journey-h-q-m" class="ln" data-hi="5" d="M60 518V546" marker-end="url(#ar)"/>
+          <path id="journey-h-ld1-m" class="ln" data-hi="6" d="M166 556V424" marker-end="url(#ar)"/>
+          <path id="journey-h-ld2-m" class="ln" data-hi="6" d="M206 556V424" marker-end="url(#ar)"/>
+          <path id="journey-h-ret-m" class="ln" data-hi="8" d="M322 360H334V86H322" marker-end="url(#ar)"/>
+          <path id="journey-h-st-m" class="ln" data-hi="11" d="M322 70H346V376H322" marker-end="url(#ar)"/>
+          <path id="journey-h-wt-m" class="ln" data-hi="12" d="M246 518V556" marker-end="url(#ar)"/>
+
+          <circle class="tok" r="7" data-path="journey-h-lookup-m" data-step="2"/>
+          <circle class="tok" r="7" data-path="journey-h-lock-m" data-step="4"/>
+          <circle class="tok" r="7" data-path="journey-h-q-m" data-step="5"/>
+          <circle class="tok l2" r="7" data-path="journey-h-ld1-m" data-step="6"/>
+          <circle class="tok l2" r="7" data-path="journey-h-ld2-m" data-step="6" data-delay="250"/>
+          <circle class="tok" r="7" data-path="journey-h-hit-m" data-step="7"/>
+          <circle class="tok" r="7" data-path="journey-h-rpc-m" data-step="8,11" data-dur="900"/>
+          <circle class="tok l1" r="7" data-path="journey-h-ret-m" data-step="8" data-delay="900" data-dur="900"/>
+          <circle class="tok l1" r="7" data-path="journey-h-ret-m" data-step="8" data-delay="1200" data-dur="900"/>
+          <circle class="tok l1" r="7" data-path="journey-h-ret-m" data-step="8" data-delay="1500" data-dur="900"/>
+          <circle class="tok" r="7" data-path="journey-h-st-m" data-step="11" data-delay="900" data-dur="900"/>
+          <circle class="tok l1" r="7" data-path="journey-h-wt-m" data-step="12" data-dur="1800"/>
+        </svg>
+      </div>
+      <ol class="caps">
+        <li>R arrives with a 1,400-token prompt: chunks c0 to c4 of 256 tokens, then a 120-token tail. It joins vLLM's waiting queue as WAITING. <a href="scheduler.html">Chapter 2</a></li>
+        <li>At admission, vLLM's own prefix cache (APC) already holds c0. The connector floors that hit to a chunk (256) and sends LOOKUP for tokens 256 to 1,280 without waiting. The tail is not looked up. No answer yet, so R is skipped and keeps its place. <a href="scheduler.html">Chapter 2</a></li>
+        <li>A server lookup handler hashes the chunks, touches c0 for LRU without locking it, and hands the PrefetchController a "prefix", LOCK request for c1 to c4. <a href="prefetch.html">Chapter 3</a></li>
+        <li>Admitted under the 0.5 watermark, the controller read-locks c1, the one chunk resident in L1. A locked chunk cannot be evicted. <a href="prefetch.html">Chapter 3</a></li>
+        <li>It asks fs about all four keys, c1 included. fs has c1, c2 and c3. The plan: c1 from L1, c2 and c3 from fs. c4 is nowhere, so the prefix stops there. <a href="prefetch.html">Chapter 3</a></li>
+        <li>Staging for c2 and c3 is reserved in L1, fs reads the two files on its own thread, and the loads become cached, read-locked objects. The hit is published: 1,024 tokens. <a href="l2-storage.html">Chapter 7</a></li>
+        <li>The scheduler's next status poll gets 1,024. vLLM has 256, so 768 tokens load asynchronously: blocks are allocated, R becomes WAITING_FOR_REMOTE_KVS and is parked, and the plan carries a RETRIEVE. <a href="scheduler.html">Chapter 2</a></li>
+        <li>After the forward pass for other requests is launched, the worker sends Retrieve with block IDs and an 81-byte event handle. The server copies c1 to c3 from L1 into R's GPU blocks, then releases the read locks. <a href="ipc.html">Chapter 4</a>, <a href="copy.html">Chapter 5</a></li>
+        <li>The worker reports the load done. On the next pass the blocks join vLLM's prefix cache and R is admitted to running with 376 tokens left: c4 and the tail. <a href="scheduler.html">Chapter 2</a></li>
+        <li>The forward pass prefills c4 and the tail and samples the first token. The plan stores only c4: the tail is an unfull chunk, not stored by default. <a href="scheduler.html">Chapter 2</a></li>
+        <li>wait_for_save sends Store for c4 and returns. The server waits on the worker's event, stages a buffer in L1, copies c4 from the GPU, and finish_write admits it once the copy is done. <a href="l1.html">Chapter 6</a>, <a href="copy.html">Chapter 5</a></li>
+        <li>The finished write wakes the StoreController. It read-locks c4, and the default store policy sends it to fs, which writes a temp file and renames it. c4 also stays in L1. <a href="l2-storage.html">Chapter 7</a></li>
+        <li>Later, past 0.8 L1 usage, an eviction pass drops 20% of the tracked keys, least recently used first, skipping locked ones. Whatever leaves L1 is still in fs for the next request with this prefix. <a href="l1.html">Chapter 6</a></li>
+      </ol>
+    </figure>
+  </div></div>
+
+  <div class="band"><div class="wrap">
+
+    <section class="sec" id="journey-scenario"><h2>The example: one prompt, four places its chunks can be</h2>
+      <p>Everything below follows one request, R, through one setup. Each number on this page comes from this scenario. Change the scenario and the hops stay the same; only which tier serves which chunk changes.</p>
+      <div class="callout"><b>Example scenario</b>
+        <p>A 1,400-token prompt, 256-token chunks: five full chunks (c0 to c4) and a 120-token tail. c0 is a system prompt still in vLLM's GPU prefix cache. c1 is in L1. c2 and c3 were evicted from L1 earlier but are still in L2. c4 and the tail have never been seen.</p>
+      </div>
+      <table>
+        <tr><th>Setting</th><th>In this scenario</th><th>Why it matters</th></tr>
+        <tr><td>vLLM</td><td>TP=1, so one rank and one object per chunk; default connector options</td><td>At TP=1 vLLM uses the in-process executor: scheduler and worker share one process. <span class="src">vllm/config/parallel.py:1407</span></td></tr>
+        <tr><td>LMCache server</td><td>One server, one DRAM L1, <code>--eviction-policy LRU</code></td><td>Each L1 gets its own store and eviction controller; one prefetch controller serves all.</td></tr>
+        <tr><td>L2</td><td>One <code>fs</code> adapter, default store and prefetch policies</td><td>Every full chunk is written through; loaded chunks stay in L1.</td></tr>
+        <tr><td>IPC</td><td><code>--isolated-ipc</code> on both sides</td><td>Event handles are 81-byte timeline-semaphore handles.</td></tr>
+        <tr><td>Tails</td><td><code>save_unfull_chunk</code> off, <code>--unfull-chunk-l1-size-gb 0</code> (defaults)</td><td>The tail is never looked up or stored.</td></tr>
+      </table>
+      <div class="callout"><b>Why the prompt has a c4</b>
+        <p>With only c0 to c3 and a tail, R would store nothing: the lookup marks the 1,024 hit tokens as already stored, and the tail is not stored by default. A new full chunk is needed for KV to reach L2. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1687 · lmcache/integration/vllm/lmcache_mp_metadata.py:457</span></p>
+      </div>
+      
+      <p class="src">Paths are relative to lmcache/v1/ unless they start with lmcache/ or vllm/.</p>
+    </section>
+
+    <section class="sec" id="journey-arrive"><h2>Arrival: APC covers c0, so LMCache is asked from token 256</h2>
+      <p>vLLM checks its own GPU prefix cache first. Only the rest goes to LMCache, as a non-blocking LOOKUP. The scheduler does not wait for the answer.</p>
+      <div class="cards">
+        <div class="card"><span class="tag">Where</span><p>vLLM scheduler, inside admission (<code>get_num_new_matched_tokens</code>).</p></div>
+        <div class="card"><span class="tag">What moves</span><p>One LOOKUP message: token IDs, start 256, end 1,280. No KV.</p></div>
+        <div class="card"><span class="tag">Who runs it</span><p>The scheduler, in the engine-core process. The reply is collected on later polls.</p></div>
+        <div class="card"><span class="tag">What can go wrong</span><p>Batch full: admission stops before LMCache is asked. Server unhealthy: no LOOKUP is sent and the hit is 0.</p></div>
+      </div>
+      <figure class="fig"><div class="stage">
+        <svg class="dk" viewBox="0 0 900 190" role="img" aria-label="The 1,400-token prompt as a bar. c0 is covered by APC; the lookup range runs from 256 to 1,280; the 120-token tail is outside it.">
+          <text class="sm" x="60" y="30">APC hit: 256 tokens. Touched for LRU, not locked.</text>
+          <g class="mono"><text x="60" y="62" text-anchor="middle">0</text><text x="204" y="62" text-anchor="middle">256</text><text x="348" y="62" text-anchor="middle">512</text><text x="492" y="62" text-anchor="middle">768</text><text x="636" y="62" text-anchor="middle">1,024</text><text x="780" y="62" text-anchor="middle">1,280</text><text x="848" y="62" text-anchor="middle">1,400</text></g>
+          <rect class="fgpu" x="60" y="70" width="142" height="28" rx="4"/>
+          <rect class="fl1" x="206" y="70" width="140" height="28" rx="4"/>
+          <rect class="fl2" x="350" y="70" width="140" height="28" rx="4"/>
+          <rect class="fl2" x="494" y="70" width="140" height="28" rx="4"/>
+          <rect class="fmute" x="638" y="70" width="140" height="28" rx="4"/>
+          <rect class="fmute" x="782" y="70" width="66" height="28" rx="4"/>
+          <path class="ln" d="M206 108V120H778V108"/>
+          <text x="492" y="142" text-anchor="middle" class="b">LOOKUP range: 256 to 1,280</text>
+          <text x="815" y="142" text-anchor="middle" class="sm">tail: not asked</text>
+          <text x="492" y="164" text-anchor="middle" class="sm">start = APC hit floored to a chunk · end = 1,400 floored to whole chunks</text>
+          <text x="131" y="122" text-anchor="middle" class="sm">c0</text>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 386" role="img" aria-label="The 1,400-token prompt as a vertical bar. c0 is covered by APC; the lookup range runs from 256 to 1,280; the 120-token tail is outside it.">
+          <g class="mono" text-anchor="end"><text x="60" y="44">0</text><text x="60" y="96">256</text><text x="60" y="148">512</text><text x="60" y="200">768</text><text x="60" y="252">1,024</text><text x="60" y="304">1,280</text><text x="60" y="330">1,400</text></g>
+          <rect class="fgpu" x="68" y="40" width="56" height="50" rx="4"/>
+          <rect class="fl1" x="68" y="92" width="56" height="50" rx="4"/>
+          <rect class="fl2" x="68" y="144" width="56" height="50" rx="4"/>
+          <rect class="fl2" x="68" y="196" width="56" height="50" rx="4"/>
+          <rect class="fmute" x="68" y="248" width="56" height="50" rx="4"/>
+          <rect class="fmute" x="68" y="300" width="56" height="24" rx="4"/>
+          <text class="mono" x="136" y="62">c0</text>
+          <text class="sm" x="160" y="62">APC hit: 256 tokens.</text>
+          <text class="sm" x="160" y="78">Touched for LRU, not locked.</text>
+          <path class="ln" d="M132 92H144V298H132"/>
+          <text class="b" x="156" y="190">LOOKUP range:</text>
+          <text class="b" x="156" y="208">256 to 1,280</text>
+          <text class="sm" x="136" y="317">tail: not asked</text>
+          <text class="sm" x="16" y="356">start = APC hit floored to a chunk</text>
+          <text class="sm" x="16" y="374">end = 1,400 floored to whole chunks</text>
+        </svg></div>
+        <figcaption>The start is the block-aligned APC hit floored to the chunk size; the end is floored to whole chunks unless <code>save_unfull_chunk</code> is on. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1601 · lmcache/integration/vllm/vllm_multi_process_adapter.py:899, :902</span></figcaption>
+      </figure>
+      <p>The call returns <code>(None, True)</code>. The scheduler skips R and puts it back at the front of <code>waiting</code>, so it is asked first next step. <span class="src">vllm/v1/core/sched/scheduler.py:1300, :1828</span></p>
+      <p><a href="scheduler.html">Deep dive: Chapter 2</a></p>
+    </section>
+
+    <section class="sec" id="journey-lookup"><h2>Lookup: the server locks c1 and brings c2 and c3 up from fs</h2>
+      <p>The lookup handler turns the token range into four chunk keys and submits one prefetch. The PrefetchController then works on its own thread while vLLM keeps scheduling.</p>
+      <div class="cards">
+        <div class="card"><span class="tag">Where</span><p>LMCache server: lookup module, PrefetchController, DRAM L1, fs adapter.</p></div>
+        <div class="card"><span class="tag">What moves</span><p>Two chunks, c2 and c3, from fs files into L1 staging buffers.</p></div>
+        <div class="card"><span class="tag">Who runs it</span><p>A BLOCKING gRPC handler thread for LOOKUP, then the PrefetchController thread, then fs's asyncio thread. <span class="src">multiprocess/modules/lookup.py:348 · distributed/l2_adapters/fs_l2_adapter.py:308</span></p></div>
+        <div class="card"><span class="tag">What can go wrong</span><p>L1 over the watermark: R waits in the queue. Staging fails (<code>l1_oom</code>) or an fs read fails: the hit gets shorter.</p></div>
+      </div>
+      <figure class="scene" id="journey-pf" aria-label="The prefetch for R, zoomed in" data-pace="4000">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 820 300" role="img" aria-label="The PrefetchController's grid for c1 to c4, the DRAM L1 and the fs adapter. c1 is locked in L1, fs is asked for all four keys, c2 and c3 are loaded into L1, and a 1,024-token hit is published.">
+            <rect class="bx" data-hi="1,3,5" x="20" y="20" width="220" height="70" rx="8"/>
+            <text class="b" x="34" y="46">PrefetchController</text>
+            <text class="sm" x="34" y="70">"prefix", LOCK · c1 to c4</text>
+            <g class="mono"><text x="330" y="32" text-anchor="middle">c1</text><text x="400" y="32" text-anchor="middle">c2</text><text x="470" y="32" text-anchor="middle">c3</text><text x="540" y="32" text-anchor="middle">c4</text></g>
+            <g class="fmute"><rect x="300" y="40" width="60" height="40" rx="4"/><rect x="370" y="40" width="60" height="40" rx="4"/><rect x="440" y="40" width="60" height="40" rx="4"/><rect x="510" y="40" width="60" height="40" rx="4"/></g>
+            <rect class="fl1" x="300" y="40" width="60" height="40" rx="4"/>
+            <g class="fl2" data-show="2-3"><rect x="370" y="40" width="60" height="40" rx="4"/><rect x="440" y="40" width="60" height="40" rx="4"/></g>
+            <g class="fl1" data-show="4-"><rect x="370" y="40" width="60" height="40" rx="4"/><rect x="440" y="40" width="60" height="40" rx="4"/></g>
+            <rect class="facc" data-show="3-" x="504" y="34" width="3" height="54"/>
+            <text class="sm" x="590" y="66" data-show="3-">prefix cut</text>
+            <text class="mono" x="300" y="106" data-show="1">l1_locked: c1</text>
+            <text class="mono" x="300" y="106" data-show="2">fs found: c1 c2 c3</text>
+            <text class="mono" x="300" y="106" data-show="3">plan: c1 L1 · c2 c3 fs · cut at c4</text>
+            <text class="mono" x="300" y="106" data-show="4">c2 c3 loaded and read-locked</text>
+            <text class="mono" x="300" y="106" data-show="5">published hit: 1,024 tokens</text>
+
+            <rect class="bx l1" data-hi="1,4,5" x="20" y="170" width="320" height="110" rx="8"/>
+            <text class="b" x="326" y="192" text-anchor="end">L1 · DRAM</text>
+            <g class="mono"><text x="70" y="210" text-anchor="middle">c1</text><text x="140" y="210" text-anchor="middle">c2</text><text x="210" y="210" text-anchor="middle">c3</text></g>
+            <g class="ln dash soft" data-show="1-3"><rect x="110" y="216" width="60" height="36" rx="4"/><rect x="180" y="216" width="60" height="36" rx="4"/></g>
+            <rect class="fl1" x="40" y="216" width="60" height="36" rx="4"/>
+            <g class="fl1" data-show="4-"><rect x="110" y="216" width="60" height="36" rx="4"/><rect x="180" y="216" width="60" height="36" rx="4"/></g>
+            <g class="facc"><circle cx="94" cy="221" r="4"/><circle data-show="4-" cx="164" cy="221" r="4"/><circle data-show="4-" cx="234" cy="221" r="4"/></g>
+            <text class="sm" x="250" y="240" data-show="4">staging</text>
+            <text class="sm" x="34" y="272">• = read lock held for R</text>
+
+            <rect class="bx l2" data-hi="2,4" x="480" y="170" width="320" height="110" rx="8"/>
+            <text class="b" x="494" y="192">L2 · fs</text>
+            <g class="mono"><text x="530" y="210" text-anchor="middle">c1</text><text x="600" y="210" text-anchor="middle">c2</text><text x="670" y="210" text-anchor="middle">c3</text><text x="740" y="210" text-anchor="middle">c4</text></g>
+            <g class="fl2"><rect x="500" y="216" width="60" height="36" rx="4"/><rect x="570" y="216" width="60" height="36" rx="4"/><rect x="640" y="216" width="60" height="36" rx="4"/></g>
+            <rect class="ln dash soft" x="710" y="216" width="60" height="36" rx="4"/>
+            <text class="sm" x="494" y="272">no pins: files are just files</text>
+
+            <path id="journey-pf-lock" class="ln" data-hi="1" d="M50 90V214" marker-end="url(#ar)"/>
+            <path id="journey-pf-q" class="ln" data-hi="2" d="M240 76H256V132H790V214" marker-end="url(#ar)"/>
+            <path id="journey-pf-ld" class="ln" data-hi="4" d="M480 234H340" marker-end="url(#ar)"/>
+            <circle class="tok" r="7" data-path="journey-pf-lock" data-step="1"/>
+            <circle class="tok" r="7" data-path="journey-pf-q" data-step="2" data-dur="1600"/>
+            <circle class="tok l2" r="7" data-path="journey-pf-ld" data-step="4"/>
+            <circle class="tok l2" r="7" data-path="journey-pf-ld" data-step="4" data-delay="350"/>
+          </svg>
+        <svg class="ph" viewBox="0 0 360 400" role="img" aria-label="The PrefetchController's grid for c1 to c4 above the DRAM L1 and the fs adapter. c1 is locked in L1, fs is asked for all four keys, c2 and c3 are loaded into L1, and a 1,024-token hit is published.">
+            <rect class="bx" data-hi="1,3,5" x="16" y="12" width="304" height="134" rx="8"/>
+            <text class="b" x="28" y="36">PrefetchController</text>
+            <text class="sm" x="28" y="54">"prefix", LOCK · c1 to c4</text>
+            <g class="mono"><text x="54" y="76" text-anchor="middle">c1</text><text x="112" y="76" text-anchor="middle">c2</text><text x="170" y="76" text-anchor="middle">c3</text><text x="228" y="76" text-anchor="middle">c4</text></g>
+            <g class="fmute"><rect x="28" y="82" width="52" height="32" rx="4"/><rect x="86" y="82" width="52" height="32" rx="4"/><rect x="144" y="82" width="52" height="32" rx="4"/><rect x="202" y="82" width="52" height="32" rx="4"/></g>
+            <rect class="fl1" x="28" y="82" width="52" height="32" rx="4"/>
+            <g class="fl2" data-show="2-3"><rect x="86" y="82" width="52" height="32" rx="4"/><rect x="144" y="82" width="52" height="32" rx="4"/></g>
+            <g class="fl1" data-show="4-"><rect x="86" y="82" width="52" height="32" rx="4"/><rect x="144" y="82" width="52" height="32" rx="4"/></g>
+            <rect class="facc" data-show="3-" x="197.5" y="74" width="3" height="46"/>
+            <text class="sm" x="264" y="103" data-show="3-">prefix cut</text>
+            <text class="mono" x="28" y="136" data-show="1">l1_locked: c1</text>
+            <text class="mono" x="28" y="136" data-show="2">fs found: c1 c2 c3</text>
+            <text class="mono" x="28" y="136" data-show="3">plan: c1 L1 · c2 c3 fs · cut at c4</text>
+            <text class="mono" x="28" y="136" data-show="4">c2 c3 loaded and read-locked</text>
+            <text class="mono" x="28" y="136" data-show="5">published hit: 1,024 tokens</text>
+
+            <rect class="bx l1" data-hi="1,4,5" x="16" y="170" width="304" height="94" rx="8"/>
+            <text class="b" x="308" y="192" text-anchor="end">L1 · DRAM</text>
+            <g class="mono"><text x="56" y="192" text-anchor="middle">c1</text><text x="120" y="192" text-anchor="middle">c2</text><text x="184" y="192" text-anchor="middle">c3</text></g>
+            <g class="ln dash soft" data-show="1-3"><rect x="92" y="198" width="56" height="34" rx="4"/><rect x="156" y="198" width="56" height="34" rx="4"/></g>
+            <rect class="fl1" x="28" y="198" width="56" height="34" rx="4"/>
+            <g class="fl1" data-show="4-"><rect x="92" y="198" width="56" height="34" rx="4"/><rect x="156" y="198" width="56" height="34" rx="4"/></g>
+            <g class="facc"><circle cx="80" cy="203" r="4"/><circle data-show="4-" cx="144" cy="203" r="4"/><circle data-show="4-" cx="208" cy="203" r="4"/></g>
+            <text class="sm" x="222" y="220" data-show="4">staging</text>
+            <text class="sm" x="308" y="254" text-anchor="end">• = read lock held for R</text>
+
+            <rect class="bx l2" data-hi="2,4" x="16" y="292" width="304" height="96" rx="8"/>
+            <text class="b" x="308" y="314" text-anchor="end">L2 · fs</text>
+            <g class="mono"><text x="56" y="314" text-anchor="middle">c1</text><text x="120" y="314" text-anchor="middle">c2</text><text x="184" y="314" text-anchor="middle">c3</text><text x="248" y="314" text-anchor="middle">c4</text></g>
+            <g class="fl2"><rect x="28" y="320" width="56" height="34" rx="4"/><rect x="92" y="320" width="56" height="34" rx="4"/><rect x="156" y="320" width="56" height="34" rx="4"/></g>
+            <rect class="ln dash soft" x="220" y="320" width="56" height="34" rx="4"/>
+            <text class="sm" x="28" y="376">no pins: files are just files</text>
+
+            <path id="journey-pf-lock-m" class="ln" data-hi="1" d="M40 146V196" marker-end="url(#ar)"/>
+            <path id="journey-pf-q-m" class="ln" data-hi="2" d="M320 40H336V338H320" marker-end="url(#ar)"/>
+            <path id="journey-pf-ld-m" class="ln" data-hi="4" d="M152 320V238" marker-end="url(#ar)"/>
+            <circle class="tok" r="7" data-path="journey-pf-lock-m" data-step="1"/>
+            <circle class="tok" r="7" data-path="journey-pf-q-m" data-step="2" data-dur="1600"/>
+            <circle class="tok l2" r="7" data-path="journey-pf-ld-m" data-step="4"/>
+            <circle class="tok l2" r="7" data-path="journey-pf-ld-m" data-step="4" data-delay="350"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li>Lock pass: c1 is resident in L1 and gets a read lock. L1 alone does not cover c1 to c4, so the L2 phase runs.</li>
+          <li><code>lookup_and_lock</code> goes to fs with all four keys, c1 included: the controller does not subtract L1 hits yet. fs finds c1, c2 and c3. <span class="src">distributed/storage_controllers/prefetch_controller.py:1326</span></li>
+          <li>Plan under the "prefix" policy: L1 first, then the lowest-indexed adapter. c1 comes from L1, c2 and c3 from fs. c4 is missing, so the prefix ends at 1,024 tokens. fs's copy of c1 is not used.</li>
+          <li>Staging for c2 and c3 is reserved in fs's affinity L1, here the one DRAM L1. fs reads both files; <code>finish_write_and_reserve_read</code> turns them into cached, read-locked objects.</li>
+          <li>Finish: plan again on the L1 locks, touch c1 to c3 in chunk order for LRU, and publish the hit with absolute offsets: 1,024 tokens (1 chunk from L1, 2 from L2). <span class="src">multiprocess/modules/lookup.py:525</span></li>
+        </ol>
+      </figure>
+      <p><a href="prefetch.html">Deep dive: Chapter 3</a> · fs files and names: <a href="l2-storage.html">Chapter 7</a></p>
+    </section>
+
+    <section class="sec" id="journey-park"><h2>Parking: R waits for its load without holding up the batch</h2>
+      <p>While the prefetch runs, every step asks again and gets "not yet". Other requests run normally. Once the hit arrives, R gets blocks and is parked, not run.</p>
+      <div class="cards">
+        <div class="card"><span class="tag">Where</span><p>vLLM's queues: <code>waiting</code>, then <code>kv_holding_waiting</code>.</p></div>
+        <div class="card"><span class="tag">What moves</span><p>Only status polls (<code>QUERY_PREFETCH_STATUS</code>). Then 768 tokens' worth of GPU blocks are allocated.</p></div>
+        <div class="card"><span class="tag">Who runs it</span><p>The scheduler; a BLOCKING server handler answers each poll.</p></div>
+        <div class="card"><span class="tag">What can go wrong</span><p>No free GPU blocks: the hit waits like any request. Locks held for R expire after the 300 s read TTL.</p></div>
+      </div>
+      <ol class="flow">
+        <li><div><b>Skipped, front of the line.</b> Each "not yet" puts R back at the head of <code>waiting</code>. <span class="src">vllm/v1/core/sched/scheduler.py:1828</span></div></li>
+        <li><div><b>Hit: 1,024.</b> vLLM already has 256, so <code>need_to_load</code> is 768 and the load is async. Blocks are allocated, status becomes WAITING_FOR_REMOTE_KVS, R moves to <code>kv_holding_waiting</code>. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1730 · vllm/v1/core/sched/scheduler.py:1732</span></div></li>
+        <li><div><b>Nothing to unlock below 256.</b> <code>update_state_after_alloc</code> frees server locks on chunks APC covers. Here there are none: the lookup started at 256, so c0 was never locked.</div></li>
+        <li><div><b>Plan.</b> <code>build_connector_meta</code> adds a RETRIEVE for tokens 256 to 1,024 with <code>skip_first_n_tokens</code> = 0. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:681</span></div></li>
+      </ol>
+      <p>A parked request holds blocks but is not in <code>running</code>, so it does not count against <code>max_num_seqs</code>.</p>
+      <p><a href="scheduler.html">Deep dive: Chapter 2</a></p>
+    </section>
+
+    <section class="sec" id="journey-load"><h2>Load: the server copies c1 to c3 straight into R's GPU blocks</h2>
+      <p>The worker sends block numbers and an event handle, never bytes. The server, which mapped vLLM's KV memory once at registration, does the copy on its own CUDA stream.</p>
+      <div class="cards">
+        <div class="card"><span class="tag">Where</span><p>Worker and server, on the same GPU.</p></div>
+        <div class="card"><span class="tag">What moves</span><p>Three chunks, L1 to GPU. gRPC carries only block IDs and an 81-byte handle.</p></div>
+        <div class="card"><span class="tag">Who runs it</span><p>Worker in <code>post_forward</code>; the server's retrieve handler on the worker's affinity thread; the server's copy stream. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:1397</span></p></div>
+        <div class="card"><span class="tag">What can go wrong</span><p>A failed load fails R by default (<code>kv_load_failure_policy</code> "fail"). Only one side isolated: the 64- and 81-byte handles cannot parse each other.</p></div>
+      </div>
+      <figure class="scene" id="journey-ld" aria-label="The RETRIEVE for R over isolated IPC" data-pace="4000">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 820 320" role="img" aria-label="vLLM worker and LMCache server exchange a gRPC Retrieve and its reply; the server's copy stream waits on a semaphore and copies c1 to c3 from L1 into the GPU blocks.">
+            <rect class="bx" data-hi="1,2,5" x="20" y="20" width="230" height="80" rx="8"/>
+            <text class="b" x="34" y="46">vLLM worker</text>
+            <text class="mono" x="34" y="70" data-show="1">bind: record event</text>
+            <text class="mono" x="34" y="70" data-show="2-4">start_load_kv</text>
+            <text class="mono" x="34" y="70" data-show="5">wait, get_finished</text>
+            <text class="sm" x="34" y="90">vLLM CUDA stream</text>
+            <rect class="bx" data-hi="3,4,5" x="570" y="20" width="230" height="80" rx="8"/>
+            <text class="b" x="584" y="46">Server: retrieve</text>
+            <text class="sm" x="584" y="70">worker's affinity thread</text>
+            <text class="sm" x="584" y="90">server copy stream</text>
+            <path id="journey-ld-req" class="ln" data-hi="2" d="M250 44H570" marker-end="url(#ar)"/>
+            <text class="sm" x="410" y="36" text-anchor="middle">Retrieve: block IDs 256–1,024, 81-byte handle</text>
+            <path id="journey-ld-rep" class="ln" data-hi="5" d="M570 80H250" marker-end="url(#ar)"/>
+            <text class="sm" x="410" y="98" text-anchor="middle" data-show="5">reply: completion-event handle</text>
+            <text class="mono" x="410" y="134" text-anchor="middle" data-show="3" data-hi="3">copy stream: cuStreamWaitValue64(slot, seq)</text>
+            <text class="mono" x="410" y="134" text-anchor="middle" data-show="1" data-hi="1">cuStreamWriteValue64 on vLLM's stream</text>
+
+            <rect class="bx gpu" data-hi="4" x="20" y="160" width="340" height="140" rx="8"/>
+            <text class="b" x="34" y="184">R's GPU blocks</text>
+            <text class="sm" x="346" y="184" text-anchor="end">mapped once, at registration</text>
+            <g class="mono"><text x="64" y="208" text-anchor="middle">c0</text><text x="122" y="208" text-anchor="middle">c1</text><text x="180" y="208" text-anchor="middle">c2</text><text x="238" y="208" text-anchor="middle">c3</text><text x="296" y="208" text-anchor="middle">c4</text></g>
+            <g class="ln dash soft" data-show="1-3"><rect x="96" y="214" width="52" height="36" rx="4"/><rect x="154" y="214" width="52" height="36" rx="4"/><rect x="212" y="214" width="52" height="36" rx="4"/></g><rect class="ln dash soft" x="270" y="214" width="52" height="36" rx="4"/>
+            <rect class="fgpu" x="38" y="214" width="52" height="36" rx="4"/>
+            <g class="fgpu" data-show="4-"><rect x="96" y="214" width="52" height="36" rx="4"/><rect x="154" y="214" width="52" height="36" rx="4"/><rect x="212" y="214" width="52" height="36" rx="4"/></g>
+            <text class="sm" x="34" y="284">c0 stays APC's: the range starts at 256</text>
+
+            <rect class="bx l1" data-hi="4,5" x="480" y="160" width="320" height="140" rx="8"/>
+            <text class="b" x="494" y="184">L1 · DRAM</text>
+            <g class="mono"><text x="530" y="208" text-anchor="middle">c1</text><text x="590" y="208" text-anchor="middle">c2</text><text x="650" y="208" text-anchor="middle">c3</text></g>
+            <g class="fl1"><rect x="500" y="214" width="56" height="36" rx="4"/><rect x="562" y="214" width="56" height="36" rx="4"/><rect x="624" y="214" width="56" height="36" rx="4"/></g>
+            <g class="facc" data-show="1-4"><circle cx="550" cy="219" r="4"/><circle cx="612" cy="219" r="4"/><circle cx="674" cy="219" r="4"/></g>
+            <text class="sm" x="494" y="284" data-show="1-4">read-locked since the prefetch</text>
+            <text class="sm" x="494" y="284" data-show="5">locks released by a stream callback</text>
+
+            <path id="journey-ld-cp" class="ln" data-hi="4" d="M480 232H360" marker-end="url(#ar)"/>
+            <circle class="tok" r="7" data-path="journey-ld-req" data-step="2"/>
+            <circle class="tok l1" r="7" data-path="journey-ld-cp" data-step="4"/>
+            <circle class="tok l1" r="7" data-path="journey-ld-cp" data-step="4" data-delay="300"/>
+            <circle class="tok l1" r="7" data-path="journey-ld-cp" data-step="4" data-delay="600"/>
+            <circle class="tok" r="7" data-path="journey-ld-rep" data-step="5"/>
+          </svg>
+        <svg class="ph" viewBox="0 0 360 486" role="img" aria-label="The vLLM worker sends a gRPC Retrieve down to the LMCache server and gets a reply; the server's copy stream waits on a semaphore and copies c1 to c3 from L1 into the GPU blocks below.">
+            <rect class="bx" data-hi="1,2,5" x="16" y="12" width="304" height="56" rx="8"/>
+            <text class="b" x="28" y="34">vLLM worker</text>
+            <text class="sm" x="308" y="34" text-anchor="end">vLLM CUDA stream</text>
+            <text class="mono" x="28" y="56" data-show="1">bind: record event</text>
+            <text class="mono" x="28" y="56" data-show="2-4">start_load_kv</text>
+            <text class="mono" x="28" y="56" data-show="5">wait, get_finished</text>
+            <path id="journey-ld-req-m" class="ln" data-hi="2" d="M60 68V148" marker-end="url(#ar)"/>
+            <path id="journey-ld-rep-m" class="ln" data-hi="5" d="M84 148V68" marker-end="url(#ar)"/>
+            <text class="sm" x="100" y="92">Retrieve: block IDs 256–1,024,</text>
+            <text class="sm" x="100" y="108">81-byte handle</text>
+            <text class="sm" x="100" y="134" data-show="5">reply: completion-event handle</text>
+            <rect class="bx" data-hi="3,4,5" x="16" y="148" width="304" height="56" rx="8"/>
+            <text class="b" x="28" y="170">Server: retrieve</text>
+            <text class="sm" x="308" y="170" text-anchor="end">worker's affinity thread</text>
+            <text class="sm" x="28" y="192">server copy stream</text>
+            <text class="mono" x="180" y="226" text-anchor="middle" data-show="3" data-hi="3">copy stream: cuStreamWaitValue64(slot, seq)</text>
+            <text class="mono" x="180" y="226" text-anchor="middle" data-show="1" data-hi="1">cuStreamWriteValue64 on vLLM's stream</text>
+
+            <rect class="bx l1" data-hi="4,5" x="16" y="244" width="304" height="92" rx="8"/>
+            <text class="b" x="28" y="266">L1 · DRAM</text>
+            <text class="sm" x="308" y="266" text-anchor="end" data-show="1-4">read-locked since the prefetch</text>
+            <text class="sm" x="308" y="266" text-anchor="end" data-show="5">locks released by a stream callback</text>
+            <g class="mono"><text x="56" y="286" text-anchor="middle">c1</text><text x="120" y="286" text-anchor="middle">c2</text><text x="184" y="286" text-anchor="middle">c3</text></g>
+            <g class="fl1"><rect x="28" y="292" width="56" height="34" rx="4"/><rect x="92" y="292" width="56" height="34" rx="4"/><rect x="156" y="292" width="56" height="34" rx="4"/></g>
+            <g class="facc" data-show="1-4"><circle cx="80" cy="297" r="4"/><circle cx="144" cy="297" r="4"/><circle cx="208" cy="297" r="4"/></g>
+
+            <rect class="bx gpu" data-hi="4" x="16" y="376" width="304" height="100" rx="8"/>
+            <text class="b" x="28" y="398">R's GPU blocks</text>
+            <text class="sm" x="308" y="398" text-anchor="end">mapped once, at registration</text>
+            <g class="mono"><text x="54" y="418" text-anchor="middle">c0</text><text x="112" y="418" text-anchor="middle">c1</text><text x="170" y="418" text-anchor="middle">c2</text><text x="228" y="418" text-anchor="middle">c3</text><text x="286" y="418" text-anchor="middle">c4</text></g>
+            <g class="ln dash soft" data-show="1-3"><rect x="86" y="424" width="52" height="34" rx="4"/><rect x="144" y="424" width="52" height="34" rx="4"/><rect x="202" y="424" width="52" height="34" rx="4"/></g><rect class="ln dash soft" x="260" y="424" width="52" height="34" rx="4"/>
+            <rect class="fgpu" x="28" y="424" width="52" height="34" rx="4"/>
+            <g class="fgpu" data-show="4-"><rect x="86" y="424" width="52" height="34" rx="4"/><rect x="144" y="424" width="52" height="34" rx="4"/><rect x="202" y="424" width="52" height="34" rx="4"/></g>
+            <text class="sm" x="28" y="472">c0 stays APC's: the range starts at 256</text>
+
+            <path id="journey-ld-cp-m" class="ln" data-hi="4" d="M170 336V376" marker-end="url(#ar)"/>
+            <circle class="tok" r="7" data-path="journey-ld-req-m" data-step="2"/>
+            <circle class="tok l1" r="7" data-path="journey-ld-cp-m" data-step="4"/>
+            <circle class="tok l1" r="7" data-path="journey-ld-cp-m" data-step="4" data-delay="300"/>
+            <circle class="tok l1" r="7" data-path="journey-ld-cp-m" data-step="4" data-delay="600"/>
+            <circle class="tok" r="7" data-path="journey-ld-rep-m" data-step="5"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li>Before the forward pass, <code>bind_connector_metadata</code> records the CUDA event that orders this step's loads. Under isolated IPC that is a 64-bit write to a semaphore slot. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1143</span></li>
+          <li>In <code>post_forward</code>, after the forward for other requests is launched, <code>start_load_kv</code> sends Retrieve over gRPC: R's block IDs for tokens 256 to 1,024 and the 81-byte event handle. No KV bytes travel.</li>
+          <li>The retrieve handler imports the handle and makes the server's copy stream wait on it. It waits only for GPU work before the event, not for this step's forward.</li>
+          <li>The copy stream writes c1, c2 and c3 from L1 into R's blocks. No running request reads those blocks this step. How a chunk becomes paged blocks: <a href="copy.html">Chapter 5</a>.</li>
+          <li>After the copy, a stream callback releases R's read locks. The server replies with its completion-event handle; the worker waits on it, and <code>get_finished</code> reports the load to the scheduler. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:270</span></li>
+        </ol>
+      </figure>
+      <p><a href="ipc.html">Deep dive: Chapter 4</a> · <a href="copy.html">Deep dive: Chapter 5</a></p>
+    </section>
+
+    <section class="sec" id="journey-prefill"><h2>Prefill: only 376 of 1,400 tokens are computed</h2>
+      <p>On the pass after the load report, the loaded blocks join vLLM's prefix cache and R returns to WAITING. It is admitted at once, with 376 tokens to run: c4 and the tail.</p>
+      <div class="big">
+        <div><b>256</b>from vLLM's APC</div>
+        <div><b>768</b>loaded by LMCache</div>
+        <div><b>376</b>computed now</div>
+      </div>
+      <div class="cards">
+        <div class="card"><span class="tag">Where</span><p>The GPU, in R's first forward pass as a running request.</p></div>
+        <div class="card"><span class="tag">What moves</span><p>Nothing crosses a process. 376 tokens of new KV are written into R's blocks.</p></div>
+        <div class="card"><span class="tag">Who runs it</span><p>The worker's forward pass; the last prefill token samples R's first token.</p></div>
+        <div class="card"><span class="tag">What can go wrong</span><p>A small token budget splits the prefill over steps. Preemption sends R back to token 0 and a fresh lookup.</p></div>
+      </div>
+      <p>The loaded tokens cost no token budget, only blocks. Slow L2 shows up as R's time to first token, not as lower throughput for everyone else.</p>
+      <p><a href="scheduler.html">Deep dive: Chapter 2</a></p>
+    </section>
+
+    <section class="sec" id="journey-save"><h2>Save: c4 goes to L1; the tail does not</h2>
+      <p>At the end of planning, the connector offers every newly complete prompt chunk. The lookup already counted 1,024 tokens as stored, so only c4 is new.</p>
+      <div class="cards">
+        <div class="card"><span class="tag">Where</span><p>Worker, then the server's store handler and the first L1.</p></div>
+        <div class="card"><span class="tag">What moves</span><p>One chunk, c4, GPU to L1. The tail stays on the GPU only.</p></div>
+        <div class="card"><span class="tag">Who runs it</span><p><code>wait_for_save</code>; the store handler on the affinity thread; <code>finish_write</code> as a host callback on the copy stream. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:984, :1278</span></p></div>
+        <div class="card"><span class="tag">What can go wrong</span><p>L1 cannot allocate: every key in the call gets OUT_OF_MEMORY and nothing is committed. Already resident: KEY_NOT_WRITABLE, harmless.</p></div>
+      </div>
+      <figure class="scene" id="journey-sv" aria-label="The STORE of c4 into L1" data-pace="4000">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 820 300" role="img" aria-label="The worker sends Store for c4; the server stages a buffer in L1, copies c4 from the GPU, and finish_write admits it after the copy.">
+            <rect class="bx" data-hi="1,2" x="20" y="20" width="230" height="80" rx="8"/>
+            <text class="b" x="34" y="46">vLLM worker</text>
+            <text class="mono" x="34" y="70" data-show="1">plan: STORE 1,024–1,280</text>
+            <text class="mono" x="34" y="70" data-show="2-">wait_for_save</text>
+            <text class="sm" x="34" y="90">returns without waiting</text>
+            <rect class="bx" data-hi="3,4,5" x="570" y="20" width="230" height="80" rx="8"/>
+            <text class="b" x="584" y="46">Server: store</text>
+            <text class="sm" x="584" y="70">worker's affinity thread</text>
+            <text class="sm" x="584" y="90">server copy stream</text>
+            <path id="journey-sv-req" class="ln" data-hi="2" d="M250 54H570" marker-end="url(#ar)"/>
+            <text class="sm" x="410" y="46" text-anchor="middle">Store: c4's block IDs, event handle</text>
+
+            <rect class="bx gpu" data-hi="1,4" x="20" y="150" width="340" height="130" rx="8"/>
+            <text class="b" x="34" y="174">R's GPU blocks</text>
+            <g class="mono"><text x="64" y="198" text-anchor="middle">c0</text><text x="122" y="198" text-anchor="middle">c1</text><text x="180" y="198" text-anchor="middle">c2</text><text x="238" y="198" text-anchor="middle">c3</text><text x="296" y="198" text-anchor="middle">c4</text><text x="338" y="198" text-anchor="middle">t</text></g>
+            <g class="fgpu"><rect x="38" y="204" width="52" height="36" rx="4"/><rect x="96" y="204" width="52" height="36" rx="4"/><rect x="154" y="204" width="52" height="36" rx="4"/><rect x="212" y="204" width="52" height="36" rx="4"/><rect x="270" y="204" width="52" height="36" rx="4"/><rect x="328" y="204" width="20" height="36" rx="4"/></g>
+            <rect class="ln" data-show="1-4" data-hi="1-4" x="267" y="201" width="58" height="42" rx="6"/>
+            <text class="sm" x="34" y="266" data-show="1-">c0–c3 count as stored · tail: unfull, skipped</text>
+
+            <rect class="bx l1" data-hi="3,5" x="480" y="150" width="320" height="130" rx="8"/>
+            <text class="b" x="494" y="174">L1 · DRAM</text>
+            <text class="mono" x="560" y="198" text-anchor="middle">c4</text>
+            <rect class="ln dash" data-show="3-4" x="532" y="204" width="56" height="36" rx="4"/>
+            <rect class="fl1" data-show="4-5" data-dim="4" x="532" y="204" width="56" height="36" rx="4"/>
+            <text class="sm" x="600" y="226" data-show="3-4">staging, tag</text>
+            <text class="sm" x="600" y="242" data-show="3-4">storage_manager</text>
+            <text class="sm" x="600" y="226" data-show="5">resident</text>
+            <text class="sm" x="494" y="266" data-show="5">listener → StoreController</text>
+
+            <path id="journey-sv-cp" class="ln" data-hi="4" d="M360 222H480" marker-end="url(#ar)"/>
+            <text class="mono" x="420" y="134" text-anchor="middle" data-show="5" data-hi="5">callback on copy stream: finish_write</text>
+            <circle class="tok" r="7" data-path="journey-sv-req" data-step="2"/>
+            <circle class="tok" r="7" data-path="journey-sv-cp" data-step="4"/>
+          </svg>
+        <svg class="ph" viewBox="0 0 360 474" role="img" aria-label="The worker sends Store for c4 down to the server; the server stages a buffer in L1, copies c4 up from the GPU blocks, and finish_write admits it after the copy.">
+            <rect class="bx" data-hi="1,2" x="16" y="12" width="304" height="56" rx="8"/>
+            <text class="b" x="28" y="34">vLLM worker</text>
+            <text class="sm" x="308" y="34" text-anchor="end">returns without waiting</text>
+            <text class="mono" x="28" y="56" data-show="1">plan: STORE 1,024–1,280</text>
+            <text class="mono" x="28" y="56" data-show="2-">wait_for_save</text>
+            <path id="journey-sv-req-m" class="ln" data-hi="2" d="M60 68V136" marker-end="url(#ar)"/>
+            <text class="sm" x="80" y="96">Store: c4's block IDs,</text>
+            <text class="sm" x="80" y="112">event handle</text>
+            <rect class="bx" data-hi="3,4,5" x="16" y="136" width="304" height="56" rx="8"/>
+            <text class="b" x="28" y="158">Server: store</text>
+            <text class="sm" x="308" y="158" text-anchor="end">worker's affinity thread</text>
+            <text class="sm" x="28" y="180">server copy stream</text>
+            <text class="mono" x="180" y="214" text-anchor="middle" data-show="5" data-hi="5">callback on copy stream: finish_write</text>
+
+            <rect class="bx l1" data-hi="3,5" x="16" y="232" width="304" height="96" rx="8"/>
+            <text class="b" x="28" y="254">L1 · DRAM</text>
+            <text class="mono" x="259" y="254" text-anchor="middle">c4</text>
+            <rect class="ln dash" data-show="3-4" x="231" y="262" width="56" height="36" rx="4"/>
+            <rect class="fl1" data-show="4-5" data-dim="4" x="231" y="262" width="56" height="36" rx="4"/>
+            <text class="sm" x="220" y="276" text-anchor="end" data-show="3-4">staging, tag</text>
+            <text class="sm" x="220" y="292" text-anchor="end" data-show="3-4">storage_manager</text>
+            <text class="sm" x="220" y="284" text-anchor="end" data-show="5">resident</text>
+            <text class="sm" x="28" y="318" data-show="5">listener → StoreController</text>
+
+            <rect class="bx gpu" data-hi="1,4" x="16" y="352" width="304" height="114" rx="8"/>
+            <text class="b" x="28" y="374">R's GPU blocks</text>
+            <g class="mono"><text x="51" y="394" text-anchor="middle">c0</text><text x="103" y="394" text-anchor="middle">c1</text><text x="155" y="394" text-anchor="middle">c2</text><text x="207" y="394" text-anchor="middle">c3</text><text x="259" y="394" text-anchor="middle">c4</text><text x="298" y="394" text-anchor="middle">t</text></g>
+            <g class="fgpu"><rect x="28" y="400" width="46" height="36" rx="4"/><rect x="80" y="400" width="46" height="36" rx="4"/><rect x="132" y="400" width="46" height="36" rx="4"/><rect x="184" y="400" width="46" height="36" rx="4"/><rect x="236" y="400" width="46" height="36" rx="4"/><rect x="288" y="400" width="20" height="36" rx="4"/></g>
+            <rect class="ln" data-show="1-4" data-hi="1-4" x="233" y="397" width="52" height="42" rx="6"/>
+            <text class="sm" x="28" y="456">c0–c3 count as stored · tail: unfull, skipped</text>
+
+            <path id="journey-sv-cp-m" class="ln" data-hi="4" d="M259 352V300" marker-end="url(#ar)"/>
+            <circle class="tok" r="7" data-path="journey-sv-req-m" data-step="2"/>
+            <circle class="tok" r="7" data-path="journey-sv-cp-m" data-step="4"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li><code>build_connector_meta</code>: the tracker counts 1,024 tokens as stored (the hit), the prompt is 1,400, so one full chunk is new: STORE tokens 1,024 to 1,280. The 120-token tail is left out.</li>
+          <li>After the forward, <code>wait_for_save</code> records an event and sends Store with c4's block IDs and the event handle, then returns.</li>
+          <li>The store handler imports the handle and waits on it. <code>reserve_write</code> stages a buffer for c4 in the first L1 under the writer tag <code>storage_manager</code>. Readers cannot see it.</li>
+          <li>The copy stream fills the buffer from c4's GPU blocks. How paged blocks become one chunk object: <a href="copy.html">Chapter 5</a>.</li>
+          <li>A host callback on the copy stream runs <code>finish_write</code> after the copy: c4 becomes resident and the L1 listener wakes the StoreController. The reply's event lets the worker reuse the blocks; vLLM keeps them until the store is reported done.</li>
+        </ol>
+      </figure>
+      <p><a href="l1.html">Deep dive: Chapter 6</a> · <a href="copy.html">Deep dive: Chapter 5</a></p>
+    </section>
+
+    <section class="sec" id="journey-l2"><h2>Write-through: the StoreController copies c4 to fs in the background</h2>
+      <p>No one waits for this hop. vLLM has its first token; the engine is already decoding. The server writes c4 to every L2 adapter, which here is just fs.</p>
+      <div class="cards">
+        <div class="card"><span class="tag">Where</span><p>The server's StoreController for this L1, and the fs adapter.</p></div>
+        <div class="card"><span class="tag">What moves</span><p>One chunk, L1 to one file on disk.</p></div>
+        <div class="card"><span class="tag">Who runs it</span><p>The StoreController's poll loop; fs's asyncio thread does the I/O.</p></div>
+        <div class="card"><span class="tag">What can go wrong</span><p>Stores already lock 64% of L1: c4 waits, unlocked. Power loss: no fsync, so c4 may be lost; a short file fails the load instead of returning bad KV.</p></div>
+      </div>
+      <figure class="fig"><div class="stage">
+        <svg class="dk" viewBox="0 0 900 200" role="img" aria-label="c4 in L1 goes to the StoreController, then the default store policy, then the fs adapter, which writes a temp file and renames it.">
+          <rect class="bx l1" x="10" y="40" width="160" height="100" rx="8"/>
+          <text class="b" x="24" y="64">L1</text>
+          <rect class="fl1" x="24" y="78" width="56" height="34" rx="4"/>
+          <text class="mono" x="52" y="130" text-anchor="middle">c4</text>
+          <circle class="facc" cx="76" cy="82" r="4"/>
+          <text class="sm" x="92" y="100">read-locked</text>
+          <rect class="bx" x="230" y="40" width="190" height="100" rx="8"/>
+          <text class="b" x="244" y="64">StoreController</text>
+          <text class="sm" x="244" y="86">drops unfull keys</text>
+          <text class="sm" x="244" y="104">in-flight cap: 0.8 × (1 − 0.2)</text>
+          <text class="sm" x="244" y="122">= 64% of L1</text>
+          <rect class="bx" x="480" y="40" width="170" height="100" rx="8"/>
+          <text class="b" x="494" y="64">Store policy</text>
+          <text class="mono" x="494" y="86">default</text>
+          <text class="sm" x="494" y="104">every adapter</text>
+          <text class="sm" x="494" y="122">keep in L1</text>
+          <rect class="bx l2" x="710" y="40" width="180" height="100" rx="8"/>
+          <text class="b" x="724" y="64">fs adapter</text>
+          <text class="sm" x="724" y="86">exists? skip</text>
+          <text class="sm" x="724" y="104">write temp file</text>
+          <text class="sm" x="724" y="122">os.replace → c4</text>
+          <path class="ln" d="M170 90H230" marker-end="url(#ar)"/>
+          <path class="ln" d="M420 90H480" marker-end="url(#ar)"/>
+          <path class="ln" d="M650 90H710" marker-end="url(#ar)"/>
+          <path class="ln dash" d="M800 140V172H90V142" marker-end="url(#ar)"/>
+          <text class="sm" x="445" y="190" text-anchor="middle">done: release the read lock; the default policy deletes nothing from L1</text>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 400" role="img" aria-label="c4 in L1 goes down to the StoreController, then the default store policy, then the fs adapter, which writes a temp file and renames it.">
+          <rect class="bx l1" x="16" y="12" width="280" height="56" rx="8"/>
+          <text class="b" x="28" y="45">L1</text>
+          <rect class="fl1" x="60" y="22" width="56" height="34" rx="4"/>
+          <circle class="facc" cx="112" cy="26" r="4"/>
+          <text class="mono" x="128" y="44">c4</text>
+          <text class="sm" x="152" y="44">read-locked</text>
+          <rect class="bx" x="16" y="92" width="280" height="70" rx="8"/>
+          <text class="b" x="28" y="114">StoreController</text>
+          <text class="sm" x="28" y="134">drops unfull keys</text>
+          <text class="sm" x="28" y="152">in-flight cap: 0.8 × (1 − 0.2) = 64% of L1</text>
+          <rect class="bx" x="16" y="186" width="280" height="56" rx="8"/>
+          <text class="b" x="28" y="208">Store policy</text>
+          <text class="mono" x="128" y="208">default</text>
+          <text class="sm" x="28" y="230">every adapter · keep in L1</text>
+          <rect class="bx l2" x="16" y="266" width="280" height="74" rx="8"/>
+          <text class="b" x="28" y="288">fs adapter</text>
+          <text class="sm" x="28" y="308">exists? skip · write temp file</text>
+          <text class="sm" x="28" y="326">os.replace → c4</text>
+          <path class="ln" d="M156 68V92" marker-end="url(#ar)"/>
+          <path class="ln" d="M156 162V186" marker-end="url(#ar)"/>
+          <path class="ln" d="M156 242V266" marker-end="url(#ar)"/>
+          <path class="ln dash" d="M296 303H320V40H298" marker-end="url(#ar)"/>
+          <text class="sm" x="16" y="368">done: release the read lock;</text>
+          <text class="sm" x="16" y="386">the default policy deletes nothing from L1</text>
+        </svg></div>
+        <figcaption>The L1 write finishing is the only trigger. Nothing filters by expected reuse. <span class="src">distributed/storage_controllers/store_controller.py:643, :692 · distributed/storage_controllers/store_policy.py:128 · distributed/l2_adapters/fs_l2_adapter.py:649, :684</span></figcaption>
+      </figure>
+      <p><a href="l2-storage.html">Deep dive: Chapter 7</a></p>
+    </section>
+
+    <section class="sec" id="journey-later"><h2>Later: L1 forgets, fs remembers</h2>
+      <p>R is done, but its chunks live on. L1 now holds c1 to c4; fs holds c1 to c4. What happens next depends on L1 pressure.</p>
+      <div class="cards">
+        <div class="card"><span class="tag">Where</span><p>The L1 eviction loop, one thread per L1, waking every second.</p></div>
+        <div class="card"><span class="tag">What moves</span><p>Nothing is copied. Past 0.8 usage, a pass deletes 20% of the tracked keys, LRU first, skipping locked ones.</p></div>
+        <div class="card"><span class="tag">Who runs it</span><p><code>L1EvictionController</code>. fs has no declared capacity, so no global L2 eviction runs on it.</p></div>
+        <div class="card"><span class="tag">What can go wrong</span><p>fs grows without bound unless per-tenant <code>IsolatedLRU</code> quotas cap it.</p></div>
+      </div>
+      <p>The next request with the same first 1,280 tokens takes the same path. Whatever is still in vLLM's prefix cache costs nothing; LMCache serves the rest from L1 if it is there, or from fs through a prefetch. Its tail is computed again.</p>
+      <p><a href="l1.html">Deep dive: Chapter 6</a> · <a href="l2-storage.html">Chapter 7</a></p>
+    </section>
+
+    <section class="sec" id="journey-timeline"><h2>The same request, as a timeline</h2>
+      <p>Who does what, step by step. Columns are vLLM engine steps; the last one is background work that no step waits for.</p>
+      <figure class="fig"><div class="stage">
+        <svg class="dk" viewBox="0 0 920 390" role="img" aria-label="Swimlane timeline: scheduler, worker, server handlers, PrefetchController, StoreController and fs thread across engine steps, with R's state underneath.">
+          <g class="b"><text x="235" y="26" text-anchor="middle">step N</text><text x="385" y="26" text-anchor="middle">steps N+1 …</text><text x="535" y="26" text-anchor="middle">step M</text><text x="685" y="26" text-anchor="middle">step M+1</text><text x="835" y="26" text-anchor="middle">background</text></g>
+          <g class="sm">
+            <text x="8" y="66">Scheduler</text>
+            <text x="8" y="114">Worker</text>
+            <text x="8" y="162">Server handlers</text>
+            <text x="8" y="210">PrefetchController</text>
+            <text x="8" y="258">StoreController</text>
+            <text x="8" y="306">fs thread</text>
+            <text x="8" y="358">R's state</text>
+          </g>
+          <g class="ln soft"><path d="M160 36V376"/><path d="M310 36V376"/><path d="M460 36V376"/><path d="M610 36V376"/><path d="M760 36V376"/></g>
+          <!-- scheduler -->
+          <rect class="bx" x="164" y="44" width="142" height="38" rx="5"/><text class="sm" x="172" y="60">LOOKUP sent</text><text class="sm" x="172" y="75">R skipped</text>
+          <rect class="bx" x="314" y="44" width="142" height="38" rx="5"/><text class="sm" x="322" y="60">poll status</text><text class="sm" x="322" y="75">"not yet": skip</text>
+          <rect class="bx" x="464" y="44" width="142" height="38" rx="5"/><text class="sm" x="472" y="60">hit 1,024: park R</text><text class="sm" x="472" y="75">plan RETRIEVE</text>
+          <rect class="bx" x="614" y="44" width="142" height="38" rx="5"/><text class="sm" x="622" y="60">load done: admit</text><text class="sm" x="622" y="75">plan STORE c4</text>
+          <!-- worker -->
+          <rect class="bx gpu" x="464" y="92" width="142" height="38" rx="5"/><text class="sm" x="472" y="108">post_forward:</text><text class="sm" x="472" y="123">start_load_kv</text>
+          <rect class="bx gpu" x="614" y="92" width="142" height="38" rx="5"/><text class="sm" x="622" y="108">prefill 376 tokens</text><text class="sm" x="622" y="123">wait_for_save</text>
+          <!-- handlers -->
+          <rect class="bx" x="164" y="140" width="142" height="38" rx="5"/><text class="sm" x="172" y="156">lookup: hash,</text><text class="sm" x="172" y="171">touch c0, submit</text>
+          <rect class="bx" x="314" y="140" width="142" height="38" rx="5"/><text class="sm" x="322" y="156">status query</text><text class="sm" x="322" y="171">None, then 1,024</text>
+          <rect class="bx l1" x="464" y="140" width="142" height="38" rx="5"/><text class="sm" x="472" y="156">retrieve: L1 → GPU</text><text class="sm" x="472" y="171">c1–c3, unlock</text>
+          <rect class="bx l1" x="614" y="140" width="142" height="38" rx="5"/><text class="sm" x="622" y="156">store: GPU → L1</text><text class="sm" x="622" y="171">finish_write c4</text>
+          <!-- prefetch -->
+          <rect class="bx" x="164" y="188" width="142" height="38" rx="5"/><text class="sm" x="172" y="204">admit, lock c1</text><text class="sm" x="172" y="219">ask fs: 4 keys</text>
+          <rect class="bx" x="314" y="188" width="142" height="38" rx="5"/><text class="sm" x="322" y="204">plan, stage c2 c3</text><text class="sm" x="322" y="219">admit, publish</text>
+          <!-- store -->
+          <rect class="bx" x="764" y="236" width="142" height="38" rx="5"/><text class="sm" x="772" y="252">read-lock c4</text><text class="sm" x="772" y="267">submit to fs</text>
+          <!-- fs -->
+          <rect class="bx l2" x="164" y="284" width="142" height="38" rx="5"/><text class="sm" x="172" y="300">lookup c1–c4</text><text class="sm" x="172" y="315">found c1–c3</text>
+          <rect class="bx l2" x="314" y="284" width="142" height="38" rx="5"/><text class="sm" x="322" y="300">read c2, c3</text><text class="sm" x="322" y="315">into staging</text>
+          <rect class="bx l2" x="764" y="284" width="142" height="38" rx="5"/><text class="sm" x="772" y="300">write temp file</text><text class="sm" x="772" y="315">rename to c4</text>
+          <!-- state -->
+          <rect class="grp" x="164" y="340" width="292" height="28" rx="5"/><text class="mono" x="310" y="359" text-anchor="middle">WAITING</text>
+          <rect class="grp on" x="464" y="340" width="142" height="28" rx="5"/><text class="mono" x="535" y="359" text-anchor="middle" textLength="132" lengthAdjust="spacingAndGlyphs">WAITING_FOR_REMOTE_KVS</text>
+          <rect class="grp" x="614" y="340" width="292" height="28" rx="5"/><text class="mono" x="760" y="359" text-anchor="middle">RUNNING, then FINISHED</text>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 688" role="img" aria-label="Vertical timeline: engine steps from top to bottom, each listing what the scheduler, worker, server handlers, PrefetchController, StoreController and fs thread do, with R's state beside the step.">
+          <path class="ln soft" d="M10 22V676"/>
+          <g class="fink"><circle cx="10" cy="22" r="4"/><circle cx="10" cy="182" r="4"/><circle cx="10" cy="342" r="4"/><circle cx="10" cy="472" r="4"/><circle cx="10" cy="602" r="4"/></g>
+          <text class="b" x="24" y="27">step N</text>
+          <rect class="grp" x="194" y="8" width="150" height="26" rx="5"/><text class="mono" x="269" y="26" text-anchor="middle">WAITING</text>
+          <rect class="bx" x="22" y="40" width="322" height="26" rx="5"/><text class="sm b" x="30" y="57">Scheduler</text><text class="sm" x="148" y="57">LOOKUP sent, R skipped</text>
+          <rect class="bx" x="22" y="70" width="322" height="26" rx="5"/><text class="sm b" x="30" y="87">Server handlers</text><text class="sm" x="148" y="87">lookup: hash, touch c0, submit</text>
+          <rect class="bx" x="22" y="100" width="322" height="26" rx="5"/><text class="sm b" x="30" y="117">PrefetchController</text><text class="sm" x="148" y="117">admit, lock c1, ask fs: 4 keys</text>
+          <rect class="bx l2" x="22" y="130" width="322" height="26" rx="5"/><text class="sm b" x="30" y="147">fs thread</text><text class="sm" x="148" y="147">lookup c1–c4, found c1–c3</text>
+          <text class="b" x="24" y="187">steps N+1 …</text>
+          <rect class="grp" x="194" y="168" width="150" height="26" rx="5"/><text class="mono" x="269" y="186" text-anchor="middle">WAITING</text>
+          <rect class="bx" x="22" y="200" width="322" height="26" rx="5"/><text class="sm b" x="30" y="217">Scheduler</text><text class="sm" x="148" y="217">poll status, “not yet”: skip</text>
+          <rect class="bx" x="22" y="230" width="322" height="26" rx="5"/><text class="sm b" x="30" y="247">Server handlers</text><text class="sm" x="148" y="247">status query: None, then 1,024</text>
+          <rect class="bx" x="22" y="260" width="322" height="26" rx="5"/><text class="sm b" x="30" y="277">PrefetchController</text><text class="sm" x="148" y="277">plan, stage c2 c3, admit, publish</text>
+          <rect class="bx l2" x="22" y="290" width="322" height="26" rx="5"/><text class="sm b" x="30" y="307">fs thread</text><text class="sm" x="148" y="307">read c2, c3 into staging</text>
+          <text class="b" x="24" y="347">step M</text>
+          <rect class="grp on" x="176" y="328" width="168" height="26" rx="5"/><text class="mono" x="260" y="346" text-anchor="middle" textLength="156" lengthAdjust="spacingAndGlyphs">WAITING_FOR_REMOTE_KVS</text>
+          <rect class="bx" x="22" y="360" width="322" height="26" rx="5"/><text class="sm b" x="30" y="377">Scheduler</text><text class="sm" x="148" y="377">hit 1,024: park R, plan RETRIEVE</text>
+          <rect class="bx gpu" x="22" y="390" width="322" height="26" rx="5"/><text class="sm b" x="30" y="407">Worker</text><text class="sm" x="148" y="407">post_forward: start_load_kv</text>
+          <rect class="bx l1" x="22" y="420" width="322" height="26" rx="5"/><text class="sm b" x="30" y="437">Server handlers</text><text class="sm" x="148" y="437">retrieve: L1 → GPU, c1–c3, unlock</text>
+          <text class="b" x="24" y="477">step M+1</text>
+          <rect class="grp" x="176" y="458" width="168" height="26" rx="5"/><text class="mono" x="260" y="476" text-anchor="middle" textLength="156" lengthAdjust="spacingAndGlyphs">RUNNING, then FINISHED</text>
+          <rect class="bx" x="22" y="490" width="322" height="26" rx="5"/><text class="sm b" x="30" y="507">Scheduler</text><text class="sm" x="148" y="507">load done: admit, plan STORE c4</text>
+          <rect class="bx gpu" x="22" y="520" width="322" height="26" rx="5"/><text class="sm b" x="30" y="537">Worker</text><text class="sm" x="148" y="537">prefill 376 tokens, wait_for_save</text>
+          <rect class="bx l1" x="22" y="550" width="322" height="26" rx="5"/><text class="sm b" x="30" y="567">Server handlers</text><text class="sm" x="148" y="567">store: GPU → L1, finish_write c4</text>
+          <text class="b" x="24" y="607">background</text>
+          <text class="sm" x="344" y="607" text-anchor="end">no engine step waits</text>
+          <rect class="bx" x="22" y="620" width="322" height="26" rx="5"/><text class="sm b" x="30" y="637">StoreController</text><text class="sm" x="148" y="637">read-lock c4, submit to fs</text>
+          <rect class="bx l2" x="22" y="650" width="322" height="26" rx="5"/><text class="sm b" x="30" y="667">fs thread</text><text class="sm" x="148" y="667">write temp file, rename to c4</text>
+        </svg></div>
+        <figcaption>"Steps N+1 …" can be zero or many steps: it lasts as long as the prefetch. The worker lane is empty for R until step M because R has no blocks to touch. At TP=1 the scheduler and worker lanes are one process.</figcaption>
+      </figure>
+      <div class="callout warn"><b>Not confirmed</b>
+        <p>This journey was traced in code, not run. How many steps R waits, and whether the store finishes before or after R's last token, depend on timing. The scenario's tier contents (c1 in L1, c2 and c3 only in fs) are assumed, not produced by a test.</p>
+      </div>
+    </section>
+
+    <section class="sec" id="journey-whatif"><h2>What if the scenario changes</h2>
+      <p>Each card changes one thing about R's setup. The hops stay; the outcome shifts.</p>
+      <div class="cards">
+        <div class="card"><span class="tag">L1 has everything</span><h3>c1 to c4 all in L1</h3><p>The lock pass covers the request; fs is never asked. Hit 1,280, load 1,024, prefill only the 120-token tail. Nothing new is stored. <a href="prefetch.html">Chapter 3</a></p></div>
+        <div class="card"><span class="tag">L2 read fails</span><h3>fs cannot read c3</h3><p>c3 is deleted and counted <code>not_found</code>; finish replans on L1 locks and drops c3's successors. Hit 768, prefill 632, and c3 and c4 are stored. <a href="prefetch.html">Chapter 3</a></p></div>
+        <div class="card"><span class="tag">L1 is busy</span><h3>Prefetch would pass 0.5 of L1</h3><p>R's prefetch waits at the queue head and lookups keep answering "not yet": higher time to first token. A failed staging (<code>l1_oom</code>) gives a shorter hit instead. <a href="prefetch.html">Chapter 3</a></p></div>
+        <div class="card"><span class="tag">Server down</span><h3>No reply within 300 s</h3><p><code>mq_timeout</code> marks the server unhealthy and lookups return 0. vLLM computes 1,144 tokens past its own APC hit. The heartbeat restores the server. <a href="scheduler.html">Chapter 2</a></p></div>
+        <div class="card"><span class="tag">Short prompt</span><h3>200 tokens, under one chunk</h3><p>The lookup end floors to 0, so nothing can hit. vLLM computes it all, and nothing reaches L1 or L2: the tail is not stored by default. <a href="scheduler.html">Chapter 2</a></p></div>
+        <div class="card"><span class="tag">Preempted</span><h3>R loses its blocks mid-decode</h3><p>R restarts at token 0 with a fresh lookup. This time c4 is in LMCache too, so the hit can reach 1,280. Generated tokens are recomputed. <a href="scheduler.html">Chapter 2</a></p></div>
+      </div>
+    </section>
+
+    <section class="sec" id="journey-recap"><h2>Recap: where every token came from, and where it ended up</h2>
+      <figure class="fig"><div class="stage">
+        <svg class="dk" viewBox="0 0 900 270" role="img" aria-label="R's tokens as a bar. c0 came from APC, c1 from L1, c2 and c3 from fs through L1, c4 and the tail were computed. Afterwards c1 to c4 are in L1 and fs; the tail is only on the GPU.">
+          <g class="mono"><text x="189" y="24" text-anchor="middle">c0 · 0–255</text><text x="328" y="24" text-anchor="middle">c1</text><text x="467" y="24" text-anchor="middle">c2</text><text x="606" y="24" text-anchor="middle">c3</text><text x="745" y="24" text-anchor="middle">c4</text><text x="847" y="24" text-anchor="middle">tail</text></g>
+          <text class="sm" x="10" y="56">came from</text>
+          <rect class="fgpu" x="120" y="36" width="137" height="32" rx="4"/>
+          <rect class="fl1" x="259" y="36" width="137" height="32" rx="4"/>
+          <rect class="fl2" x="398" y="36" width="137" height="32" rx="4"/>
+          <rect class="fl2" x="537" y="36" width="137" height="32" rx="4"/>
+          <rect class="fink" x="676" y="36" width="137" height="32" rx="4"/>
+          <rect class="fink" x="815" y="36" width="65" height="32" rx="4"/>
+          <g class="sm"><text x="189" y="88" text-anchor="middle">vLLM APC</text><text x="328" y="88" text-anchor="middle">L1 hit</text><text x="467" y="88" text-anchor="middle">fs → L1 → GPU</text><text x="606" y="88" text-anchor="middle">fs → L1 → GPU</text><text x="745" y="88" text-anchor="middle">prefilled</text><text x="847" y="88" text-anchor="middle">prefilled</text></g>
+          <text class="b" x="10" y="122">ended up in</text>
+          <text class="sm" x="10" y="150">GPU</text><text class="sm" x="10" y="176">L1</text><text class="sm" x="10" y="202">fs (L2)</text>
+          <g class="fgpu"><rect x="120" y="136" width="137" height="20" rx="3"/><rect x="259" y="136" width="137" height="20" rx="3"/><rect x="398" y="136" width="137" height="20" rx="3"/><rect x="537" y="136" width="137" height="20" rx="3"/><rect x="676" y="136" width="137" height="20" rx="3"/><rect x="815" y="136" width="65" height="20" rx="3"/></g>
+          <g class="fmute"><rect x="120" y="162" width="137" height="20" rx="3"/><rect x="120" y="188" width="137" height="20" rx="3"/><rect x="815" y="162" width="65" height="20" rx="3"/><rect x="815" y="188" width="65" height="20" rx="3"/></g>
+          <g class="fl1"><rect x="259" y="162" width="137" height="20" rx="3"/><rect x="398" y="162" width="137" height="20" rx="3"/><rect x="537" y="162" width="137" height="20" rx="3"/><rect x="676" y="162" width="137" height="20" rx="3"/></g>
+          <g class="fl2"><rect x="259" y="188" width="137" height="20" rx="3"/><rect x="398" y="188" width="137" height="20" rx="3"/><rect x="537" y="188" width="137" height="20" rx="3"/><rect x="676" y="188" width="137" height="20" rx="3"/></g>
+          <text class="sm" x="189" y="226" text-anchor="middle">not asked</text><text class="sm" x="745" y="226" text-anchor="middle">new in L1 and fs</text><text class="sm" x="847" y="226" text-anchor="middle">GPU only</text>
+          <text class="sm" x="120" y="256">256 from APC · 256 from L1 · 512 from fs · 376 computed · one new chunk written to L1 and fs</text>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 346" role="img" aria-label="R's chunks as rows. c0 came from APC, c1 from L1, c2 and c3 from fs through L1, c4 and the tail were computed. Afterwards c1 to c4 are in L1 and fs; the tail is only on the GPU.">
+          <text class="sm" x="96" y="44">came from</text>
+          <text class="b" x="286" y="20" text-anchor="middle">ended up in</text>
+          <g class="sm" text-anchor="middle"><text x="248" y="44">GPU</text><text x="286" y="44">L1</text><text x="324" y="44">fs (L2)</text></g>
+          <text class="mono" x="10" y="78">c0 · 0–255</text>
+          <rect class="fgpu" x="96" y="62" width="28" height="24" rx="4"/>
+          <text class="sm" x="130" y="73">vLLM APC</text>
+          <text class="sm" x="130" y="88">not asked</text>
+          <rect class="fgpu" x="232" y="64" width="32" height="20" rx="3"/>
+          <rect class="fmute" x="270" y="64" width="32" height="20" rx="3"/>
+          <rect class="fmute" x="308" y="64" width="32" height="20" rx="3"/>
+          <text class="mono" x="10" y="118">c1</text>
+          <rect class="fl1" x="96" y="102" width="28" height="24" rx="4"/>
+          <text class="sm" x="130" y="118">L1 hit</text>
+          <rect class="fgpu" x="232" y="104" width="32" height="20" rx="3"/>
+          <rect class="fl1" x="270" y="104" width="32" height="20" rx="3"/>
+          <rect class="fl2" x="308" y="104" width="32" height="20" rx="3"/>
+          <text class="mono" x="10" y="158">c2</text>
+          <rect class="fl2" x="96" y="142" width="28" height="24" rx="4"/>
+          <text class="sm" x="130" y="158">fs → L1 → GPU</text>
+          <rect class="fgpu" x="232" y="144" width="32" height="20" rx="3"/>
+          <rect class="fl1" x="270" y="144" width="32" height="20" rx="3"/>
+          <rect class="fl2" x="308" y="144" width="32" height="20" rx="3"/>
+          <text class="mono" x="10" y="198">c3</text>
+          <rect class="fl2" x="96" y="182" width="28" height="24" rx="4"/>
+          <text class="sm" x="130" y="198">fs → L1 → GPU</text>
+          <rect class="fgpu" x="232" y="184" width="32" height="20" rx="3"/>
+          <rect class="fl1" x="270" y="184" width="32" height="20" rx="3"/>
+          <rect class="fl2" x="308" y="184" width="32" height="20" rx="3"/>
+          <text class="mono" x="10" y="238">c4</text>
+          <rect class="fink" x="96" y="222" width="28" height="24" rx="4"/>
+          <text class="sm" x="130" y="233">prefilled</text>
+          <text class="sm" x="130" y="248">new in L1 and fs</text>
+          <rect class="fgpu" x="232" y="224" width="32" height="20" rx="3"/>
+          <rect class="fl1" x="270" y="224" width="32" height="20" rx="3"/>
+          <rect class="fl2" x="308" y="224" width="32" height="20" rx="3"/>
+          <text class="mono" x="10" y="278">tail</text>
+          <rect class="fink" x="96" y="262" width="28" height="24" rx="4"/>
+          <text class="sm" x="130" y="273">prefilled</text>
+          <text class="sm" x="130" y="288">GPU only</text>
+          <rect class="fgpu" x="232" y="264" width="32" height="20" rx="3"/>
+          <rect class="fmute" x="270" y="264" width="32" height="20" rx="3"/>
+          <rect class="fmute" x="308" y="264" width="32" height="20" rx="3"/>
+          <text class="sm" x="12" y="314">256 from APC · 256 from L1 · 512 from fs</text>
+          <text class="sm" x="12" y="332">376 computed · one new chunk written to L1 and fs</text>
+        </svg></div>
+        <figcaption>Grey means LMCache was not involved. c0 never left vLLM's prefix cache; LMCache only touched it for recency. c2 and c3 stay in L1 because the default prefetch policy keeps reloaded chunks.</figcaption>
+      </figure>
+      <table>
+        <tr><th>Hop</th><th>What happened to R</th><th>Chapter</th></tr>
+        <tr><td>Arrival</td><td>APC hit 256, LOOKUP for 256 to 1,280, skipped</td><td><a href="scheduler.html">3</a></td></tr>
+        <tr><td>Lookup</td><td>c1 locked in L1; c2, c3 loaded from fs; hit 1,024</td><td><a href="prefetch.html">6</a>, <a href="l2-storage.html">5</a></td></tr>
+        <tr><td>Parking</td><td>WAITING_FOR_REMOTE_KVS, blocks held, RETRIEVE planned</td><td><a href="scheduler.html">3</a></td></tr>
+        <tr><td>Load</td><td>c1 to c3 copied L1 to GPU over CUDA IPC</td><td><a href="ipc.html">2</a>, <a href="copy.html">7</a></td></tr>
+        <tr><td>Prefill</td><td>376 tokens computed, first token sampled</td><td><a href="scheduler.html">3</a></td></tr>
+        <tr><td>Save</td><td>c4 copied GPU to L1; tail not stored</td><td><a href="l1.html">4</a>, <a href="copy.html">7</a></td></tr>
+        <tr><td>Write-through</td><td>c4 written to fs in the background</td><td><a href="l2-storage.html">5</a></td></tr>
+        <tr><td>Later</td><td>L1 may evict; fs keeps c1 to c4</td><td><a href="l1.html">4</a></td></tr>
+      </table>
+    </section>
+
+  </div></div>
+
+<footer class="band"><div class="wrap"><p>Written from the source of LMCache (<code>dev</code>, <code>0eb1f77</code>) and vLLM (<code>main</code>, <code>0e2881a</code>). Notes marked “Not confirmed” were read from code but not run.</p></div></footer>
+</main>
+</div>
+<div id="scrim"></div>
+<script src="../assets/nav.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

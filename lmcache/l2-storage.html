@@ -1,0 +1,789 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KV cache in L2 storage · LMCache explained</title>
+<meta name="description" content="Every L2 backend stores one object per chunk per rank under one key; today every full chunk goes to every adapter, and nothing is fsynced.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="has-sb" data-guide="lmcache">
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk-a" d="M0 0L10 5L0 10z"/></marker>
+</defs></svg>
+<header id="top"></header>
+<div class="shell">
+<aside id="sb" aria-label="Guide pages"></aside>
+<main id="main">
+<div class="ch-hero band"><div class="wrap">
+    <div>
+      <div class="kicker">Chapter 7</div>
+      <h1>KV cache in L2 storage</h1>
+      <p class="lede">Every L2 backend stores the same thing: one object of KV bytes per chunk and per rank, named by one <code>ObjectKey</code>. Picking a backend picks an I/O path. The open question is when a chunk is worth writing, and today LMCache writes every full chunk to every adapter.</p>
+      <nav class="onpage" aria-label="On this page"></nav>
+    </div>
+    <figure class="scene" id="l2-hero" data-pace="3800" aria-label="One chunk's trip from L1 to L2">
+      <div class="stage">
+        <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="A chunk leaves L1, passes the store controller and store policy, is optionally encrypted, named by the key codec, and written by two adapters to disk and to S3">
+          <rect class="bx l1" data-hi="1" x="16" y="24" width="214" height="126" rx="8"/>
+          <text class="b" x="30" y="48">L1 · host memory</text>
+          <g class="fl1"><rect x="30" y="62" width="36" height="24" rx="3"/><rect x="72" y="62" width="36" height="24" rx="3"/><rect x="114" y="62" width="36" height="24" rx="3"/><rect x="156" y="62" width="36" height="24" rx="3"/></g>
+          <rect class="fl1" data-dim="2-" x="198" y="62" width="18" height="24" rx="3"/>
+          <text class="sm" x="30" y="108">4 full chunks + 1 tail</text>
+          <text class="sm" data-show="2-" data-hi="2" x="30" y="132">tail stays L1-only</text>
+
+          <rect class="bx" data-hi="1,2,7" x="262" y="24" width="172" height="78" rx="8"/>
+          <text class="b" x="276" y="48">Store controller</text>
+          <text class="sm" x="276" y="68">queues keys by shape</text>
+          <text class="sm" x="276" y="88">≤ 64% of L1 locked</text>
+
+          <rect class="bx" data-hi="3" x="466" y="24" width="160" height="78" rx="8"/>
+          <text class="b" x="480" y="48">Store policy</text>
+          <text class="sm" x="480" y="68">default: every key</text>
+          <text class="sm" x="480" y="88">to every adapter</text>
+
+          <path id="l2-h-wf" class="ln" data-hi="1" d="M230 56H262" marker-end="url(#ar)"/>
+          <path id="l2-h-sp" class="ln" data-hi="2,3" d="M434 56H466" marker-end="url(#ar)"/>
+          <path id="l2-h-pf" class="ln" data-hi="3" d="M520 102V128H375V176" marker-end="url(#ar)"/>
+          <path id="l2-h-ps" class="ln" data-hi="3" d="M592 102V176" marker-end="url(#ar)"/>
+          <text class="sm" data-show="4-" x="381" y="160">raw KV</text>
+
+          <rect class="grp" data-hi="4" x="464" y="146" width="166" height="104" rx="8"/>
+          <text class="sm b" x="474" y="164">aesgcm serde</text>
+          <rect class="bx" data-hi="5,6" x="476" y="176" width="142" height="60" rx="7"/>
+          <text class="b" x="490" y="200">s3 adapter</text>
+          <text class="sm" x="490" y="222">one PUT</text>
+
+          <rect class="bx" data-hi="5,6" x="300" y="176" width="150" height="60" rx="7"/>
+          <text class="b" x="314" y="200">fs adapter</text>
+          <text class="sm" x="314" y="222">temp file + rename</text>
+
+          <rect class="bx" data-hi="5" x="16" y="176" width="262" height="174" rx="8"/>
+          <text class="b" x="30" y="200">ObjectKey → name</text>
+          <text class="mono" x="30" y="224">model</text><text class="mono" x="84" y="224">Qwen/Qwen3-8B</text>
+          <text class="mono" x="30" y="244">rank</text><text class="mono" x="84" y="244">0x04010401</text>
+          <text class="mono" x="30" y="264">group</text><text class="mono" x="84" y="264">0</text>
+          <text class="mono" x="30" y="284">hash</text><text class="mono" x="84" y="284">9f3a…c21e</text>
+          <text class="mono" x="30" y="304">salt</text><text class="mono" x="84" y="304">(none)</text>
+          <text class="sm" x="30" y="334">TP=4: four objects per chunk</text>
+
+          <rect class="bx l2" data-hi="6" x="300" y="292" width="150" height="58" rx="7"/>
+          <text class="b" x="314" y="314">Local disk</text>
+          <text class="sm" x="314" y="336">one file per chunk</text>
+          <g class="fl2" data-show="6-"><rect x="404" y="303" width="14" height="12" rx="2"/><rect x="424" y="303" width="14" height="12" rx="2"/></g>
+          <rect class="bx l2" data-hi="6" x="476" y="292" width="154" height="58" rx="7"/>
+          <text class="b" x="490" y="314">S3 bucket</text>
+          <text class="sm" x="490" y="336">one object per chunk</text>
+          <g class="fl2" data-show="6-"><rect x="584" y="303" width="14" height="12" rx="2"/><rect x="604" y="303" width="14" height="12" rx="2"/></g>
+          <path id="l2-h-fd" class="ln" data-hi="6" d="M375 236V292" marker-end="url(#ar)"/>
+          <path id="l2-h-sb" class="ln" data-hi="6" d="M547 236V292" marker-end="url(#ar)"/>
+
+          <path id="l2-h-ev" class="ln dash" data-show="7" data-hi="7" d="M330 176V102" marker-end="url(#ar)"/>
+          <text class="sm" data-show="7" data-hi="7" x="324" y="142" text-anchor="end">event fd</text>
+
+          <rect class="bx" data-show="5-" x="16" y="366" width="614" height="54" rx="7"/>
+          <text class="mono" data-show="5-" x="30" y="388">fs  Qwen-SEP-Qwen3-8B@0x04010401@0@9f3a…c21e.data</text>
+          <text class="mono" data-show="5-" x="30" y="408">s3  Qwen/Qwen3-8B@04010401@0@9f3a…c21e</text>
+
+          <circle class="tok l1" r="8" data-path="l2-h-wf" data-step="1"/>
+          <circle class="tok l1" r="8" data-path="l2-h-sp" data-step="2"/>
+          <circle class="tok l1" r="8" data-path="l2-h-pf" data-step="3"/>
+          <circle class="tok l1" r="8" data-path="l2-h-ps" data-step="3"/>
+          <circle class="tok l2" r="8" data-path="l2-h-fd" data-step="6"/>
+          <circle class="tok l2" r="8" data-path="l2-h-sb" data-step="6"/>
+          <circle class="tok" r="8" data-path="l2-h-ev" data-step="7"/>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 652" role="img" aria-label="A chunk leaves L1, passes the store controller and store policy, is optionally encrypted, named by the key codec, and written by two adapters to disk and to S3">
+          <rect class="bx l1" data-hi="1" x="8" y="8" width="344" height="84" rx="8"/>
+          <text class="b" x="20" y="30">L1 · host memory</text>
+          <g class="fl1"><rect x="20" y="40" width="34" height="22" rx="3"/><rect x="60" y="40" width="34" height="22" rx="3"/><rect x="100" y="40" width="34" height="22" rx="3"/><rect x="140" y="40" width="34" height="22" rx="3"/></g>
+          <rect class="fl1" data-dim="2-" x="180" y="40" width="16" height="22" rx="3"/>
+          <text class="sm" data-show="2-" data-hi="2" x="206" y="56">tail stays L1-only</text>
+          <text class="sm" x="20" y="82">4 full chunks + 1 tail</text>
+
+          <rect class="bx" data-hi="1,2,7" x="8" y="124" width="156" height="78" rx="8"/>
+          <text class="b" x="20" y="148">Store controller</text>
+          <text class="sm" x="20" y="168">queues keys by shape</text>
+          <text class="sm" x="20" y="188">≤ 64% of L1 locked</text>
+
+          <rect class="bx" data-hi="3" x="196" y="124" width="156" height="78" rx="8"/>
+          <text class="b" x="208" y="148">Store policy</text>
+          <text class="sm" x="208" y="168">default: every key</text>
+          <text class="sm" x="208" y="188">to every adapter</text>
+
+          <path id="l2-h-wf-m" class="ln" data-hi="1" d="M86 92V124" marker-end="url(#ar)"/>
+          <path id="l2-h-sp-m" class="ln" data-hi="2,3" d="M164 144H196" marker-end="url(#ar)"/>
+          <path id="l2-h-pf-m" class="ln" data-hi="3" d="M232 202V220H110V256" marker-end="url(#ar)"/>
+          <path id="l2-h-ps-m" class="ln" data-hi="3" d="M316 202V256" marker-end="url(#ar)"/>
+          <text class="sm" data-show="4-" x="118" y="244">raw KV</text>
+
+          <rect class="grp" data-hi="4" x="186" y="230" width="166" height="96" rx="8"/>
+          <text class="sm b" x="196" y="247">aesgcm serde</text>
+          <rect class="bx" data-hi="5,6" x="196" y="256" width="146" height="58" rx="7"/>
+          <text class="b" x="208" y="280">s3 adapter</text>
+          <text class="sm" x="208" y="300">one PUT</text>
+
+          <rect class="bx" data-hi="5,6" x="8" y="256" width="156" height="58" rx="7"/>
+          <text class="b" x="20" y="280">fs adapter</text>
+          <text class="sm" x="20" y="300">temp file + rename</text>
+
+          <rect class="bx l2" data-hi="6" x="8" y="350" width="156" height="58" rx="7"/>
+          <text class="b" x="20" y="372">Local disk</text>
+          <text class="sm" x="20" y="394">one file per chunk</text>
+          <g class="fl2" data-show="6-"><rect x="116" y="361" width="14" height="12" rx="2"/><rect x="136" y="361" width="14" height="12" rx="2"/></g>
+          <rect class="bx l2" data-hi="6" x="186" y="350" width="166" height="58" rx="7"/>
+          <text class="b" x="198" y="372">S3 bucket</text>
+          <text class="sm" x="198" y="394">one object per chunk</text>
+          <g class="fl2" data-show="6-"><rect x="304" y="361" width="14" height="12" rx="2"/><rect x="324" y="361" width="14" height="12" rx="2"/></g>
+          <path id="l2-h-fd-m" class="ln" data-hi="6" d="M86 314V350" marker-end="url(#ar)"/>
+          <path id="l2-h-sb-m" class="ln" data-hi="6" d="M269 314V350" marker-end="url(#ar)"/>
+
+          <path id="l2-h-ev-m" class="ln dash" data-show="7" data-hi="7" d="M30 256V202" marker-end="url(#ar)"/>
+          <text class="sm" data-show="7" data-hi="7" x="38" y="236">event fd</text>
+
+          <rect class="bx" data-hi="5" x="8" y="424" width="344" height="114" rx="8"/>
+          <text class="b" x="20" y="446">ObjectKey → name</text>
+          <text class="mono" x="20" y="470">model</text><text class="mono" x="66" y="470">Qwen/Qwen3-8B</text>
+          <text class="mono" x="194" y="470">rank</text><text class="mono" x="236" y="470">0x04010401</text>
+          <text class="mono" x="20" y="490">group</text><text class="mono" x="66" y="490">0</text>
+          <text class="mono" x="194" y="490">hash</text><text class="mono" x="236" y="490">9f3a…c21e</text>
+          <text class="mono" x="20" y="510">salt</text><text class="mono" x="66" y="510">(none)</text>
+          <text class="sm" x="194" y="510">TP=4: four objects</text>
+          <text class="sm" x="194" y="526">per chunk</text>
+
+          <rect class="bx" data-show="5-" x="8" y="552" width="344" height="92" rx="7"/>
+          <text class="mono" data-show="5-" x="20" y="574">fs  Qwen-SEP-Qwen3-8B@0x04010401</text>
+          <text class="mono" data-show="5-" x="49" y="592">@0@9f3a…c21e.data</text>
+          <text class="mono" data-show="5-" x="20" y="616">s3  Qwen/Qwen3-8B@04010401</text>
+          <text class="mono" data-show="5-" x="49" y="634">@0@9f3a…c21e</text>
+
+          <circle class="tok l1" r="8" data-path="l2-h-wf-m" data-step="1"/>
+          <circle class="tok l1" r="8" data-path="l2-h-sp-m" data-step="2"/>
+          <circle class="tok l1" r="8" data-path="l2-h-pf-m" data-step="3"/>
+          <circle class="tok l1" r="8" data-path="l2-h-ps-m" data-step="3"/>
+          <circle class="tok l2" r="8" data-path="l2-h-fd-m" data-step="6"/>
+          <circle class="tok l2" r="8" data-path="l2-h-sb-m" data-step="6"/>
+          <circle class="tok" r="8" data-path="l2-h-ev-m" data-step="7"/>
+        </svg>
+      </div>
+      <ol class="caps">
+        <li><span>The engine's write to L1 finishes. L1 tells the store controller which keys are done.</span></li>
+        <li><span>The controller drops the partial tail chunk (it is read from L1 only) and queues the full chunks, one group per shape. It submits while in-flight stores lock less than 64% of L1.</span></li>
+        <li><span>The store policy picks targets. The default policy sends every key to every adapter: here an <code>fs</code> adapter and an <code>s3</code> adapter.</span></li>
+        <li><span>The <code>s3</code> adapter is wrapped by an optional serde, here <code>aesgcm</code>, which encrypts the payload. The <code>fs</code> lane gets raw KV bytes.</span></li>
+        <li><span>Each adapter names the object with the shared key codec: model, rank, group, chunk hash, plus salt and tags if set.</span></li>
+        <li><span>Each adapter writes one object per chunk per rank: <code>fs</code> through a temp file and rename, <code>s3</code> with one PUT.</span></li>
+        <li><span>The adapter signals its store event fd. The controller collects the result and releases the L1 read locks. The default policy keeps the L1 copy.</span></li>
+      </ol>
+    </figure>
+  </div></div>
+
+  <div class="band"><div class="wrap">
+
+    <section class="sec" id="l2-storage-object"><h2>One object per chunk, per rank</h2>
+      <p>File references are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>, <code>vllm/</code>, <code>csrc/</code> or <code>docs/</code> (repository root).</p>
+      
+      <p>A chunk is 256 tokens by default. <span class="src">multiprocess/config.py:52</span> Its name, the <code>ObjectKey</code>, has six identity fields. The rank is part of the key, so a TP=4 model stores four objects per chunk. The hash is chained over all earlier chunks, so an object only matches when the whole prefix before it matches.</p>
+      <figure class="fig">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 920 410" role="img" aria-label="The six ObjectKey fields line up with the segments of the storage key and of the fs file name; a name over 255 bytes is replaced by a hash; kv_rank packs four 8-bit fields">
+            <rect class="bx" x="20" y="20" width="150" height="52" rx="6"/><text class="mono b" x="30" y="42">model_name</text><text class="sm" x="30" y="61">no @ allowed</text>
+            <rect class="bx" x="178" y="20" width="120" height="52" rx="6"/><text class="mono b" x="188" y="42">kv_rank</text><text class="sm" x="188" y="61">4 × 8-bit layout</text>
+            <rect class="bx" x="306" y="20" width="120" height="52" rx="6"/><text class="mono b" x="314" y="42">object_group_id</text><text class="sm" x="314" y="61">KV group, 0</text>
+            <rect class="bx" x="434" y="20" width="120" height="52" rx="6"/><text class="mono b" x="444" y="42">chunk_hash</text><text class="sm" x="444" y="61">blake3, chained</text>
+            <rect class="bx" x="562" y="20" width="120" height="52" rx="6"/><text class="mono b" x="572" y="42">cache_salt</text><text class="sm" x="572" y="61">tenant, optional</text>
+            <rect class="bx" x="690" y="20" width="120" height="52" rx="6"/><text class="mono b" x="700" y="42">tags</text><text class="sm" x="700" y="61">lmcache.tag.*</text>
+
+            <text class="sm" x="20" y="104">encode_storage_key: s3, hfbucket, bigtable, sagemaker-hyperpod, native connectors</text>
+            <rect class="bx l2" x="20" y="112" width="150" height="34" rx="5"/><rect class="bx l2" x="178" y="112" width="120" height="34" rx="5"/><rect class="bx l2" x="306" y="112" width="120" height="34" rx="5"/><rect class="bx l2" x="434" y="112" width="120" height="34" rx="5"/>
+            <rect class="bx" x="562" y="112" width="120" height="34" rx="5" stroke-dasharray="5 4"/><rect class="bx" x="690" y="112" width="120" height="34" rx="5" stroke-dasharray="5 4"/>
+            <text class="mono" x="30" y="134">Qwen/Qwen3-8B</text><text class="mono" x="188" y="134">@04010401</text><text class="mono" x="316" y="134">@0</text><text class="mono" x="444" y="134">@9f3a…c21e</text><text class="mono" x="572" y="134">@salt</text><text class="mono" x="700" y="134">@x1-…</text>
+
+            <text class="sm" x="20" y="172">encode_fs_filename: fs; fs_native builds the same name in C++</text>
+            <rect class="bx l2" x="20" y="180" width="150" height="34" rx="5"/><rect class="bx l2" x="178" y="180" width="120" height="34" rx="5"/><rect class="bx l2" x="306" y="180" width="120" height="34" rx="5"/><rect class="bx l2" x="434" y="180" width="120" height="34" rx="5"/>
+            <rect class="bx" x="562" y="180" width="120" height="34" rx="5" stroke-dasharray="5 4"/><rect class="bx" x="690" y="180" width="120" height="34" rx="5" stroke-dasharray="5 4"/><rect class="bx l2" x="818" y="180" width="82" height="34" rx="5"/>
+            <text class="mono" x="28" y="202">Qwen-SEP-Qwen3-8B</text><text class="mono" x="188" y="202">@0x04010401</text><text class="mono" x="316" y="202">@0</text><text class="mono" x="444" y="202">@9f3a…c21e</text><text class="mono" x="572" y="202">@salt</text><text class="mono" x="700" y="202">@x1-…</text><text class="mono" x="830" y="202">.data</text>
+
+            <text class="sm" x="20" y="240">same name, if over 255 bytes</text>
+            <rect class="bx l2" x="20" y="248" width="60" height="34" rx="5"/><rect class="bx l2" x="88" y="248" width="722" height="34" rx="5"/><rect class="bx l2" x="818" y="248" width="82" height="34" rx="5"/>
+            <text class="mono" x="34" y="270">l-</text><text class="mono" x="100" y="270">sha256 of the full name, 64 hex digits</text><text class="mono" x="830" y="270">.data</text>
+            <text class="sm" x="20" y="302">Still deterministic for store, load and delete, but a directory listing can no longer be decoded back into keys.</text>
+
+            <text class="sm" x="20" y="334">kv_rank for TP=4, worker 1, one node</text>
+            <rect class="bx" x="20" y="342" width="120" height="50" rx="5"/><text class="mono b" x="32" y="364">04</text><text class="sm" x="32" y="382">world size</text>
+            <rect class="bx" x="148" y="342" width="120" height="50" rx="5"/><text class="mono b" x="160" y="364">01</text><text class="sm" x="160" y="382">global rank</text>
+            <rect class="bx" x="276" y="342" width="120" height="50" rx="5"/><text class="mono b" x="288" y="364">04</text><text class="sm" x="288" y="382">local world size</text>
+            <rect class="bx" x="404" y="342" width="120" height="50" rx="5"/><text class="mono b" x="416" y="364">01</text><text class="sm" x="416" y="382">local rank</text>
+            <path class="ln" d="M528 367H578" marker-end="url(#ar)"/>
+            <rect class="bx l2" x="582" y="348" width="140" height="38" rx="5"/><text class="mono b" x="598" y="372">0x04010401</text>
+            <text class="sm" x="734" y="364">one name per rank:</text><text class="sm" x="734" y="382">ranks never share objects</text>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 700" role="img" aria-label="The six ObjectKey fields line up with the segments of the storage key and of the fs file name; a name over 255 bytes is replaced by a hash; kv_rank packs four 8-bit fields">
+            <text class="sm b" x="8" y="18">ObjectKey field</text>
+            <text class="sm b" x="150" y="18">encode_storage_key (upper)</text>
+            <text class="sm b" x="150" y="34">encode_fs_filename (lower)</text>
+            <rect class="bx" x="8" y="46" width="134" height="48" rx="6"/><text class="mono b" x="16" y="65">model_name</text><text class="sm" x="16" y="84">no @ allowed</text>
+            <rect class="bx l2" x="150" y="46" width="202" height="22" rx="5"/><text class="mono" x="158" y="61">Qwen/Qwen3-8B</text>
+            <rect class="bx l2" x="150" y="72" width="202" height="22" rx="5"/><text class="mono" x="158" y="87">Qwen-SEP-Qwen3-8B</text>
+            <rect class="bx" x="8" y="102" width="134" height="48" rx="6"/><text class="mono b" x="16" y="121">kv_rank</text><text class="sm" x="16" y="140">4 × 8-bit layout</text>
+            <rect class="bx l2" x="150" y="102" width="202" height="22" rx="5"/><text class="mono" x="158" y="117">@04010401</text>
+            <rect class="bx l2" x="150" y="128" width="202" height="22" rx="5"/><text class="mono" x="158" y="143">@0x04010401</text>
+            <rect class="bx" x="8" y="158" width="134" height="48" rx="6"/><text class="mono b" x="16" y="177">object_group_id</text><text class="sm" x="16" y="196">KV group, 0</text>
+            <rect class="bx l2" x="150" y="158" width="202" height="22" rx="5"/><text class="mono" x="158" y="173">@0</text>
+            <rect class="bx l2" x="150" y="184" width="202" height="22" rx="5"/><text class="mono" x="158" y="199">@0</text>
+            <rect class="bx" x="8" y="214" width="134" height="48" rx="6"/><text class="mono b" x="16" y="233">chunk_hash</text><text class="sm" x="16" y="252">blake3, chained</text>
+            <rect class="bx l2" x="150" y="214" width="202" height="22" rx="5"/><text class="mono" x="158" y="229">@9f3a…c21e</text>
+            <rect class="bx l2" x="150" y="240" width="202" height="22" rx="5"/><text class="mono" x="158" y="255">@9f3a…c21e</text>
+            <rect class="bx" x="8" y="270" width="134" height="48" rx="6"/><text class="mono b" x="16" y="289">cache_salt</text><text class="sm" x="16" y="308">tenant, optional</text>
+            <rect class="bx" x="150" y="270" width="202" height="22" rx="5" stroke-dasharray="5 4"/><text class="mono" x="158" y="285">@salt</text>
+            <rect class="bx" x="150" y="296" width="202" height="22" rx="5" stroke-dasharray="5 4"/><text class="mono" x="158" y="311">@salt</text>
+            <rect class="bx" x="8" y="326" width="134" height="48" rx="6"/><text class="mono b" x="16" y="345">tags</text><text class="sm" x="16" y="364">lmcache.tag.*</text>
+            <rect class="bx" x="150" y="326" width="202" height="22" rx="5" stroke-dasharray="5 4"/><text class="mono" x="158" y="341">@x1-…</text>
+            <rect class="bx" x="150" y="352" width="202" height="22" rx="5" stroke-dasharray="5 4"/><text class="mono" x="158" y="367">@x1-…</text>
+            <text class="sm" x="16" y="397">fs name ends with</text>
+            <rect class="bx l2" x="150" y="382" width="202" height="22" rx="5"/><text class="mono" x="158" y="397">.data</text>
+            <text class="sm" x="8" y="438">same fs name, if over 255 bytes</text>
+            <rect class="bx l2" x="8" y="446" width="40" height="44" rx="5"/><text class="mono" x="18" y="473">l-</text>
+            <rect class="bx l2" x="54" y="446" width="222" height="44" rx="5"/><text class="mono" x="64" y="465">sha256 of the full name,</text><text class="mono" x="64" y="482">64 hex digits</text>
+            <rect class="bx l2" x="282" y="446" width="70" height="44" rx="5"/><text class="mono" x="296" y="473">.data</text>
+            <text class="sm" x="8" y="510">Still deterministic for store, load and delete, but</text>
+            <text class="sm" x="8" y="526">a directory listing can no longer be decoded.</text>
+            <text class="sm" x="8" y="558">kv_rank for TP=4, worker 1, one node</text>
+            <rect class="bx" x="8" y="566" width="80" height="58" rx="5"/><text class="mono b" x="18" y="585">04</text><text class="sm" x="18" y="602">world</text><text class="sm" x="18" y="617">size</text>
+            <rect class="bx" x="96" y="566" width="80" height="58" rx="5"/><text class="mono b" x="106" y="585">01</text><text class="sm" x="106" y="602">global</text><text class="sm" x="106" y="617">rank</text>
+            <rect class="bx" x="184" y="566" width="80" height="58" rx="5"/><text class="mono b" x="194" y="585">04</text><text class="sm" x="194" y="602">local world</text><text class="sm" x="194" y="617">size</text>
+            <rect class="bx" x="272" y="566" width="80" height="58" rx="5"/><text class="mono b" x="282" y="585">01</text><text class="sm" x="282" y="602">local</text><text class="sm" x="282" y="617">rank</text>
+            <path class="ln" d="M48 628V636H312V628M78 636V652" marker-end="url(#ar)"/>
+            <rect class="bx l2" x="8" y="654" width="140" height="36" rx="5"/><text class="mono b" x="42" y="677">0x04010401</text>
+            <text class="sm" x="160" y="668">one name per rank:</text>
+            <text class="sm" x="160" y="684">ranks never share objects</text>
+          </svg>
+        </div>
+        <figcaption>Each identity field becomes one <code>@</code>-separated segment. Dashed segments appear only when set; untagged, unsalted keys keep their old names. The rank is written as 8 hex digits, with a <code>0x</code> prefix in file names. <span class="src">distributed/key_codec.py:44</span> <span class="src">distributed/key_codec.py:104</span> <span class="src">csrc/storage_backends/keys.h:110</span> <span class="src">distributed/api.py:508</span></figcaption>
+      </figure>
+      <div class="tbl"><table>
+        <tr><th>Field</th><th>Meaning</th><th>Source</th></tr>
+        <tr><td><code>chunk_hash</code></td><td>Hash of this chunk chained over all earlier ones; blake3 by default</td><td><span class="src">multiprocess/config.py:81, multiprocess/modules/lookup.py:109</span></td></tr>
+        <tr><td><code>model_name</code></td><td>Model name; may not contain <code>@</code></td><td><span class="src">common/identity.py:49</span></td></tr>
+        <tr><td><code>kv_rank</code></td><td>World size, global rank, local world size, local rank, 8 bits each</td><td><span class="src">distributed/api.py:508</span></td></tr>
+        <tr><td><code>object_group_id</code></td><td>KV cache group, for models with several groups (default 0)</td><td><span class="src">common/identity.py:49</span></td></tr>
+        <tr><td><code>cache_salt</code></td><td>Tenant; at most 128 characters, no <code>@</code>, <code>/</code>, <code>\</code> or NUL</td><td><span class="src">common/identity.py:64</span></td></tr>
+        <tr><td><code>tags</code></td><td>Extra match dimensions from <code>lmcache.tag.*</code> request configs</td><td><span class="src">distributed/api.py:837</span></td></tr>
+      </table></div>
+
+      <h3>The payload is raw KV, with two exceptions</h3>
+      <p>The adapter does not know the tensor shape. On a load, the caller passes buffers already sized and typed, and the adapter reads whole objects only. <span class="src">distributed/l2_adapters/base.py:319</span></p>
+      <div class="cards">
+        <div class="card"><span class="tag">raw_block</span><h3>A slot header</h3><p>Each slot reserves a 4096-byte header region by default. The adapter writes 24 bytes there: magic <code>LMCBLK01</code>, slot identity and payload length.</p><p><span class="src">distributed/l2_adapters/raw_block_l2_adapter.py:232, raw_block/core.py:1602</span></p></div>
+        <div class="card"><span class="tag">serde</span><h3>A rewritten payload</h3><p>A serde set on an adapter (<code>fp8</code>, <code>turboquant</code> or <code>aesgcm</code>) transforms bytes between L1 and the inner adapter. Lookup, unlock and delete pass straight through.</p><p><span class="src">distributed/l2_adapters/serde_wrapper.py:1</span></p></div>
+        <div class="card"><span class="tag">never in L2</span><h3>The unfull tail chunk</h3><p>The last, partial chunk of a prompt is read from L1 only, so the store controller drops it before any policy sees it.</p><p><span class="src">distributed/api.py:884, distributed/storage_controllers/store_controller.py:658</span></p></div>
+      </div>
+    </section>
+
+    <section class="sec" id="l2-storage-backends"><h2>22 adapter types, one non-blocking interface</h2>
+      <p>LMCache registers 22 L2 adapter types, including the test doubles <code>mock</code> and <code>fault_inject</code>. They differ in where bytes go, not in what they store.</p>
+      <figure class="fig">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 420" role="img" aria-label="The 22 registered L2 adapter types grouped into seven kinds">
+            <rect class="grp" x="10" y="10" width="210" height="180" rx="8"/><text class="b" x="24" y="34">Local files, devices</text><text class="sm" x="24" y="52">file or slot per chunk</text>
+            <rect class="bx l2" x="22" y="62" width="186" height="26" rx="5"/><text class="mono" x="32" y="80">fs</text>
+            <rect class="bx l2" x="22" y="94" width="186" height="26" rx="5"/><text class="mono" x="32" y="112">fs_native</text>
+            <rect class="bx l2" x="22" y="126" width="186" height="26" rx="5"/><text class="mono" x="32" y="144">raw_block</text>
+            <rect class="bx l2" x="22" y="158" width="186" height="26" rx="5"/><text class="mono" x="32" y="176">dax</text>
+
+            <rect class="grp" x="235" y="10" width="210" height="180" rx="8"/><text class="b" x="249" y="34">NIXL storage</text><text class="sm" x="249" y="52">GDS, POSIX, OBJ, …</text>
+            <rect class="bx l2" x="247" y="62" width="186" height="26" rx="5"/><text class="mono" x="257" y="80">nixl_store</text>
+            <rect class="bx l2" x="247" y="94" width="186" height="26" rx="5"/><text class="mono" x="257" y="112">nixl_store_dynamic</text>
+            <rect class="bx l2" x="247" y="126" width="186" height="26" rx="5"/><text class="mono" x="257" y="144">nixl_native</text>
+
+            <rect class="grp" x="460" y="10" width="210" height="180" rx="8"/><text class="b" x="474" y="34">Shared file, object</text><text class="sm" x="474" y="52">cloud and cluster stores</text>
+            <rect class="bx l2" x="472" y="62" width="186" height="26" rx="5"/><text class="mono" x="482" y="80">s3</text>
+            <rect class="bx l2" x="472" y="94" width="186" height="26" rx="5"/><text class="mono" x="482" y="112">hf3fs</text>
+            <rect class="bx l2" x="472" y="126" width="186" height="26" rx="5"/><text class="mono" x="482" y="144">hfbucket</text>
+            <rect class="bx l2" x="472" y="158" width="186" height="26" rx="5"/><text class="mono" x="482" y="176">bigtable</text>
+
+            <rect class="grp" x="685" y="10" width="205" height="180" rx="8"/><text class="b" x="699" y="34">Peer LMCache servers</text><text class="sm" x="699" y="52">a peer's L1 is the target</text>
+            <rect class="bx l1" x="697" y="62" width="181" height="26" rx="5"/><text class="mono" x="707" y="80">p2p</text>
+            <rect class="bx l1" x="697" y="94" width="181" height="26" rx="5"/><text class="mono" x="707" y="112">p2p_gdr</text>
+
+            <rect class="grp" x="10" y="204" width="210" height="212" rx="8"/><text class="b" x="24" y="228">Key-value, cache servers</text><text class="sm" x="24" y="246">one value per chunk</text>
+            <rect class="bx l2" x="22" y="256" width="186" height="26" rx="5"/><text class="mono" x="32" y="274">resp</text>
+            <rect class="bx l2" x="22" y="288" width="186" height="26" rx="5"/><text class="mono" x="32" y="306">valkey</text>
+            <rect class="bx l2" x="22" y="320" width="186" height="26" rx="5"/><text class="mono" x="32" y="338">aerospike</text>
+            <rect class="bx l2" x="22" y="352" width="186" height="26" rx="5"/><text class="mono" x="32" y="370">mooncake_store</text>
+            <rect class="bx l2" x="22" y="384" width="186" height="26" rx="5"/><text class="mono" x="32" y="402">sagemaker-hyperpod</text>
+
+            <rect class="grp" x="235" y="204" width="210" height="116" rx="8"/><text class="b" x="249" y="228">Plugins</text><text class="sm" x="249" y="246">load your own adapter</text>
+            <rect class="bx" x="247" y="256" width="186" height="26" rx="5"/><text class="mono" x="257" y="274">plugin</text>
+            <rect class="bx" x="247" y="288" width="186" height="26" rx="5"/><text class="mono" x="257" y="306">native_plugin</text>
+
+            <rect class="grp" x="460" y="204" width="210" height="116" rx="8"/><text class="b" x="474" y="228">Test doubles</text><text class="sm" x="474" y="246">not for real KV</text>
+            <rect class="bx" x="472" y="256" width="186" height="26" rx="5" stroke-dasharray="5 4"/><text class="mono" x="482" y="274">mock</text>
+            <rect class="bx" x="472" y="288" width="186" height="26" rx="5" stroke-dasharray="5 4"/><text class="mono" x="482" y="306">fault_inject</text>
+
+            <text class="b" x="699" y="232">22 types</text>
+            <text class="sm" x="699" y="252">each registered with</text>
+            <text class="mono" x="699" y="272">register_l2_adapter_type</text>
+            <text class="sm" x="699" y="292">and chosen per adapter spec</text>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 648" role="img" aria-label="The 22 registered L2 adapter types grouped into seven kinds">
+            <rect class="grp" x="8" y="8" width="168" height="163" rx="8"/>
+            <text class="b" x="18" y="28">Local files, devices</text>
+            <text class="sm" x="18" y="45">file or slot per chunk</text>
+            <rect class="bx l2" x="16" y="55" width="152" height="22" rx="5"/><text class="mono" x="24" y="70">fs</text>
+            <rect class="bx l2" x="16" y="83" width="152" height="22" rx="5"/><text class="mono" x="24" y="98">fs_native</text>
+            <rect class="bx l2" x="16" y="111" width="152" height="22" rx="5"/><text class="mono" x="24" y="126">raw_block</text>
+            <rect class="bx l2" x="16" y="139" width="152" height="22" rx="5"/><text class="mono" x="24" y="154">dax</text>
+            <rect class="grp" x="184" y="8" width="168" height="163" rx="8"/>
+            <text class="b" x="194" y="28">NIXL storage</text>
+            <text class="sm" x="194" y="45">GDS, POSIX, OBJ, …</text>
+            <rect class="bx l2" x="192" y="55" width="152" height="22" rx="5"/><text class="mono" x="200" y="70">nixl_store</text>
+            <rect class="bx l2" x="192" y="83" width="152" height="22" rx="5"/><text class="mono" x="200" y="98">nixl_store_dynamic</text>
+            <rect class="bx l2" x="192" y="111" width="152" height="22" rx="5"/><text class="mono" x="200" y="126">nixl_native</text>
+            <rect class="grp" x="8" y="179" width="168" height="163" rx="8"/>
+            <text class="b" x="18" y="199">Shared file, object</text>
+            <text class="sm" x="18" y="216">cloud and cluster stores</text>
+            <rect class="bx l2" x="16" y="226" width="152" height="22" rx="5"/><text class="mono" x="24" y="241">s3</text>
+            <rect class="bx l2" x="16" y="254" width="152" height="22" rx="5"/><text class="mono" x="24" y="269">hf3fs</text>
+            <rect class="bx l2" x="16" y="282" width="152" height="22" rx="5"/><text class="mono" x="24" y="297">hfbucket</text>
+            <rect class="bx l2" x="16" y="310" width="152" height="22" rx="5"/><text class="mono" x="24" y="325">bigtable</text>
+            <rect class="grp" x="184" y="179" width="168" height="163" rx="8"/>
+            <text class="b" x="194" y="199">Peer LMCache</text>
+            <text class="b" x="194" y="216">servers</text>
+            <text class="sm" x="194" y="233">a peer's L1 is the target</text>
+            <rect class="bx l1" x="192" y="243" width="152" height="22" rx="5"/><text class="mono" x="200" y="258">p2p</text>
+            <rect class="bx l1" x="192" y="271" width="152" height="22" rx="5"/><text class="mono" x="200" y="286">p2p_gdr</text>
+            <rect class="grp" x="8" y="350" width="168" height="222" rx="8"/>
+            <text class="b" x="18" y="370">Key-value,</text>
+            <text class="b" x="18" y="387">cache servers</text>
+            <text class="sm" x="18" y="404">one value per chunk</text>
+            <rect class="bx l2" x="16" y="414" width="152" height="22" rx="5"/><text class="mono" x="24" y="429">resp</text>
+            <rect class="bx l2" x="16" y="442" width="152" height="22" rx="5"/><text class="mono" x="24" y="457">valkey</text>
+            <rect class="bx l2" x="16" y="470" width="152" height="22" rx="5"/><text class="mono" x="24" y="485">aerospike</text>
+            <rect class="bx l2" x="16" y="498" width="152" height="22" rx="5"/><text class="mono" x="24" y="513">mooncake_store</text>
+            <rect class="bx l2" x="16" y="526" width="152" height="22" rx="5"/><text class="mono" x="24" y="541">sagemaker-hyperpod</text>
+            <rect class="grp" x="184" y="350" width="168" height="107" rx="8"/>
+            <text class="b" x="194" y="370">Plugins</text>
+            <text class="sm" x="194" y="387">load your own adapter</text>
+            <rect class="bx" x="192" y="397" width="152" height="22" rx="5"/><text class="mono" x="200" y="412">plugin</text>
+            <rect class="bx" x="192" y="425" width="152" height="22" rx="5"/><text class="mono" x="200" y="440">native_plugin</text>
+            <rect class="grp" x="184" y="465" width="168" height="107" rx="8"/>
+            <text class="b" x="194" y="485">Test doubles</text>
+            <text class="sm" x="194" y="502">not for real KV</text>
+            <rect class="bx" x="192" y="512" width="152" height="22" rx="5" stroke-dasharray="5 4"/><text class="mono" x="200" y="527">mock</text>
+            <rect class="bx" x="192" y="540" width="152" height="22" rx="5" stroke-dasharray="5 4"/><text class="mono" x="200" y="555">fault_inject</text>
+            <text class="b" x="8" y="598">22 types</text><text class="sm" x="76" y="598">each registered with</text>
+            <text class="mono" x="8" y="618">register_l2_adapter_type</text>
+            <text class="sm" x="8" y="638">and chosen per adapter spec</text>
+          </svg>
+        </div>
+        <figcaption>All 22 registered adapter types. Grouping is by what the adapter talks to; <code>plugin</code> loads a Python class from your module, <code>native_plugin</code> a pybind C++ connector. <span class="src">distributed/l2_adapters/*_l2_adapter.py</span> <span class="src">distributed/l2_adapters/plugin_l2_adapter.py:1</span> <span class="src">distributed/l2_adapters/native_plugin_l2_adapter.py:1</span></figcaption>
+      </figure>
+
+      <h3>Every adapter answers through event fds</h3>
+      <p>No adapter call blocks. The caller submits a task, gets an id, and waits on an event fd; then it collects the result. The store controller and the prefetch controller both call the adapter, so it must be thread-safe. <span class="src">distributed/l2_adapters/base.py:85</span></p>
+      <figure class="scene" id="l2-contract" data-pace="3600" aria-label="The non-blocking L2 adapter contract">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 320" role="img" aria-label="The store controller submits a task, gets a task id at once, the adapter does I/O on its own workers, signals an event fd, and the controller pops the result">
+            <rect class="grp" data-hi="1,5" x="20" y="24" width="220" height="276" rx="10"/>
+            <text class="b" x="36" y="50">Store controller thread</text>
+            <text class="mono" x="36" y="88">submit_store_task()</text>
+            <text class="mono" x="36" y="188">pop_completed_</text>
+            <text class="mono" x="36" y="204">store_tasks()</text>
+            <rect class="bx" data-hi="2,5" x="36" y="232" width="190" height="52" rx="7"/>
+            <text class="b" x="50" y="254">poll() on fds</text>
+            <text class="sm" x="50" y="273">thread is free meanwhile</text>
+
+            <rect class="bx" x="380" y="24" width="300" height="276" rx="10"/>
+            <text class="b" x="396" y="50">L2 adapter</text>
+            <rect class="grp" data-hi="3" x="396" y="66" width="268" height="88" rx="8"/>
+            <text class="sm" x="410" y="88">own I/O workers</text>
+            <g class="fl1"><rect x="410" y="104" width="30" height="20" rx="3"/><rect x="446" y="104" width="30" height="20" rx="3"/><rect x="482" y="104" width="30" height="20" rx="3"/></g>
+            <text class="sm" x="410" y="144">task queue</text>
+            <rect class="bx" data-hi="4,5" x="396" y="236" width="84" height="46" rx="6"/><text class="mono" x="406" y="264">store fd</text>
+            <rect class="bx" data-hi="6" x="488" y="236" width="88" height="46" rx="6"/><text class="mono" x="496" y="264">lookup fd</text>
+            <rect class="bx" data-hi="6" x="584" y="236" width="84" height="46" rx="6"/><text class="mono" x="594" y="264">load fd</text>
+            <text class="sm" x="530" y="224">three distinct fds</text>
+
+            <rect class="bx l2" data-hi="3" x="760" y="66" width="124" height="88" rx="8"/>
+            <text class="b" x="774" y="92">Medium</text>
+            <text class="sm" x="774" y="112">file, object,</text>
+            <text class="sm" x="774" y="130">slot, peer</text>
+
+            <path id="l2-c-sub" class="ln" data-hi="1" d="M240 84H380" marker-end="url(#ar)"/>
+            <path id="l2-c-id" class="ln dash" data-hi="2" d="M380 118H240" marker-end="url(#ar)"/>
+            <text class="sm" x="310" y="110" text-anchor="middle">task id</text>
+            <path id="l2-c-io" class="ln" data-hi="3" d="M664 110H760" marker-end="url(#ar)"/>
+            <path id="l2-c-sig" class="ln" data-hi="4" d="M438 154V236" marker-end="url(#ar)"/>
+            <text class="sm" data-show="4-" x="446" y="200">write(fd)</text>
+            <path id="l2-c-wake" class="ln" data-hi="5" d="M396 262H226" marker-end="url(#ar)"/>
+            <path id="l2-c-pop" class="ln" data-hi="5" d="M240 186H380" marker-end="url(#ar)"/>
+            <text class="sm" data-show="5-" x="310" y="178" text-anchor="middle">result</text>
+
+            <circle class="tok l1" r="8" data-path="l2-c-sub" data-step="1"/>
+            <circle class="tok" r="7" data-path="l2-c-id" data-step="2"/>
+            <circle class="tok l2" r="8" data-path="l2-c-io" data-step="3"/>
+            <circle class="tok l2" r="8" data-path="l2-c-io" data-step="3" data-delay="500"/>
+            <circle class="tok" r="7" data-path="l2-c-sig" data-step="4"/>
+            <circle class="tok" r="7" data-path="l2-c-wake" data-step="5"/>
+            <circle class="tok" r="7" data-path="l2-c-pop" data-step="5" data-delay="900" data-rev=""/>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 510" role="img" aria-label="The store controller submits a task, gets a task id at once, the adapter does I/O on its own workers, signals an event fd, and the controller pops the result">
+            <rect class="grp" data-hi="1,5" x="8" y="8" width="344" height="142" rx="10"/>
+            <text class="b" x="20" y="30">Store controller thread</text>
+            <rect class="bx" data-hi="2,5" x="20" y="44" width="156" height="92" rx="7"/>
+            <text class="b" x="32" y="72">poll() on fds</text>
+            <text class="sm" x="32" y="94">thread is free</text>
+            <text class="sm" x="32" y="110">meanwhile</text>
+            <text class="mono" x="188" y="64">submit_store_task()</text>
+            <text class="mono" x="188" y="104">pop_completed_</text>
+            <text class="mono" x="188" y="120">store_tasks()</text>
+
+            <rect class="bx" x="8" y="206" width="344" height="196" rx="10"/>
+            <text class="b" x="44" y="230">L2 adapter</text>
+            <rect class="grp" data-hi="3" x="176" y="246" width="164" height="88" rx="8"/>
+            <text class="sm" x="188" y="266">own I/O workers</text>
+            <g class="fl1"><rect x="188" y="276" width="30" height="20" rx="3"/><rect x="224" y="276" width="30" height="20" rx="3"/><rect x="260" y="276" width="30" height="20" rx="3"/></g>
+            <text class="sm" x="188" y="320">task queue</text>
+            <rect class="bx" data-hi="4,5" x="20" y="246" width="90" height="34" rx="6"/><text class="mono" x="32" y="268">store fd</text>
+            <rect class="bx" data-hi="6" x="20" y="288" width="90" height="34" rx="6"/><text class="mono" x="32" y="310">lookup fd</text>
+            <rect class="bx" data-hi="6" x="20" y="330" width="90" height="34" rx="6"/><text class="mono" x="32" y="352">load fd</text>
+            <text class="sm" x="20" y="386">three distinct fds</text>
+
+            <rect class="bx l2" data-hi="3" x="176" y="430" width="164" height="72" rx="8"/>
+            <text class="b" x="188" y="454">Medium</text>
+            <text class="sm" x="188" y="474">file, object,</text>
+            <text class="sm" x="188" y="492">slot, peer</text>
+
+            <path id="l2-c-sub-m" class="ln" data-hi="1" d="M206 150V206" marker-end="url(#ar)"/>
+            <path id="l2-c-id-m" class="ln dash" data-hi="2" d="M240 206V150" marker-end="url(#ar)"/>
+            <text class="sm" x="246" y="184">task id</text>
+            <path id="l2-c-io-m" class="ln" data-hi="3" d="M258 334V430" marker-end="url(#ar)"/>
+            <path id="l2-c-sig-m" class="ln" data-hi="4" d="M176 263H110" marker-end="url(#ar)"/>
+            <text class="sm" data-show="4-" x="120" y="282">write(fd)</text>
+            <path id="l2-c-wake-m" class="ln" data-hi="5" d="M30 246V136" marker-end="url(#ar)"/>
+            <path id="l2-c-pop-m" class="ln" data-hi="5" d="M306 150V206" marker-end="url(#ar)"/>
+            <text class="sm" data-show="5-" x="312" y="184">result</text>
+
+            <circle class="tok l1" r="8" data-path="l2-c-sub-m" data-step="1"/>
+            <circle class="tok" r="7" data-path="l2-c-id-m" data-step="2"/>
+            <circle class="tok l2" r="8" data-path="l2-c-io-m" data-step="3"/>
+            <circle class="tok l2" r="8" data-path="l2-c-io-m" data-step="3" data-delay="500"/>
+            <circle class="tok" r="7" data-path="l2-c-sig-m" data-step="4"/>
+            <circle class="tok" r="7" data-path="l2-c-wake-m" data-step="5"/>
+            <circle class="tok" r="7" data-path="l2-c-pop-m" data-step="5" data-delay="900" data-rev=""/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li><span>The store controller calls <code>submit_store_task(keys, objects)</code>. The objects are L1 buffers the controller owns; the adapter never manages their lifetime.</span></li>
+          <li><span>The adapter returns a task id at once. The controller goes back to polling its fds; its thread is never blocked on I/O.</span></li>
+          <li><span>The adapter's own workers move the bytes to the medium: a file, an object, a slot or a peer.</span></li>
+          <li><span>When the task completes, the adapter signals its store event fd.</span></li>
+          <li><span><code>poll()</code> wakes the controller, which calls <code>pop_completed_store_tasks()</code> and gets, per task id, a success flag and the bytes written. A store fails or succeeds as a whole task.</span></li>
+          <li><span>Lookup-and-lock and load follow the same shape, each with its own fd. Their <code>query_*_result</code> returns a per-key bitmap, exactly once per task.</span></li>
+        </ol>
+      </figure>
+      <p class="src">distributed/l2_adapters/base.py:162 (fds), :211 (submit_store_task), :236 (pop), :275 (lookup result), :319 (load), :345 (load result)</p>
+
+      <h3>The backends used most for KV</h3>
+      <div class="tbl"><table>
+        <tr><th>Backend</th><th>On media · atomic write</th><th>Byte path</th><th>Capacity declared</th></tr>
+        <tr><td><code>fs</code></td><td>File per chunk · temp file, then <code>os.replace</code> <span class="src">distributed/l2_adapters/fs_l2_adapter.py:684</span></td><td>Page cache; <code>O_DIRECT</code> if <code>use_odirect: true</code> (default false)</td><td>No <span class="src">fs_l2_adapter.py:261</span></td></tr>
+        <tr><td><code>fs_native</code></td><td>File per chunk · temp file, then rename <span class="src">csrc/storage_backends/fs/connector.cpp:234</span></td><td>C++ workers; <code>O_DIRECT</code> if <code>use_odirect: true</code> and aligned (default false)</td><td>Optional <code>max_capacity_gb</code> <span class="src">fs_native_l2_adapter.py:109</span></td></tr>
+        <tr><td><code>s3</code></td><td>Object per chunk · one PUT <span class="src">distributed/l2_adapters/s3_l2_adapter.py:1024</span></td><td>HTTP</td><td>Optional <code>max_capacity_gb</code></td></tr>
+        <tr><td><code>resp</code></td><td>String per chunk · one <code>SET</code> <span class="src">csrc/storage_backends/redis/connector.cpp:293</span></td><td>TCP</td><td>Optional <code>max_capacity_gb</code></td></tr>
+        <tr><td><code>valkey</code></td><td>String per chunk, or a module object · one <code>SET</code> <span class="src">distributed/l2_adapters/valkey/worker_pool.py:415</span></td><td><code>tcp</code> (default), <code>rdma</code>, <code>blob-tcp</code> <span class="src">valkey_l2_adapter.py:7</span></td><td>Optional <code>max_capacity_gb</code></td></tr>
+        <tr><td><code>nixl_store</code></td><td>Fixed slots in pre-allocated files or objects · none on media; key-to-slot map in memory <span class="src">distributed/l2_adapters/nixl_store_l2_adapter.py:521</span></td><td>NIXL: GDS, GDS_MT, POSIX, HF3FS, OBJ, AZURE_BLOB <span class="src">nixl_store_l2_adapter.py:186</span></td><td>Yes</td></tr>
+        <tr><td><code>nixl_store_dynamic</code></td><td>File per chunk · temp file, then rename <span class="src">distributed/l2_adapters/nixl_store_agents/file_dynamic_nixl_store_agent.py:112</span></td><td>NIXL</td><td>Yes, required</td></tr>
+        <tr><td><code>raw_block</code></td><td>Fixed slots on a block device · slot header; CRC on the metadata checkpoint <span class="src">distributed/l2_adapters/raw_block/core.py:1852</span></td><td><code>O_DIRECT</code> by default; engine <code>posix</code> (default), <code>io_uring</code> or <code>spdk</code> <span class="src">raw_block/io_engine.py:84</span></td><td>Yes, from the device <span class="src">raw_block_l2_adapter.py:728</span></td></tr>
+        <tr><td><code>dax</code></td><td>Fixed slots in an mmap arena · in-memory commit flag</td><td><code>ctypes.memmove</code> <span class="src">distributed/l2_adapters/dax/core.py:479</span></td><td>Yes, sum of devices</td></tr>
+      </table></div>
+      <div class="big">
+        <div><b>50.6 GB/s</b><code>fs_native</code> read, 6 MiB objects, 8× NVMe RAID0</div>
+        <div><b>~54 GB/s</b>that array's ceiling</div>
+        <div><b>7–14 GB/s</b>one NVMe drive</div>
+        <div><b>12.5–25 GB/s</b>a 100 or 200 GbE NIC</div>
+      </div>
+      <p>LMCache's own measurement shows <code>fs_native</code> close to the disk limit with the default 256-token chunk. Other backends are bounded by their medium. <span class="src">docs/design/v1/distributed/l2_adapters/fs_native_read_depth.md:19</span></p>
+      <p>Both file backends skip a key whose file already exists: the name is a content hash, so a rewrite would store the same bytes. <span class="src">fs_l2_adapter.py:649, csrc/storage_backends/fs/connector.cpp:198</span></p>
+    </section>
+
+    <section class="sec" id="l2-storage-write"><h2>Every full chunk goes to every adapter</h2>
+      <p>The store path runs in the background, after the engine's write to L1 finishes. Loading back is an asynchronous prefetch at lookup time; see <a href="prefetch.html">Chapter 3</a>. L1 itself is <a href="l1.html">Chapter 6</a>.</p>
+      <ol class="flow">
+        <li><div>L1 tells the <code>StoreController</code> which keys finished writing. <span class="src">distributed/storage_controllers/store_controller.py:127</span></div></li>
+        <li><div>The controller drops L1-only (unfull) keys and queues the rest, one group per shape. <span class="src">store_controller.py:658</span></div></li>
+        <li><div>It submits groups while in-flight stores lock less than <code>trigger_watermark × (1 − eviction_ratio)</code> of L1: 0.8 × 0.8 = 64% by default. This keeps stores from pinning memory that L1 eviction needs. If nothing is in flight, one group goes even if it alone is larger; with the <code>noop</code> L1 eviction policy there is no budget. <span class="src">store_controller.py:692</span></div></li>
+        <li><div>For each group it asks the store policy which adapters get which keys, read-locks the objects in L1, and calls <code>submit_store_task</code> on each adapter.</div></li>
+        <li><div>When an adapter finishes, the controller releases the locks and asks the policy which keys to delete from L1.</div></li>
+      </ol>
+      <p>The store policy is set with <code>--l2-store-policy</code>. Three are registered. <span class="src">distributed/config.py:1255</span></p>
+      <figure class="scene" id="l2-policies" data-pace="4200" aria-label="What each store policy does with a chunk">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 300" role="img" aria-label="Under default and skip_l1 a chunk goes to every adapter; skip_l1 then deletes it from L1. Under p2p it goes to a peer only once local DRAM passes 0.7, and then leaves L1">
+            <rect class="bx l1" x="20" y="30" width="230" height="200" rx="10"/>
+            <text class="b" x="36" y="56">Local DRAM L1</text>
+            <rect class="fl1" data-dim="2,4" x="40" y="86" width="56" height="30" rx="4"/>
+            <text class="sm" x="104" y="106">chunk</text>
+            <text class="sm" data-show="1,3" x="40" y="142">L1 copy kept</text>
+            <text class="sm" data-show="2,4" data-hi="2,4" x="40" y="142">L1 copy deleted</text>
+            <text class="sm" x="40" y="176">DRAM used</text>
+            <rect class="fmute" x="40" y="186" width="190" height="16" rx="3"/>
+            <rect class="fl1" data-show="1-3" x="40" y="186" width="95" height="16" rx="3"/>
+            <rect class="fl1" data-show="4" x="40" y="186" width="160" height="16" rx="3"/>
+            <path class="ln" data-show="3-4" d="M173 180V208"/>
+            <text class="sm" data-show="3-4" x="166" y="222">0.7</text>
+
+            <text class="mono b" data-show="1" x="400" y="276" text-anchor="middle">--l2-store-policy default</text>
+            <text class="mono b" data-show="2" x="400" y="276" text-anchor="middle">--l2-store-policy skip_l1</text>
+            <text class="mono b" data-show="3" x="400" y="276" text-anchor="middle">p2p, DRAM below 0.7</text>
+            <text class="mono b" data-show="4" x="400" y="276" text-anchor="middle">p2p, DRAM at or above 0.7</text>
+
+            <rect class="bx l2" data-hi="1-4" x="580" y="24" width="200" height="56" rx="8"/><text class="b" x="596" y="48">fs</text><text class="sm" x="596" y="68">local disk</text>
+            <rect class="bx l2" data-hi="1-4" x="580" y="104" width="200" height="56" rx="8"/><text class="b" x="596" y="128">s3</text><text class="sm" x="596" y="148">bucket</text>
+            <rect class="bx l1" data-show="3-" data-hi="4" data-dim="3" x="580" y="184" width="200" height="56" rx="8"/><text class="b" data-show="3-" x="596" y="208">p2p peer</text><text class="sm" data-show="3-" x="596" y="228">write_enabled, takes turns</text>
+
+            <path id="l2-p-a" class="ln" data-hi="1-4" d="M250 96C420 96 420 52 580 52" marker-end="url(#ar)"/>
+            <path id="l2-p-b" class="ln" data-hi="1-4" d="M250 112C420 112 420 132 580 132" marker-end="url(#ar)"/>
+            <path id="l2-p-c" class="ln dash" data-show="3-" data-hi="4" d="M250 128C420 128 420 212 580 212" marker-end="url(#ar)"/>
+
+            <circle class="tok l1" r="8" data-path="l2-p-a" data-step="1-4"/>
+            <circle class="tok l1" r="8" data-path="l2-p-b" data-step="1-4"/>
+            <circle class="tok l1" r="8" data-path="l2-p-c" data-step="4"/>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 356" role="img" aria-label="Under default and skip_l1 a chunk goes to every adapter; skip_l1 then deletes it from L1. Under p2p it goes to a peer only once local DRAM passes 0.7, and then leaves L1">
+            <rect class="bx l1" x="8" y="8" width="344" height="158" rx="10"/>
+            <text class="b" x="22" y="32">Local DRAM L1</text>
+            <rect class="fl1" data-dim="2,4" x="22" y="46" width="56" height="30" rx="4"/>
+            <text class="sm" x="86" y="66">chunk</text>
+            <text class="sm" data-show="1,3" x="190" y="66">L1 copy kept</text>
+            <text class="sm" data-show="2,4" data-hi="2,4" x="190" y="66">L1 copy deleted</text>
+            <text class="sm" x="22" y="106">DRAM used</text>
+            <rect class="fmute" x="22" y="116" width="316" height="16" rx="3"/>
+            <rect class="fl1" data-show="1-3" x="22" y="116" width="158" height="16" rx="3"/>
+            <rect class="fl1" data-show="4" x="22" y="116" width="266" height="16" rx="3"/>
+            <path class="ln" data-show="3-4" d="M243 110V138"/>
+            <text class="sm" data-show="3-4" x="235" y="154">0.7</text>
+
+            <rect class="bx l2" data-hi="1-4" x="8" y="244" width="104" height="64" rx="8"/><text class="b" x="20" y="268">fs</text><text class="sm" x="20" y="288">local disk</text>
+            <rect class="bx l2" data-hi="1-4" x="128" y="244" width="104" height="64" rx="8"/><text class="b" x="140" y="268">s3</text><text class="sm" x="140" y="288">bucket</text>
+            <rect class="bx l1" data-show="3-" data-hi="4" data-dim="3" x="248" y="244" width="104" height="64" rx="8"/><text class="b" data-show="3-" x="258" y="268">p2p peer</text><text class="sm" data-show="3-" x="258" y="286">write_enabled,</text><text class="sm" data-show="3-" x="258" y="301">takes turns</text>
+
+            <path id="l2-p-a-m" class="ln" data-hi="1-4" d="M180 166C180 206 60 204 60 244" marker-end="url(#ar)"/>
+            <path id="l2-p-b-m" class="ln" data-hi="1-4" d="M180 166V244" marker-end="url(#ar)"/>
+            <path id="l2-p-c-m" class="ln dash" data-show="3-" data-hi="4" d="M180 166C180 206 300 204 300 244" marker-end="url(#ar)"/>
+
+            <text class="mono b" data-show="1" x="180" y="340" text-anchor="middle">--l2-store-policy default</text>
+            <text class="mono b" data-show="2" x="180" y="340" text-anchor="middle">--l2-store-policy skip_l1</text>
+            <text class="mono b" data-show="3" x="180" y="340" text-anchor="middle">p2p, DRAM below 0.7</text>
+            <text class="mono b" data-show="4" x="180" y="340" text-anchor="middle">p2p, DRAM at or above 0.7</text>
+
+            <circle class="tok l1" r="8" data-path="l2-p-a-m" data-step="1-4"/>
+            <circle class="tok l1" r="8" data-path="l2-p-b-m" data-step="1-4"/>
+            <circle class="tok l1" r="8" data-path="l2-p-c-m" data-step="4"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li><span><code>default</code>: every key goes to every adapter. The L1 copy stays until L1 eviction removes it.</span></li>
+          <li><span><code>skip_l1</code>: every key goes to every adapter, then the L1 copy is deleted. L1 acts as a write buffer.</span></li>
+          <li><span><code>p2p</code> below the threshold: every key goes to every non-P2P adapter; the peer gets nothing. A P2P adapter without <code>write_enabled</code> never gets a store.</span></li>
+          <li><span><code>p2p</code> once local DRAM is at or above <code>write_l1_usage_threshold</code> (0.7): the keys also go to one peer, peers taking turns. Only keys stored to a peer are deleted from L1.</span></li>
+        </ol>
+      </figure>
+      <div class="tbl"><table>
+        <tr><th>Policy</th><th>Which adapters</th><th>Delete from L1 after store</th></tr>
+        <tr><td><code>default</code></td><td>Every key to every adapter <span class="src">distributed/storage_controllers/store_policy.py:128</span></td><td>Never</td></tr>
+        <tr><td><code>skip_l1</code></td><td>Every key to every adapter <span class="src">store_policy.py:169</span></td><td>Always</td></tr>
+        <tr><td><code>p2p</code></td><td>Every non-P2P adapter; one peer in turn above the threshold <span class="src">storage_controllers/p2p_store_policy.py:38</span></td><td>Only keys stored to a peer</td></tr>
+      </table></div>
+      <div class="callout"><b>No policy filters by reuse</b>
+        <p>None of them filters by expected reuse, counts bytes written, or treats attention types differently. A policy sees only the keys and the adapter descriptors (index and config), so a reuse filter needs new state. The separate write policy picks which L1 a key lands in and does not affect L2. <span class="src">storage_controllers/write_policy.py:103</span></p>
+      </div>
+    </section>
+
+    <section class="sec" id="l2-storage-evict"><h2>L2 eviction is opt-in, per adapter</h2>
+      <p>An adapter spec gets an <code>eviction</code> block with a policy (<code>LRU</code>, <code>ARC</code>, <code>FIFO</code>, <code>IsolatedLRU</code> or <code>noop</code>) and the same defaults as L1: trigger at 0.8 full, evict 0.2. One background thread checks every adapter once per second. <span class="src">distributed/l2_adapters/config.py:175, distributed/config.py:577, storage_controllers/eviction_controller.py:305</span></p>
+      <div class="compare">
+        <div><h3>Global</h3><p>Compares the adapter's used fraction with the watermark. Needs a declared capacity: an adapter with none is skipped with a warning.</p><p class="src">eviction_controller.py:319, distributed/storage_manager.py:1701</p></div>
+        <div><h3>Per tenant (<code>IsolatedLRU</code>)</h3><p>Checks each <code>cache_salt</code> against its quota. Works without a declared capacity. A salt with no registered quota has limit 0, so all its bytes are evicted.</p><p class="src">eviction_controller.py:347, distributed/quota_manager.py:86</p></div>
+      </div>
+      <div class="tbl"><table>
+        <tr><th>Backend</th><th>How to bound it</th></tr>
+        <tr><td><code>fs</code></td><td>Only per-tenant quotas; it declares no capacity</td></tr>
+        <tr><td><code>fs_native</code>, <code>s3</code>, <code>resp</code>, <code>valkey</code></td><td><code>max_capacity_gb</code> plus an <code>eviction</code> block</td></tr>
+        <tr><td><code>raw_block</code></td><td>Fixed slots: when none is free, the store of that key fails <span class="src">raw_block/core.py:677</span></td></tr>
+      </table></div>
+      <div class="callout warn"><b>Not confirmed</b>
+        <p>Read from code, not run: whether <code>resp</code>, <code>valkey</code> and <code>s3</code> without <code>max_capacity_gb</code> do anything beyond the base class's per-salt byte accounting.</p>
+      </div>
+    </section>
+
+    <section class="sec" id="l2-storage-durable"><h2>Writes are atomic, but nothing is fsynced</h2>
+      <p><code>fs</code>, <code>fs_native</code> and <code>nixl_store_dynamic</code> write a temp file and rename it, so a reader never sees a half-written file while the machine stays up. But no L2 path calls <code>fsync</code>.</p>
+      <figure class="fig">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 920 290" role="img" aria-label="Timeline of an fs store: write temp file and rename land in the page cache, the store is reported done, and data reaches disk only at later kernel writeback; a power loss in between loses or truncates the file">
+            <text class="b" x="16" y="64">LMCache</text>
+            <text class="b" x="16" y="134">Page cache</text>
+            <text class="b" x="16" y="204">Disk</text>
+            <path class="ln soft dash" d="M150 60H900"/>
+            <path class="ln soft dash" d="M150 130H900"/>
+            <path class="ln soft dash" d="M150 200H900"/>
+
+            <rect class="bx" x="160" y="42" width="140" height="36" rx="6"/><text x="172" y="65">write temp file</text>
+            <rect class="bx" x="320" y="42" width="150" height="36" rx="6"/><text class="mono" x="332" y="65">os.replace()</text>
+            <rect class="bx" x="490" y="42" width="160" height="36" rx="6"/><text class="b" x="502" y="65">reported stored</text>
+
+            <rect class="bx" x="160" y="114" width="140" height="32" rx="6"/><text class="sm" x="172" y="135">dirty data pages</text>
+            <rect class="bx" x="320" y="114" width="150" height="32" rx="6"/><text class="sm" x="332" y="135">new directory entry</text>
+            <path class="ln soft" d="M230 78V114" marker-end="url(#ar)"/>
+            <path class="ln soft" d="M395 78V114" marker-end="url(#ar)"/>
+
+            <rect class="bx" x="320" y="184" width="330" height="32" rx="6" stroke-dasharray="5 4"/><text class="sm" x="334" y="205">no fsync: nothing forces the data down here</text>
+
+            <rect class="bx l2" x="760" y="184" width="140" height="32" rx="6"/><text class="sm" x="772" y="205">kernel writeback</text>
+            <path class="ln" d="M830 130V184" marker-end="url(#ar)"/>
+            <text class="sm" x="840" y="162">later</text>
+
+            <path class="ln dash" d="M705 30V236"/>
+            <text class="b facc" x="712" y="34">power loss</text>
+            <text class="sm" x="160" y="262">A power loss between “reported stored” and writeback can leave the file missing or short.</text>
+            <text class="sm" x="160" y="280">For a cache that costs a recompute, not wrong answers, as long as the short file is detected.</text>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 472" role="img" aria-label="Timeline of an fs store: write temp file and rename land in the page cache, the store is reported done, and data reaches disk only at later kernel writeback; a power loss in between loses or truncates the file">
+            <text class="b" x="64" y="22" text-anchor="middle">LMCache</text>
+            <text class="b" x="180" y="22" text-anchor="middle">Page cache</text>
+            <text class="b" x="296" y="22" text-anchor="middle">Disk</text>
+            <path class="ln soft dash" d="M64 32V254"/>
+            <path class="ln soft dash" d="M180 32V363"/>
+            <path class="ln soft dash" d="M296 32V346"/>
+
+            <rect class="bx" x="10" y="40" width="108" height="36" rx="6"/><text x="64" y="63" text-anchor="middle">write temp file</text>
+            <rect class="bx" x="128" y="92" width="104" height="34" rx="6"/><text class="sm" x="180" y="113" text-anchor="middle">dirty data pages</text>
+            <path class="ln soft" d="M64 76V109H128" marker-end="url(#ar)"/>
+
+            <rect class="bx" x="10" y="142" width="108" height="36" rx="6"/><text class="mono" x="64" y="165" text-anchor="middle">os.replace()</text>
+            <rect class="bx" x="128" y="194" width="104" height="44" rx="6"/><text class="sm" x="180" y="212" text-anchor="middle">new directory</text><text class="sm" x="180" y="228" text-anchor="middle">entry</text>
+            <path class="ln soft" d="M64 178V216H128" marker-end="url(#ar)"/>
+
+            <rect class="bx" x="10" y="254" width="108" height="46" rx="6"/><text class="b" x="64" y="274" text-anchor="middle">reported</text><text class="b" x="64" y="292" text-anchor="middle">stored</text>
+
+            <rect class="bx" x="242" y="142" width="108" height="158" rx="6" stroke-dasharray="5 4"/>
+            <text class="sm" x="296" y="196" text-anchor="middle">no fsync:</text>
+            <text class="sm" x="296" y="214" text-anchor="middle">nothing forces</text>
+            <text class="sm" x="296" y="232" text-anchor="middle">the data</text>
+            <text class="sm" x="296" y="250" text-anchor="middle">down here</text>
+
+            <path class="ln dash" d="M8 328H352"/>
+            <text class="b facc" x="10" y="320">power loss</text>
+
+            <rect class="bx l2" x="242" y="346" width="108" height="34" rx="6"/><text class="sm" x="296" y="367" text-anchor="middle">kernel writeback</text>
+            <path class="ln" d="M180 363H242" marker-end="url(#ar)"/>
+            <text class="sm" x="190" y="356">later</text>
+
+            <text class="sm" x="8" y="408">A power loss between “reported stored” and</text>
+            <text class="sm" x="8" y="424">writeback can leave the file missing or short.</text>
+            <text class="sm" x="8" y="448">For a cache that costs a recompute, not wrong</text>
+            <text class="sm" x="8" y="464">answers, as long as the short file is detected.</text>
+          </svg>
+        </div>
+        <figcaption>The words <code>fsync</code>, <code>fdatasync</code> and <code>O_SYNC</code> do not occur under <code>lmcache/v1/distributed/</code> or <code>csrc/storage_backends/</code>. Elsewhere in <code>lmcache/</code> only the trace recorder, the memory orchestrator's startup marker and the coordinator's persistence call <code>fsync</code>. <span class="src">mp_observability/trace/recorder.py:167, memory_orchestrator/server.py:246, mp_coordinator/persistence/store.py:100</span></figcaption>
+      </figure>
+      <div class="cards">
+        <div class="card"><span class="tag">fs · fs_native</span><h3>Short files are caught</h3><p>A load checks that it read the expected number of bytes; a short file fails the load instead of returning bad KV.</p><p><span class="src">fs_l2_adapter.py:800, csrc/storage_backends/fs/connector.cpp:179</span></p></div>
+        <div class="card"><span class="tag">nixl_store</span><h3>Gone after a restart</h3><p>Its key-to-slot map lives only in memory, so its contents cannot be found again after a restart.</p><p><span class="src">nixl_store_l2_adapter.py:521</span></p></div>
+        <div class="card"><span class="tag">s3</span><h3>One PUT</h3><p>Atomicity rests on S3's PUT semantics.</p><p><span class="src">s3_l2_adapter.py:1024</span></p></div>
+      </div>
+      <div class="callout warn"><b>Not confirmed</b>
+        <p>Read from code, not run. The <code>nixl_store</code> restart loss is inferred from the in-memory map; no recovery path was searched for. Whether <code>s3</code> checks object size on load was not read.</p>
+      </div>
+    </section>
+
+    <section class="sec" id="l2-storage-tenant"><h2>Tenants are separated by name, unless you add aesgcm</h2>
+      <p><code>cache_salt</code> is in the key, in every object name, and quotas are per salt. Without a serde, that is the only separation in L2: payloads are plaintext, and both file backends create files with mode 0644. <span class="src">fs_l2_adapter.py:678, csrc/storage_backends/fs/connector.cpp:216</span></p>
+      <p>The <code>aesgcm</code> serde adds encryption at rest, in L2 only; L1 and the GPU hold plaintext. A frame copied under another key fails to decrypt instead of loading as that key's KV. The salt still appears in plaintext in object names.</p>
+      <figure class="fig">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 880 270" role="img" aria-label="aesgcm derives one key per cache_salt from a master key with HKDF; each frame is a version byte, a 12-byte IV, the ciphertext and a 16-byte tag; the associated data binds all identity fields">
+            <rect class="bx" x="20" y="20" width="170" height="48" rx="6"/><text class="b" x="34" y="49">master key file</text>
+            <path class="ln" d="M190 44H240" marker-end="url(#ar)"/>
+            <rect class="bx" x="240" y="20" width="200" height="48" rx="6"/><text class="b" x="254" y="42">HKDF</text><text class="sm" x="254" y="59">one key per cache_salt</text>
+            <path class="ln" d="M440 44H490" marker-end="url(#ar)"/>
+            <rect class="bx" x="490" y="20" width="230" height="48" rx="6"/><text class="b" x="504" y="42">AES-128-GCM key</text><text class="sm" x="504" y="59">AES-256 optional</text>
+            <path class="ln" d="M605 68V112" marker-end="url(#ar)"/>
+
+            <text class="sm" x="20" y="104">one frame per object</text>
+            <rect class="bx" x="20" y="112" width="70" height="48" rx="5"/><text class="mono" x="30" y="133">ver</text><text class="sm" x="30" y="150">1 B</text>
+            <rect class="bx" x="90" y="112" width="120" height="48" rx="5"/><text class="mono" x="102" y="133">IV</text><text class="sm" x="102" y="150">12 B, random</text>
+            <rect class="bx l2" x="210" y="112" width="520" height="48" rx="5"/><text class="b" x="226" y="133">ciphertext</text><text class="sm" x="226" y="150">same length as the KV bytes</text>
+            <rect class="bx" x="730" y="112" width="130" height="48" rx="5"/><text class="mono" x="742" y="133">tag</text><text class="sm" x="742" y="150">16 B</text>
+
+            <rect class="bx" x="210" y="196" width="650" height="44" rx="6" stroke-dasharray="5 4"/>
+            <text class="b" x="224" y="216">associated data (not stored)</text>
+            <text class="sm" x="224" y="233">hash · model · rank · group · salt · tags</text>
+            <path class="ln" d="M795 196V160" marker-end="url(#ar)"/>
+            <text class="sm" x="20" y="262">29 bytes of overhead per object. A wrong key, a tampered frame, or a frame moved to another ObjectKey all fail the tag check.</text>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 380" role="img" aria-label="aesgcm derives one key per cache_salt from a master key with HKDF; each frame is a version byte, a 12-byte IV, the ciphertext and a 16-byte tag; the associated data binds all identity fields">
+            <rect class="bx" x="8" y="8" width="148" height="48" rx="6"/><text class="b" x="20" y="37">master key file</text>
+            <path class="ln" d="M156 32H192" marker-end="url(#ar)"/>
+            <rect class="bx" x="192" y="8" width="160" height="48" rx="6"/><text class="b" x="204" y="30">HKDF</text><text class="sm" x="204" y="47">one key per cache_salt</text>
+            <path class="ln" d="M272 56V84" marker-end="url(#ar)"/>
+            <rect class="bx" x="192" y="84" width="160" height="48" rx="6"/><text class="b" x="204" y="106">AES-128-GCM key</text><text class="sm" x="204" y="123">AES-256 optional</text>
+            <path class="ln" d="M272 132V170" marker-end="url(#ar)"/>
+
+            <text class="sm" x="8" y="162">one frame per object</text>
+            <rect class="bx" x="8" y="170" width="40" height="58" rx="5"/><text class="mono" x="16" y="192">ver</text><text class="sm" x="16" y="210">1 B</text>
+            <rect class="bx" x="48" y="170" width="84" height="58" rx="5"/><text class="mono" x="56" y="192">IV</text><text class="sm" x="56" y="210">12 B,</text><text class="sm" x="56" y="224">random</text>
+            <rect class="bx l2" x="132" y="170" width="172" height="58" rx="5"/><text class="b" x="142" y="190">ciphertext</text><text class="sm" x="142" y="207">same length as</text><text class="sm" x="142" y="222">the KV bytes</text>
+            <rect class="bx" x="304" y="170" width="48" height="58" rx="5"/><text class="mono" x="312" y="192">tag</text><text class="sm" x="312" y="210">16 B</text>
+
+            <rect class="bx" x="8" y="258" width="344" height="48" rx="6" stroke-dasharray="5 4"/>
+            <text class="b" x="20" y="278">associated data (not stored)</text>
+            <text class="sm" x="20" y="296">hash · model · rank · group · salt · tags</text>
+            <path class="ln" d="M328 258V228" marker-end="url(#ar)"/>
+            <text class="sm" x="8" y="334">29 bytes of overhead per object. A wrong key,</text>
+            <text class="sm" x="8" y="352">a tampered frame, or a frame moved to another</text>
+            <text class="sm" x="8" y="370">ObjectKey all fail the tag check.</text>
+          </svg>
+        </div>
+        <figcaption>Frame layout and key derivation. <span class="src">distributed/serde/aesgcm.py:32 (frame), :39 (overhead), :66 (associated data), :117 (key per salt), :118 (IV), :198 (hkdf default), :199 (AES-128 default)</span></figcaption>
+      </figure>
+    </section>
+
+    <section class="sec" id="l2-storage-others"><h2>Others decide when to write differently</h2>
+      <div class="tbl"><table>
+        <tr><th>System</th><th>Writes when</th><th>Unit</th><th>Byte path</th></tr>
+        <tr><td>LMCache MP</td><td>After every L1 write, to every adapter (<code>default</code> policy)</td><td>256-token chunk per rank</td><td>Per adapter, above</td></tr>
+        <tr><td>vLLM KV offloading</td><td>On compute (<code>StoreTrigger.ON_COMPUTE</code>); once in the CPU tier, cascaded to every writable secondary tier unless its backpressure detector says skip <span class="src">vllm/v1/kv_offload/base.py:149, vllm/v1/kv_offload/tiering/manager.py:883</span></td><td>One block by default <span class="src">vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py:148</span></td><td>File per chunk, temp then <code>os.replace</code>; <code>O_DIRECT</code> if a probe succeeds <span class="src">vllm/v1/kv_offload/tiering/fs/io.py:90</span></td></tr>
+        <tr><td>SGLang HiCache <b>(not rechecked)</b></td><td><code>write_through</code> by default; <code>write_back</code> on eviction; <code>write_through_selective</code> at the second hit</td><td>Page</td><td>File per page, NIXL, 3FS and others</td></tr>
+      </table></div>
+      <div class="callout warn"><b>Not confirmed</b>
+        <p>The SGLang row comes from the earlier research and was not rechecked against current SGLang (no checkout).</p>
+      </div>
+      <p>vLLM has one control LMCache lacks: a backpressure detector can drop secondary-tier stores when the tier falls behind. SGLang's selective mode is the simplest reuse filter of the three.</p>
+      <div class="cards">
+        <div class="card"><span class="tag">paper</span><h3>Gandalf: write only what pays</h3><p>Hybrid models on Claude Code traces generate 81 to 240 TB of KV a day, wearing out an SSD in 0.2 to 0.4 years against a five-year warranty. It writes a chunk to SSD only when the saved recompute beats the wear, and keeps read-once linear-attention states in DRAM. Its storage trace came from vLLM with LMCache <code>raw_block</code>.</p></div>
+        <div class="card"><span class="tag">paper</span><h3>MFlashKV: write all, read cheaply</h3><p>Writes every 16-token block to SSD and makes reads cheap with GPU-driven, batched 4 KiB NVMe reads. It needs a retrained sparse-attention model.</p></div>
+        <div class="card"><span class="tag">scope</span><h3>Wear is a local-SSD cost</h3><p>It applies to local SSDs, not in the same way to <code>s3</code>, <code>resp</code> or <code>valkey</code>.</p></div>
+      </div>
+      <div class="callout warn"><b>Not confirmed</b>
+        <p>The Gandalf and MFlashKV numbers come from the earlier research notes on the papers; the papers were not re-read.</p>
+      </div>
+    </section>
+
+  </div></div>
+
+<footer class="band"><div class="wrap"><p>Written from the source of LMCache (<code>dev</code>, <code>0eb1f77</code>) and vLLM (<code>main</code>, <code>0e2881a</code>). Notes marked “Not confirmed” were read from code but not run.</p></div></footer>
+</main>
+</div>
+<div id="scrim"></div>
+<script src="../assets/nav.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

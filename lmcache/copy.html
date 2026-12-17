@@ -1,0 +1,868 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The copy: GPU pages to L1 chunks · LMCache explained</title>
+<meta name="description" content="How the server gathers a request&#x27;s scattered vLLM pages into one L1 object per chunk on store, and scatters it back on retrieve: layouts, address arithmetic, kernels, streams and staging.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="has-sb" data-guide="lmcache">
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk-a" d="M0 0L10 5L0 10z"/></marker>
+</defs></svg>
+<header id="top"></header>
+<div class="shell">
+<aside id="sb" aria-label="Guide pages"></aside>
+<main id="main">
+<div class="ch-hero band"><div class="wrap">
+    <div>
+      <div class="kicker">Chapter 5</div>
+      <h1>The copy: GPU pages to L1 chunks</h1>
+      <p class="lede">vLLM keeps a request's KV cache in pages of a few tokens, scattered across GPU memory. On STORE the LMCache server gathers the pages of each 256-token chunk into one contiguous object in L1; on RETRIEVE it scatters the object back. The one idea to keep: the worker sends only block ids and an event, and the server does the whole copy on its own stream.</p>
+      <nav class="onpage" aria-label="On this page"></nav>
+    </div>
+    <figure class="scene" id="copy-hero" aria-label="Gather on store, scatter on retrieve" data-pace="3800">
+      <div class="stage">
+        <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="Sixteen scattered vLLM pages of one chunk are gathered into one L1 object on store and scattered back on retrieve">
+          <rect class="bx gpu" data-hi="2" x="10" y="14" width="300" height="404" rx="10"/>
+          <text class="b" x="24" y="38">vLLM worker · GPU</text>
+          <text class="sm" x="24" y="56">KV pages of 16 tokens, by block id</text>
+          <g class="fmute">
+            <rect x="22" y="70" width="30" height="22" rx="3"/><rect x="226" y="70" width="30" height="22" rx="3"/>
+            <rect x="56" y="98" width="30" height="22" rx="3"/><rect x="90" y="98" width="30" height="22" rx="3"/><rect x="124" y="98" width="30" height="22" rx="3"/><rect x="192" y="98" width="30" height="22" rx="3"/><rect x="226" y="98" width="30" height="22" rx="3"/><rect x="260" y="98" width="30" height="22" rx="3"/>
+            <rect x="22" y="126" width="30" height="22" rx="3"/><rect x="56" y="126" width="30" height="22" rx="3"/><rect x="90" y="126" width="30" height="22" rx="3"/><rect x="124" y="126" width="30" height="22" rx="3"/><rect x="158" y="126" width="30" height="22" rx="3"/><rect x="192" y="126" width="30" height="22" rx="3"/>
+            <rect x="22" y="154" width="30" height="22" rx="3"/><rect x="56" y="154" width="30" height="22" rx="3"/><rect x="90" y="154" width="30" height="22" rx="3"/><rect x="124" y="154" width="30" height="22" rx="3"/><rect x="192" y="154" width="30" height="22" rx="3"/><rect x="226" y="154" width="30" height="22" rx="3"/>
+            <rect x="56" y="182" width="30" height="22" rx="3"/><rect x="124" y="182" width="30" height="22" rx="3"/><rect x="158" y="182" width="30" height="22" rx="3"/><rect x="192" y="182" width="30" height="22" rx="3"/><rect x="226" y="182" width="30" height="22" rx="3"/><rect x="260" y="182" width="30" height="22" rx="3"/>
+            <rect x="22" y="210" width="30" height="22" rx="3"/><rect x="56" y="210" width="30" height="22" rx="3"/><rect x="90" y="210" width="30" height="22" rx="3"/><rect x="158" y="210" width="30" height="22" rx="3"/><rect x="226" y="210" width="30" height="22" rx="3"/><rect x="260" y="210" width="30" height="22" rx="3"/>
+          </g>
+          <g data-hi="4,7">
+            <rect class="bx gpu" data-hi="4,7" x="90" y="70" width="30" height="22" rx="3"/><text class="mono" x="105" y="85" text-anchor="middle">2</text>
+            <rect class="bx gpu" data-hi="4,7" x="124" y="70" width="30" height="22" rx="3"/><text class="mono" x="139" y="85" text-anchor="middle">3</text>
+            <rect class="bx gpu" data-hi="4,7" x="56" y="70" width="30" height="22" rx="3"/><text class="mono" x="71" y="85" text-anchor="middle">1</text>
+            <rect class="bx gpu" data-hi="4,7" x="158" y="70" width="30" height="22" rx="3"/><text class="mono" x="173" y="85" text-anchor="middle">4</text>
+            <rect class="bx gpu" data-hi="4,7" x="192" y="70" width="30" height="22" rx="3"/><text class="mono" x="207" y="85" text-anchor="middle">5</text>
+            <rect class="bx gpu" data-hi="4,7" x="260" y="70" width="30" height="22" rx="3"/><text class="mono" x="275" y="85" text-anchor="middle">7</text>
+            <rect class="bx gpu" data-hi="4,7" x="22" y="98" width="30" height="22" rx="3"/><text class="mono" x="37" y="113" text-anchor="middle">8</text>
+            <rect class="bx gpu" data-hi="4,7" x="158" y="98" width="30" height="22" rx="3"/><text class="mono" x="173" y="113" text-anchor="middle">12</text>
+            <rect class="bx gpu" data-hi="4,7" x="226" y="126" width="30" height="22" rx="3"/><text class="mono" x="241" y="141" text-anchor="middle">22</text>
+            <rect class="bx gpu" data-hi="4,7" x="260" y="126" width="30" height="22" rx="3"/><text class="mono" x="275" y="141" text-anchor="middle">23</text>
+            <rect class="bx gpu" data-hi="4,7" x="158" y="154" width="30" height="22" rx="3"/><text class="mono" x="173" y="169" text-anchor="middle">28</text>
+            <rect class="bx gpu" data-hi="4,7" x="260" y="154" width="30" height="22" rx="3"/><text class="mono" x="275" y="169" text-anchor="middle">31</text>
+            <rect class="bx gpu" data-hi="4,7" x="22" y="182" width="30" height="22" rx="3"/><text class="mono" x="37" y="197" text-anchor="middle">32</text>
+            <rect class="bx gpu" data-hi="4,7" x="90" y="182" width="30" height="22" rx="3"/><text class="mono" x="105" y="197" text-anchor="middle">34</text>
+            <rect class="bx gpu" data-hi="4,7" x="124" y="210" width="30" height="22" rx="3"/><text class="mono" x="139" y="225" text-anchor="middle">43</text>
+            <rect class="bx gpu" data-hi="4,7" x="192" y="210" width="30" height="22" rx="3"/><text class="mono" x="207" y="225" text-anchor="middle">45</text>
+          </g>
+          <text class="sm" x="24" y="260">block_table of chunk 0 (example)</text>
+          <text class="mono" x="24" y="280">7 12 3 22 28 5 43 1</text>
+          <text class="mono" x="24" y="298">34 8 31 2 45 23 4 32</text>
+          <rect class="bx gpu" x="24" y="318" width="22" height="16" rx="3"/><text class="sm" x="54" y="331">this request's pages</text>
+          <rect class="fmute" x="24" y="342" width="22" height="16" rx="3"/><text class="sm" x="54" y="355">other requests' pages</text>
+          <text class="sm" x="24" y="392" data-show="2">the forward pass may still be</text>
+          <text class="sm" x="24" y="408" data-show="2">writing these pages</text>
+          <text class="b" x="24" y="392" data-show="7">RETRIEVE: object → pages</text>
+          <text class="sm" x="24" y="408" data-show="7">into the blocks vLLM allocated</text>
+
+          <rect class="grp" x="330" y="14" width="300" height="236" rx="10"/>
+          <text class="b" x="344" y="38">LMCache server</text>
+          <rect class="bx" data-hi="1" x="344" y="50" width="272" height="46" rx="7"/>
+          <text class="b" x="356" y="70">STORE handler</text><text class="sm" x="356" y="88">block ids + event handle, no KV</text>
+          <rect class="bx" data-hi="2,4,7" x="344" y="108" width="272" height="64" rx="7"/>
+          <text class="b" x="356" y="128">copy stream</text><text class="sm" x="356" y="146">one per registered worker</text>
+          <text class="sm" x="356" y="164" data-show="2">waits until vLLM's event fires</text>
+          <text class="sm" x="356" y="164" data-show="4-5">gather, every layer per launch</text>
+          <text class="sm" x="356" y="164" data-show="7">scatter, the same copy H2D</text>
+          <rect class="bx" data-hi="6" x="344" y="184" width="272" height="54" rx="7"/>
+          <text class="b" x="356" y="204">finish_write + done event</text><text class="sm" x="356" y="222">stream callback, then reply</text>
+
+          <rect class="bx l1" data-hi="3,5" x="330" y="262" width="300" height="156" rx="10"/>
+          <text class="b" x="344" y="284">L1 · pinned host DRAM</text>
+          <text class="sm" x="344" y="302" data-show="3-5">staging object, write-locked</text>
+          <text class="sm" x="344" y="302" data-show="6-">admitted, readable</text>
+          <g data-show="3-4">
+            <rect class="ln soft" x="344" y="312" width="15" height="36" rx="2"/><rect class="ln soft" x="361" y="312" width="15" height="36" rx="2"/><rect class="ln soft" x="378" y="312" width="15" height="36" rx="2"/><rect class="ln soft" x="395" y="312" width="15" height="36" rx="2"/>
+            <rect class="ln soft" x="412" y="312" width="15" height="36" rx="2"/><rect class="ln soft" x="429" y="312" width="15" height="36" rx="2"/><rect class="ln soft" x="446" y="312" width="15" height="36" rx="2"/><rect class="ln soft" x="463" y="312" width="15" height="36" rx="2"/>
+            <rect class="ln soft" x="480" y="312" width="15" height="36" rx="2"/><rect class="ln soft" x="497" y="312" width="15" height="36" rx="2"/><rect class="ln soft" x="514" y="312" width="15" height="36" rx="2"/><rect class="ln soft" x="531" y="312" width="15" height="36" rx="2"/>
+            <rect class="ln soft" x="548" y="312" width="15" height="36" rx="2"/><rect class="ln soft" x="565" y="312" width="15" height="36" rx="2"/><rect class="ln soft" x="582" y="312" width="15" height="36" rx="2"/><rect class="ln soft" x="599" y="312" width="15" height="36" rx="2"/>
+          </g>
+          <g class="fl1" data-show="5-">
+            <rect x="344" y="312" width="15" height="36" rx="2"/><rect x="361" y="312" width="15" height="36" rx="2"/><rect x="378" y="312" width="15" height="36" rx="2"/><rect x="395" y="312" width="15" height="36" rx="2"/>
+            <rect x="412" y="312" width="15" height="36" rx="2"/><rect x="429" y="312" width="15" height="36" rx="2"/><rect x="446" y="312" width="15" height="36" rx="2"/><rect x="463" y="312" width="15" height="36" rx="2"/>
+            <rect x="480" y="312" width="15" height="36" rx="2"/><rect x="497" y="312" width="15" height="36" rx="2"/><rect x="514" y="312" width="15" height="36" rx="2"/><rect x="531" y="312" width="15" height="36" rx="2"/>
+            <rect x="548" y="312" width="15" height="36" rx="2"/><rect x="565" y="312" width="15" height="36" rx="2"/><rect x="582" y="312" width="15" height="36" rx="2"/><rect x="599" y="312" width="15" height="36" rx="2"/>
+          </g>
+          <text class="sm" x="344" y="368">1 object = 256 tokens = 16 pages</text>
+          <text class="mono" x="344" y="388">[plane, layer, token, D]</text>
+          <text class="sm" x="344" y="406">page i of the table → tokens 16i…16i+15</text>
+
+          <path id="copy-h-req" class="ln" data-hi="1" d="M296 73H344" marker-end="url(#ar)"/>
+          <path id="copy-h-ev" class="ln dash" data-hi="2" d="M296 140H344" marker-end="url(#ar)"/>
+          <path id="copy-h-done" class="ln" data-hi="6" d="M344 211H296" marker-end="url(#ar)"/>
+          <path id="copy-h-admit" class="ln" data-hi="6" d="M480 238V262" marker-end="url(#ar)"/>
+          <path id="copy-h-g0" fill="none" stroke="none" d="M275 81C320 120 330 290 352 330"/>
+          <path id="copy-h-g1" fill="none" stroke="none" d="M173 109C260 200 330 320 369 330"/>
+          <path id="copy-h-g2" fill="none" stroke="none" d="M139 81C240 150 340 330 386 330"/>
+          <path id="copy-h-g3" fill="none" stroke="none" d="M241 141C330 250 540 300 590 330"/>
+          <path id="copy-h-g4" fill="none" stroke="none" d="M37 197C150 330 520 340 607 330"/>
+          <circle class="tok" r="8" data-path="copy-h-req" data-step="1" data-dur="900"/>
+          <circle class="tok" r="7" data-path="copy-h-ev" data-step="2" data-dur="900"/>
+          <circle class="tok" r="6" data-path="copy-h-g0" data-step="4"/>
+          <circle class="tok" r="6" data-path="copy-h-g1" data-step="4" data-delay="200"/>
+          <circle class="tok" r="6" data-path="copy-h-g2" data-step="4" data-delay="400"/>
+          <circle class="tok" r="6" data-path="copy-h-g3" data-step="4" data-delay="600"/>
+          <circle class="tok" r="6" data-path="copy-h-g4" data-step="4" data-delay="800"/>
+          <circle class="tok l1" r="7" data-path="copy-h-done" data-step="6" data-dur="900"/>
+          <circle class="tok l1" r="7" data-path="copy-h-admit" data-step="6" data-delay="900" data-dur="600"/>
+          <circle class="tok l1" r="6" data-path="copy-h-g0" data-step="7" data-rev/>
+          <circle class="tok l1" r="6" data-path="copy-h-g1" data-step="7" data-rev data-delay="200"/>
+          <circle class="tok l1" r="6" data-path="copy-h-g2" data-step="7" data-rev data-delay="400"/>
+          <circle class="tok l1" r="6" data-path="copy-h-g3" data-step="7" data-rev data-delay="600"/>
+          <circle class="tok l1" r="6" data-path="copy-h-g4" data-step="7" data-rev data-delay="800"/>
+        </svg>
+          <svg class="ph" viewBox="0 0 360 662" role="img" aria-label="Sixteen scattered vLLM pages of one chunk are gathered into one L1 object on store and scattered back on retrieve">
+          <rect class="bx gpu" data-hi="2" x="6" y="6" width="348" height="296" rx="10"/>
+          <text class="b" x="20" y="26">vLLM worker · GPU</text>
+          <text class="sm" x="20" y="42">KV pages of 16 tokens, by block id</text>
+          <g class="fmute"><rect x="46" y="52" width="30" height="20" rx="3"/><rect x="250" y="52" width="30" height="20" rx="3"/><rect x="80" y="78" width="30" height="20" rx="3"/><rect x="114" y="78" width="30" height="20" rx="3"/><rect x="148" y="78" width="30" height="20" rx="3"/><rect x="216" y="78" width="30" height="20" rx="3"/><rect x="250" y="78" width="30" height="20" rx="3"/><rect x="284" y="78" width="30" height="20" rx="3"/><rect x="46" y="104" width="30" height="20" rx="3"/><rect x="80" y="104" width="30" height="20" rx="3"/><rect x="114" y="104" width="30" height="20" rx="3"/><rect x="148" y="104" width="30" height="20" rx="3"/><rect x="182" y="104" width="30" height="20" rx="3"/><rect x="216" y="104" width="30" height="20" rx="3"/><rect x="46" y="130" width="30" height="20" rx="3"/><rect x="80" y="130" width="30" height="20" rx="3"/><rect x="114" y="130" width="30" height="20" rx="3"/><rect x="148" y="130" width="30" height="20" rx="3"/><rect x="216" y="130" width="30" height="20" rx="3"/><rect x="250" y="130" width="30" height="20" rx="3"/><rect x="80" y="156" width="30" height="20" rx="3"/><rect x="148" y="156" width="30" height="20" rx="3"/><rect x="182" y="156" width="30" height="20" rx="3"/><rect x="216" y="156" width="30" height="20" rx="3"/><rect x="250" y="156" width="30" height="20" rx="3"/><rect x="284" y="156" width="30" height="20" rx="3"/><rect x="46" y="182" width="30" height="20" rx="3"/><rect x="80" y="182" width="30" height="20" rx="3"/><rect x="114" y="182" width="30" height="20" rx="3"/><rect x="182" y="182" width="30" height="20" rx="3"/><rect x="250" y="182" width="30" height="20" rx="3"/><rect x="284" y="182" width="30" height="20" rx="3"/></g>
+          <g data-hi="4,7"><rect class="bx gpu" data-hi="4,7" x="114" y="52" width="30" height="20" rx="3"/><text class="mono" x="129" y="66" text-anchor="middle">2</text><rect class="bx gpu" data-hi="4,7" x="148" y="52" width="30" height="20" rx="3"/><text class="mono" x="163" y="66" text-anchor="middle">3</text><rect class="bx gpu" data-hi="4,7" x="80" y="52" width="30" height="20" rx="3"/><text class="mono" x="95" y="66" text-anchor="middle">1</text><rect class="bx gpu" data-hi="4,7" x="182" y="52" width="30" height="20" rx="3"/><text class="mono" x="197" y="66" text-anchor="middle">4</text><rect class="bx gpu" data-hi="4,7" x="216" y="52" width="30" height="20" rx="3"/><text class="mono" x="231" y="66" text-anchor="middle">5</text><rect class="bx gpu" data-hi="4,7" x="284" y="52" width="30" height="20" rx="3"/><text class="mono" x="299" y="66" text-anchor="middle">7</text><rect class="bx gpu" data-hi="4,7" x="46" y="78" width="30" height="20" rx="3"/><text class="mono" x="61" y="92" text-anchor="middle">8</text><rect class="bx gpu" data-hi="4,7" x="182" y="78" width="30" height="20" rx="3"/><text class="mono" x="197" y="92" text-anchor="middle">12</text><rect class="bx gpu" data-hi="4,7" x="250" y="104" width="30" height="20" rx="3"/><text class="mono" x="265" y="118" text-anchor="middle">22</text><rect class="bx gpu" data-hi="4,7" x="284" y="104" width="30" height="20" rx="3"/><text class="mono" x="299" y="118" text-anchor="middle">23</text><rect class="bx gpu" data-hi="4,7" x="182" y="130" width="30" height="20" rx="3"/><text class="mono" x="197" y="144" text-anchor="middle">28</text><rect class="bx gpu" data-hi="4,7" x="284" y="130" width="30" height="20" rx="3"/><text class="mono" x="299" y="144" text-anchor="middle">31</text><rect class="bx gpu" data-hi="4,7" x="46" y="156" width="30" height="20" rx="3"/><text class="mono" x="61" y="170" text-anchor="middle">32</text><rect class="bx gpu" data-hi="4,7" x="114" y="156" width="30" height="20" rx="3"/><text class="mono" x="129" y="170" text-anchor="middle">34</text><rect class="bx gpu" data-hi="4,7" x="148" y="182" width="30" height="20" rx="3"/><text class="mono" x="163" y="196" text-anchor="middle">43</text><rect class="bx gpu" data-hi="4,7" x="216" y="182" width="30" height="20" rx="3"/><text class="mono" x="231" y="196" text-anchor="middle">45</text></g>
+          <text class="sm" x="20" y="222">block_table of chunk 0 (example)</text>
+          <text class="mono" x="20" y="240">7 12 3 22 28 5 43 1</text>
+          <text class="mono" x="20" y="256">34 8 31 2 45 23 4 32</text>
+          <rect class="bx gpu" x="200" y="230" width="18" height="12" rx="3"/><text class="sm" x="224" y="240">this request</text>
+          <rect class="fmute" x="200" y="246" width="18" height="12" rx="3"/><text class="sm" x="224" y="256">other requests</text>
+          <text class="sm" x="20" y="278" data-show="2">the forward pass may still be writing these pages</text>
+          <text class="b" x="20" y="278" data-show="7">RETRIEVE: object → pages</text>
+          <text class="sm" x="20" y="294" data-show="7">into the blocks vLLM allocated</text>
+          <rect class="grp" x="56" y="314" width="296" height="200" rx="10"/>
+          <text class="b" x="68" y="334">LMCache server</text>
+          <rect class="bx" data-hi="1" x="68" y="342" width="272" height="42" rx="7"/>
+          <text class="b" x="80" y="359">STORE handler</text><text class="sm" x="80" y="376">block ids + event handle, no KV</text>
+          <rect class="bx" data-hi="2,4,7" x="68" y="394" width="272" height="58" rx="7"/>
+          <text class="b" x="80" y="411">copy stream</text><text class="sm" x="80" y="427">one per registered worker</text>
+          <text class="sm" x="80" y="444" data-show="2">waits until vLLM's event fires</text>
+          <text class="sm" x="80" y="444" data-show="4-5">gather, every layer per launch</text>
+          <text class="sm" x="80" y="444" data-show="7">scatter, the same copy H2D</text>
+          <rect class="bx" data-hi="6" x="68" y="462" width="272" height="42" rx="7"/>
+          <text class="b" x="80" y="479">finish_write + done event</text><text class="sm" x="80" y="496">stream callback, then reply</text>
+          <rect class="bx l1" data-hi="3,5" x="6" y="528" width="348" height="128" rx="10"/>
+          <text class="b" x="20" y="548">L1 · pinned host DRAM</text>
+          <text class="sm" x="20" y="564" data-show="3-5">staging object, write-locked</text>
+          <text class="sm" x="20" y="564" data-show="6-">admitted, readable</text>
+          <g data-show="3-4"><rect class="ln soft" x="20" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="40" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="60" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="80" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="100" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="120" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="140" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="160" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="180" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="200" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="220" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="240" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="260" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="280" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="300" y="574" width="18" height="32" rx="2"/><rect class="ln soft" x="320" y="574" width="18" height="32" rx="2"/></g>
+          <g class="fl1" data-show="5-"><rect x="20" y="574" width="18" height="32" rx="2"/><rect x="40" y="574" width="18" height="32" rx="2"/><rect x="60" y="574" width="18" height="32" rx="2"/><rect x="80" y="574" width="18" height="32" rx="2"/><rect x="100" y="574" width="18" height="32" rx="2"/><rect x="120" y="574" width="18" height="32" rx="2"/><rect x="140" y="574" width="18" height="32" rx="2"/><rect x="160" y="574" width="18" height="32" rx="2"/><rect x="180" y="574" width="18" height="32" rx="2"/><rect x="200" y="574" width="18" height="32" rx="2"/><rect x="220" y="574" width="18" height="32" rx="2"/><rect x="240" y="574" width="18" height="32" rx="2"/><rect x="260" y="574" width="18" height="32" rx="2"/><rect x="280" y="574" width="18" height="32" rx="2"/><rect x="300" y="574" width="18" height="32" rx="2"/><rect x="320" y="574" width="18" height="32" rx="2"/></g>
+          <text class="sm" x="20" y="626">1 object = 256 tokens = 16 pages</text>
+          <text class="mono" x="20" y="644">[plane, layer, token, D]</text>
+          <path id="copy-h-req-m" class="ln" data-hi="1" d="M46 302V363H68" marker-end="url(#ar)"/>
+          <path id="copy-h-ev-m" class="ln dash" data-hi="2" d="M34 302V423H68" marker-end="url(#ar)"/>
+          <path id="copy-h-done-m" class="ln" data-hi="6" d="M68 483H22V302" marker-end="url(#ar)"/>
+          <path id="copy-h-admit-m" class="ln" data-hi="6" d="M204 504V528" marker-end="url(#ar)"/>
+          <path id="copy-h-g0-m" fill="none" stroke="none" d="M299 62C300 300 40 420 29 590"/>
+          <path id="copy-h-g1-m" fill="none" stroke="none" d="M197 88C190 320 50 420 49 590"/>
+          <path id="copy-h-g2-m" fill="none" stroke="none" d="M163 62C160 300 70 420 69 590"/>
+          <path id="copy-h-g3-m" fill="none" stroke="none" d="M265 114C270 330 310 420 309 590"/>
+          <path id="copy-h-g4-m" fill="none" stroke="none" d="M61 166C70 400 320 420 329 590"/>
+          <circle class="tok" r="8" data-path="copy-h-req-m" data-step="1" data-dur="900"/>
+          <circle class="tok" r="7" data-path="copy-h-ev-m" data-step="2" data-dur="900"/>
+          <circle class="tok" r="6" data-path="copy-h-g0-m" data-step="4"/>
+          <circle class="tok" r="6" data-path="copy-h-g1-m" data-step="4" data-delay="200"/>
+          <circle class="tok" r="6" data-path="copy-h-g2-m" data-step="4" data-delay="400"/>
+          <circle class="tok" r="6" data-path="copy-h-g3-m" data-step="4" data-delay="600"/>
+          <circle class="tok" r="6" data-path="copy-h-g4-m" data-step="4" data-delay="800"/>
+          <circle class="tok l1" r="7" data-path="copy-h-done-m" data-step="6" data-dur="900"/>
+          <circle class="tok l1" r="7" data-path="copy-h-admit-m" data-step="6" data-delay="900" data-dur="600"/>
+          <circle class="tok l1" r="6" data-path="copy-h-g0-m" data-step="7" data-rev/>
+          <circle class="tok l1" r="6" data-path="copy-h-g1-m" data-step="7" data-rev data-delay="200"/>
+          <circle class="tok l1" r="6" data-path="copy-h-g2-m" data-step="7" data-rev data-delay="400"/>
+          <circle class="tok l1" r="6" data-path="copy-h-g3-m" data-step="7" data-rev data-delay="600"/>
+          <circle class="tok l1" r="6" data-path="copy-h-g4-m" data-step="7" data-rev data-delay="800"/>
+          </svg>
+      </div>
+      <ol class="caps">
+        <li>The worker sends STORE: the block ids of the chunk's 16 pages (16 tokens each) and an event handle. No KV byte travels in the request.</li>
+        <li>The server's copy stream waits on vLLM's event, so it reads the pages only after the forward pass that wrote them has run.</li>
+        <li><code>reserve_write</code> gives an empty L1 object for the chunk, write-locked and invisible to readers (<a href="l1.html">Chapter 6</a>).</li>
+        <li>One gather reads the chunk's pages in block-table order, every layer at once: page <i>i</i> of the table fills tokens 16<i>i</i> to 16<i>i</i>+15 of the object.</li>
+        <li>The bytes land in pinned host memory: straight from the pages (direct copy) or through a GPU staging slot and a device-to-host copy.</li>
+        <li>A callback queued behind the copy runs <code>finish_write</code>; the server records its done event and replies with the handle. vLLM keeps the pages until that event has fired.</li>
+        <li>RETRIEVE is the same copy reversed: the server scatters each object into the pages vLLM allocated for the hit, under the lookup's read locks, then releases them.</li>
+      </ol>
+    </figure>
+  </div></div>
+
+  <div class="band"><div class="wrap">
+
+    <section class="sec" id="copy-scope">
+      <h2>The server copies; the worker only points</h2>
+      <p>This chapter covers the default <code>lmcache_driven</code> transfer mode: the worker sends STORE and RETRIEVE with block ids, and the server copies through its CUDA IPC mapping of vLLM's KV cache. <span class="src">multiprocess/config.py:111</span></p>
+      <p>How the mapping and the events cross processes is <a href="ipc.html">Chapter 4</a>. When vLLM sends a store or a retrieve is <a href="scheduler.html">Chapter 2</a>. What <code>reserve_write</code> and <code>finish_write</code> do inside L1 is <a href="l1.html">Chapter 6</a>.</p>
+      <div class="callout"><b>The other two modes, in one line</b><p><code>engine_driven</code> (PREPARE / COMMIT) lets the worker copy KV to the host itself; <code>auto</code> enables both. Neither is followed here. <span class="src">multiprocess/config.py:111-117</span></p></div>
+      
+      <p>File references are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>, <code>csrc/</code>, <code>docs/</code> (LMCache repo root) or <code>vllm/</code> (vLLM repo).</p>
+    </section>
+
+    <section class="sec" id="copy-gpu">
+      <h2>vLLM hands over one tensor per layer</h2>
+      <p>On vLLM <code>main</code>, all layers share one GPU allocation, and each attention layer gets a 4-D view <code>[blocks, heads, tokens per block, content]</code>. For plain attention the content is K and V of one head, side by side. <span class="src">vllm/v1/worker/utils.py:603-607</span> <span class="src">vllm/v1/kv_cache_interface.py:648-653</span></p>
+      <p>The physical order of those axes is a layout chosen once per model. The fallback preference is <code>LBNHC</code>: layer outermost, then block, then token, then head. LMCache calls it <code>NHD</code>. <span class="src">vllm/v1/kv_cache_layout.py:24-25</span> <span class="src">vllm/v1/attention/backends/utils.py:298</span> <span class="src">lmcache/integration/vllm/utils.py:56-60</span></p>
+
+      <h3>Registration sends handles and geometry, once</h3>
+      <p>At <code>on_kv_cache_ready</code> the worker wraps every layer tensor for IPC and sends one <code>RegisterKvCache</code> request. The server rebuilds the tensors from the handles and detects the layout itself. <span class="src">client/worker_transfer.py:599</span> <span class="src">platform/kv_wrap.py:50</span></p>
+      <table>
+        <tr><th>Field of RegisterKvCacheRequest</th><th>What it carries</th></tr>
+        <tr><td><code>kv_cache</code></td><td>One <code>DeviceIpcWrapper</code> per layer tensor (the memory leg of <a href="ipc.html">Chapter 4</a>)</td></tr>
+        <tr><td><code>model_name</code>, <code>world_size</code>, <code>engine_type</code></td><td>Identity of the cache; part of every ObjectKey</td></tr>
+        <tr><td><code>encoded_layout_hints</code></td><td><code>kv_layout</code>: <code>NHD</code> or <code>HND</code>, from vLLM's resolved layout</td></tr>
+        <tr><td><code>engine_group_infos</code></td><td>Per group: layer indices, tokens per block, sliding window, recurrent state, TP replicas, DCP shards</td></tr>
+        <tr><td><code>chunk_size</code></td><td>Tokens per LMCache chunk the client resolved</td></tr>
+      </table>
+      <p><span class="src">transport/grpc/protos/cache_server/client/lmcache_driven_service.proto:11</span> <span class="src">transport/grpc/protos/common.proto:59</span> <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:2572</span></p>
+      <p>The server turns the tensors into a cache context: per-layer pointers, a shape descriptor and an <code>EngineKVFormat</code> per <em>kernel group</em> (layers one kernel can copy together), plus <em>object groups</em> (kernel groups stored in one object). <span class="src">platform/devices/cuda/cache_context.py:422-469</span> <span class="src">common/kv_layer_groups.py:47-56, :283</span></p>
+
+      <h3>Each layout changes the copy a little</h3>
+      <figure class="fig">
+        <div class="stage">
+        <svg class="dk" viewBox="0 0 900 360" role="img" aria-label="Four KV layouts and the L1 object each one produces">
+          <rect class="grp" x="10" y="10" width="208" height="340" rx="8"/>
+          <rect class="grp" x="232" y="10" width="208" height="340" rx="8"/>
+          <rect class="grp" x="454" y="10" width="208" height="340" rx="8"/>
+          <rect class="grp" x="676" y="10" width="214" height="340" rx="8"/>
+          <text class="b" x="22" y="34">MHA / GQA, vLLM main</text>
+          <text class="b" x="244" y="34">K/V split (5-D)</text>
+          <text class="b" x="466" y="34">MLA</text>
+          <text class="b" x="688" y="34">Hybrid groups</text>
+          <text class="mono" x="22" y="54">[NB, BS, NH, K|V]</text>
+          <text class="mono" x="244" y="54">[2, NB, BS, NH, HS]</text>
+          <text class="mono" x="466" y="54">[NB, BS, 1, latent]</text>
+          <text class="mono" x="688" y="54">one table per group</text>
+
+          <text class="sm" x="22" y="78">one page, per layer</text>
+          <rect class="bx gpu" x="22" y="86" width="184" height="64" rx="4"/>
+          <g class="fgpu"><rect x="30" y="94" width="18" height="20" rx="2"/><rect x="74" y="94" width="18" height="20" rx="2"/><rect x="118" y="94" width="18" height="20" rx="2"/><rect x="162" y="94" width="18" height="20" rx="2"/></g>
+          <g class="fmute"><rect x="50" y="94" width="18" height="20" rx="2"/><rect x="94" y="94" width="18" height="20" rx="2"/><rect x="138" y="94" width="18" height="20" rx="2"/><rect x="182" y="94" width="18" height="20" rx="2"/></g>
+          <text class="sm" x="30" y="132">token row: head·[K|V] ×NH</text>
+
+          <text class="sm" x="244" y="78">two planes, per layer</text>
+          <rect class="bx gpu" x="244" y="86" width="88" height="64" rx="4"/><text class="b" x="282" y="124">K</text>
+          <rect class="bx gpu" x="340" y="86" width="88" height="64" rx="4"/><text class="b" x="378" y="124">V</text>
+
+          <text class="sm" x="466" y="78">one latent per token</text>
+          <rect class="bx gpu" x="466" y="86" width="184" height="64" rx="4"/>
+          <rect class="fgpu" x="474" y="94" width="168" height="20" rx="2"/>
+          <text class="sm" x="474" y="132">no K/V split, one head</text>
+
+          <text class="sm" x="688" y="78">full + window + state</text>
+          <rect class="bx gpu" x="688" y="86" width="56" height="64" rx="4"/><text class="sm" x="694" y="122">full</text>
+          <rect class="bx gpu" x="750" y="86" width="56" height="64" rx="4"/><text class="sm" x="756" y="122">SW</text>
+          <rect class="bx gpu" x="812" y="86" width="64" height="64" rx="4"/><text class="sm" x="818" y="122">Mamba</text>
+
+          <path class="ln" d="M114 156V190" marker-end="url(#ar)"/>
+          <path class="ln" d="M336 156V190" marker-end="url(#ar)"/>
+          <path class="ln" d="M558 156V190" marker-end="url(#ar)"/>
+          <path class="ln" d="M782 156V190" marker-end="url(#ar)"/>
+
+          <rect class="bx l1" x="22" y="198" width="184" height="40" rx="4"/><text class="mono" x="30" y="223">[1, L, T, NH·2HS]</text>
+          <rect class="bx l1" x="244" y="198" width="88" height="40" rx="4"/><text class="mono" x="252" y="223">K: L×T</text>
+          <rect class="bx l1" x="340" y="198" width="88" height="40" rx="4"/><text class="mono" x="348" y="223">V: L×T</text>
+          <rect class="bx l1" x="466" y="198" width="184" height="40" rx="4"/><text class="mono" x="474" y="223">[1, L, T, latent]</text>
+          <rect class="bx l1" x="688" y="198" width="56" height="40" rx="4"/><text class="sm" x="694" y="223">obj A</text>
+          <rect class="bx l1" x="750" y="198" width="56" height="40" rx="4"/><text class="sm" x="756" y="223">obj B</text>
+          <rect class="bx l1" x="812" y="198" width="64" height="40" rx="4"/><text class="sm" x="818" y="223">obj C</text>
+
+          <text class="sm" x="22" y="264">one plane, K|V packed</text>
+          <text class="sm" x="22" y="282">format 13 (12 if HND)</text>
+          <text class="sm" x="22" y="300">direct copy if a page</text>
+          <text class="sm" x="22" y="318">is ≥ 32 KiB per layer</text>
+
+          <text class="sm" x="244" y="264">two planes: all K layers,</text>
+          <text class="sm" x="244" y="282">then all V layers</text>
+          <text class="sm" x="244" y="300">format 1; kernel grid</text>
+          <text class="sm" x="244" y="318">x = 2 planes</text>
+
+          <text class="sm" x="466" y="264">same on every TP rank:</text>
+          <text class="sm" x="466" y="282">only rank 0 stores it,</text>
+          <text class="sm" x="466" y="300">every rank reads the</text>
+          <text class="sm" x="466" y="318">same object</text>
+
+          <text class="sm" x="688" y="264">one object per window</text>
+          <text class="sm" x="688" y="282">SW keeps the last W</text>
+          <text class="sm" x="688" y="300">tokens of each chunk;</text>
+          <text class="sm" x="688" y="318">Mamba: 1 state block</text>
+        </svg>
+          <svg class="ph" viewBox="0 0 360 630" role="img" aria-label="Four KV layouts and the L1 object each one produces">
+          <rect class="grp" x="6" y="6" width="348" height="146" rx="8"/>
+          <text class="b" x="18" y="28">MHA / GQA, vLLM main</text><text class="mono" x="18" y="46">[NB, BS, NH, K|V]</text>
+          <rect class="bx gpu" x="18" y="56" width="148" height="48" rx="4"/>
+          <g class="fgpu"><rect x="26" y="62" width="15" height="14" rx="2"/><rect x="60" y="62" width="15" height="14" rx="2"/><rect x="94" y="62" width="15" height="14" rx="2"/><rect x="128" y="62" width="15" height="14" rx="2"/></g>
+          <g class="fmute"><rect x="43" y="62" width="15" height="14" rx="2"/><rect x="77" y="62" width="15" height="14" rx="2"/><rect x="111" y="62" width="15" height="14" rx="2"/><rect x="145" y="62" width="15" height="14" rx="2"/></g>
+          <text class="sm" x="26" y="96">row: head·[K|V] ×NH</text>
+          <rect class="bx l1" x="194" y="60" width="148" height="40" rx="4"/><text class="mono" x="202" y="85">[1, L, T, NH·2HS]</text>
+          <path class="ln" d="M170 80H190" marker-end="url(#ar)"/>
+          <text class="sm" x="18" y="124">one plane, K|V packed; format 13 (12 if HND)</text><text class="sm" x="18" y="140">direct copy if a page is ≥ 32 KiB per layer</text>
+          <rect class="grp" x="6" y="162" width="348" height="146" rx="8"/>
+          <text class="b" x="18" y="184">K/V split (5-D)</text><text class="mono" x="18" y="202">[2, NB, BS, NH, HS]</text>
+          <rect class="bx gpu" x="18" y="212" width="70" height="48" rx="4"/><text class="b" x="53" y="241" text-anchor="middle">K</text>
+          <rect class="bx gpu" x="96" y="212" width="70" height="48" rx="4"/><text class="b" x="131" y="241" text-anchor="middle">V</text>
+          <rect class="bx l1" x="194" y="216" width="70" height="40" rx="4"/><text class="mono" x="229" y="241" text-anchor="middle">K: L×T</text>
+          <rect class="bx l1" x="272" y="216" width="70" height="40" rx="4"/><text class="mono" x="307" y="241" text-anchor="middle">V: L×T</text>
+          <path class="ln" d="M170 236H190" marker-end="url(#ar)"/>
+          <text class="sm" x="18" y="280">two planes: all K layers, then all V layers</text><text class="sm" x="18" y="296">format 1; kernel grid x = 2 planes</text>
+          <rect class="grp" x="6" y="318" width="348" height="146" rx="8"/>
+          <text class="b" x="18" y="340">MLA</text><text class="mono" x="18" y="358">[NB, BS, 1, latent]</text>
+          <rect class="bx gpu" x="18" y="368" width="148" height="48" rx="4"/>
+          <rect class="fgpu" x="26" y="374" width="132" height="14" rx="2"/>
+          <text class="sm" x="26" y="408">no K/V split, one head</text>
+          <rect class="bx l1" x="194" y="372" width="148" height="40" rx="4"/><text class="mono" x="202" y="397">[1, L, T, latent]</text>
+          <path class="ln" d="M170 392H190" marker-end="url(#ar)"/>
+          <text class="sm" x="18" y="436">same on every TP rank: only rank 0 stores it,</text><text class="sm" x="18" y="452">every rank reads the same object</text>
+          <rect class="grp" x="6" y="474" width="348" height="146" rx="8"/>
+          <text class="b" x="18" y="496">Hybrid groups</text><text class="mono" x="18" y="514">one table per group</text>
+          <rect class="bx gpu" x="18" y="524" width="44" height="48" rx="4"/><text class="sm" x="40.0" y="553" text-anchor="middle">full</text>
+          <rect class="bx gpu" x="66" y="524" width="44" height="48" rx="4"/><text class="sm" x="88.0" y="553" text-anchor="middle">SW</text>
+          <rect class="bx gpu" x="114" y="524" width="52" height="48" rx="4"/><text class="sm" x="140.0" y="553" text-anchor="middle">Mamba</text>
+          <rect class="bx l1" x="194" y="528" width="46" height="40" rx="4"/><text class="sm" x="217.0" y="553" text-anchor="middle">obj A</text>
+          <rect class="bx l1" x="244" y="528" width="46" height="40" rx="4"/><text class="sm" x="267.0" y="553" text-anchor="middle">obj B</text>
+          <rect class="bx l1" x="294" y="528" width="48" height="40" rx="4"/><text class="sm" x="318.0" y="553" text-anchor="middle">obj C</text>
+          <path class="ln" d="M170 548H190" marker-end="url(#ar)"/>
+          <text class="sm" x="18" y="592">one object per window; SW keeps the last W</text><text class="sm" x="18" y="608">tokens of each chunk; Mamba: 1 state block</text>
+          </svg>
+        </div>
+        <figcaption>GPU layout (red) and the L1 object it produces (teal), per family. The object is always <code>[planes, layers, tokens, D]</code>; what changes is the number of planes, D, and how many objects a chunk makes.</figcaption>
+      </figure>
+      <table>
+        <tr><th>Layout</th><th>What changes in the copy</th><th>Where</th></tr>
+        <tr><td>MHA / GQA on vLLM main</td><td>Rank-4 fused tensor: one plane, D = heads × (K+V). NHD gives format 13, HND gives 12.</td><td><span class="src">common/kv_format/detectors/vllm.py:66-86</span></td></tr>
+        <tr><td>5-D K/V split (older vLLM, FlashInfer layouts)</td><td>K and V are planes 0 and 1: the kernel grid's x axis is the plane.</td><td><span class="src">detectors/vllm.py:119-127</span> <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:467</span></td></tr>
+        <tr><td>MLA</td><td>One latent row per token. Replicated on every TP rank, so only the keyed rank stores it.</td><td><span class="src">vllm/v1/kv_cache_interface.py:656-667</span> <span class="src">common/group_view.py:115-135</span></td></tr>
+        <tr><td>Hybrid: several KV cache groups</td><td>Each group has its own block table, so STORE carries one block-id list per kernel group. Groups split into object groups by window and recurrent state (<code>--separate-object-groups</code>, default on).</td><td><span class="src">common/kv_layer_groups.py:670-700</span> <span class="src">multiprocess/config.py:595</span></td></tr>
+        <tr><td>Sliding window narrower than a chunk</td><td>Only the last W tokens' blocks of each chunk are copied; a retrieve reads only the chunks inside the window.</td><td><span class="src">object_group_transfer/planning.py:55-125</span> <span class="src">modules/lmcache_driven_transfer.py:1575</span></td></tr>
+        <tr><td>Mamba / GDN state</td><td>One state block per chunk. A chunk whose blocks are all the null block (id 0 by default) is not stored.</td><td><span class="src">modules/lmcache_driven_transfer.py:116, :1139</span> <span class="src">multiprocess/config.py:465</span></td></tr>
+      </table>
+      <div class="callout warn"><b>Not confirmed</b><p>Which layout a given vLLM run ends up with depends on the attention backend and GPU; for example FlashInfer on compute capability 10 prefers <code>LBHNC</code> (HND). Read from code, not run. The worked numbers on this page assume the <code>NHD</code> fallback. <span class="src">vllm/v1/attention/backends/flashinfer.py:912-917</span></p></div>
+    </section>
+
+    <section class="sec" id="copy-object">
+      <h2>One chunk becomes one object: planes, then layers, then tokens</h2>
+      <p>An L1 object holds one chunk of one object group for one rank. Its shape is <code>[planes, layers, slots, heads × content]</code>, the same order the kernels call 2LTD. <span class="src">platform/devices/cuda/cache_context.py:298-300</span> <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:162-166</span></p>
+      <figure class="scene" id="copy-fmt" aria-label="The layout of one L1 object" data-pace="3600">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 380" role="img" aria-label="An L1 object split into planes, layers, pages of tokens and heads">
+            <text class="b" x="30" y="28">one object · 256 tokens · 32 MiB in the example</text>
+            <rect class="bx l1" data-hi="1" x="30" y="40" width="840" height="40" rx="4"/>
+            <g data-show="3-">
+              <rect class="fl1" data-hi="3" x="34" y="44" width="100" height="32" rx="2"/>
+              <rect class="bx l1" data-hi="3" x="138" y="44" width="100" height="32" rx="2"/>
+              <rect class="fl1" x="242" y="44" width="100" height="32" rx="2"/>
+              <rect class="bx l1" x="346" y="44" width="100" height="32" rx="2"/>
+              <rect class="fl1" x="662" y="44" width="100" height="32" rx="2"/>
+              <rect class="bx l1" x="766" y="44" width="100" height="32" rx="2"/>
+              <text class="b" x="540" y="66" text-anchor="middle">…</text>
+              <text class="sm" x="84" y="96" text-anchor="middle">layer 0</text>
+              <text class="sm" x="188" y="96" text-anchor="middle">layer 1</text>
+              <text class="sm" x="292" y="96" text-anchor="middle">layer 2</text>
+              <text class="sm" x="396" y="96" text-anchor="middle">layer 3</text>
+              <text class="sm" x="712" y="96" text-anchor="middle">layer 30</text>
+              <text class="sm" x="816" y="96" text-anchor="middle">layer 31</text>
+            </g>
+            <text class="sm" x="40" y="64" data-show="1-2">plane 0: K|V packed per head</text>
+
+            <g data-show="2">
+              <text class="b" x="30" y="128">5-D K/V split layout: two planes</text>
+              <rect class="bx l1" x="30" y="138" width="416" height="34" rx="4"/><text class="b" x="40" y="160">plane 0 = K, layers 0…L−1</text>
+              <rect class="bx l1" x="454" y="138" width="416" height="34" rx="4"/><text class="b" x="464" y="160">plane 1 = V, layers 0…L−1</text>
+              <text class="sm" x="30" y="196">same bytes in total; the kernel launches one x-block per plane</text>
+            </g>
+
+            <g data-show="4-">
+              <text class="b" x="30" y="120">layer 1 = 256 tokens × 4 KiB = 1 MiB, one contiguous run</text>
+              <rect class="bx l1" x="30" y="130" width="840" height="40" rx="4"/>
+              <rect class="fl1" data-hi="4" x="34" y="134" width="48" height="32" rx="2"/>
+              <rect class="bx l1" x="86" y="134" width="48" height="32" rx="2"/>
+              <rect class="fl1" x="138" y="134" width="48" height="32" rx="2"/>
+              <rect class="bx l1" x="190" y="134" width="48" height="32" rx="2"/>
+              <rect class="fl1" x="242" y="134" width="48" height="32" rx="2"/>
+              <rect class="bx l1" x="294" y="134" width="48" height="32" rx="2"/>
+              <rect class="fl1" x="346" y="134" width="48" height="32" rx="2"/>
+              <rect class="bx l1" x="398" y="134" width="48" height="32" rx="2"/>
+              <rect class="fl1" x="450" y="134" width="48" height="32" rx="2"/>
+              <rect class="bx l1" x="502" y="134" width="48" height="32" rx="2"/>
+              <rect class="fl1" x="554" y="134" width="48" height="32" rx="2"/>
+              <rect class="bx l1" x="606" y="134" width="48" height="32" rx="2"/>
+              <rect class="fl1" x="658" y="134" width="48" height="32" rx="2"/>
+              <rect class="bx l1" x="710" y="134" width="48" height="32" rx="2"/>
+              <rect class="fl1" x="762" y="134" width="48" height="32" rx="2"/>
+              <rect class="bx l1" data-hi="4" x="814" y="134" width="52" height="32" rx="2"/>
+              <text class="sm" x="58" y="188" text-anchor="middle">page 0</text>
+              <text class="sm" x="110" y="188" text-anchor="middle">page 1</text>
+              <text class="sm" x="840" y="188" text-anchor="middle">page 15</text>
+              <text class="sm" x="450" y="188" text-anchor="middle">each page: 16 tokens × 4 KiB = 64 KiB</text>
+            </g>
+
+            <g data-show="5-">
+              <text class="b" x="30" y="220">one token of one layer: D = 8 heads × (K 128 + V 128) × 2 B = 4 KiB</text>
+              <rect class="bx" x="30" y="230" width="840" height="40" rx="4"/>
+              <rect class="bx l1" data-hi="5" x="34" y="234" width="50" height="32" rx="2"/><text class="sm" x="59" y="255" text-anchor="middle">K</text>
+              <rect class="fl1" data-hi="5" x="86" y="234" width="50" height="32" rx="2"/>
+              <rect class="bx l1" x="138" y="234" width="50" height="32" rx="2"/><text class="sm" x="163" y="255" text-anchor="middle">K</text>
+              <rect class="fl1" x="190" y="234" width="50" height="32" rx="2"/>
+              <rect class="bx l1" x="242" y="234" width="50" height="32" rx="2"/><text class="sm" x="267" y="255" text-anchor="middle">K</text>
+              <rect class="fl1" x="294" y="234" width="50" height="32" rx="2"/>
+              <rect class="bx l1" x="346" y="234" width="50" height="32" rx="2"/><text class="sm" x="371" y="255" text-anchor="middle">K</text>
+              <rect class="fl1" x="398" y="234" width="50" height="32" rx="2"/>
+              <rect class="bx l1" x="450" y="234" width="50" height="32" rx="2"/><text class="sm" x="475" y="255" text-anchor="middle">K</text>
+              <rect class="fl1" x="502" y="234" width="50" height="32" rx="2"/>
+              <rect class="bx l1" x="554" y="234" width="50" height="32" rx="2"/><text class="sm" x="579" y="255" text-anchor="middle">K</text>
+              <rect class="fl1" x="606" y="234" width="50" height="32" rx="2"/>
+              <rect class="bx l1" x="658" y="234" width="50" height="32" rx="2"/><text class="sm" x="683" y="255" text-anchor="middle">K</text>
+              <rect class="fl1" x="710" y="234" width="50" height="32" rx="2"/>
+              <rect class="bx l1" x="762" y="234" width="50" height="32" rx="2"/><text class="sm" x="787" y="255" text-anchor="middle">K</text>
+              <rect class="fl1" x="814" y="234" width="52" height="32" rx="2"/>
+              <text class="sm" x="85" y="288" text-anchor="middle">head 0: K | V</text>
+              <text class="sm" x="813" y="288" text-anchor="middle">head 7: K | V</text>
+            </g>
+
+            <text class="mono" x="30" y="330" data-hi="3-5">offset(plane, layer, token) = ((plane × L + layer) × 256 + token) × D</text>
+            <text class="sm" x="30" y="352">L = layers, D = bytes per token per layer; a page of 16 tokens is one 16 × D run</text>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 416" role="img" aria-label="An L1 object split into planes, layers, pages of tokens and heads">
+          <text class="b" x="10" y="22">one object · 256 tokens · 32 MiB</text>
+          <rect class="bx l1" data-hi="1" x="10" y="32" width="340" height="40" rx="4"/>
+          <g data-show="3-">
+          <rect class="fl1" data-hi="3" x="14" y="36" width="48" height="32" rx="2"/>
+          <rect class="bx l1" data-hi="3" x="66" y="36" width="48" height="32" rx="2"/>
+          <rect class="fl1" x="118" y="36" width="48" height="32" rx="2"/>
+          <rect class="fl1" x="246" y="36" width="48" height="32" rx="2"/>
+          <rect class="bx l1" x="298" y="36" width="48" height="32" rx="2"/>
+          <text class="b" x="206" y="58" text-anchor="middle">…</text>
+          <text class="sm" x="38" y="88" text-anchor="middle">layer 0</text>
+          <text class="sm" x="90" y="88" text-anchor="middle">layer 1</text>
+          <text class="sm" x="142" y="88" text-anchor="middle">layer 2</text>
+          <text class="sm" x="270" y="88" text-anchor="middle">layer 30</text>
+          <text class="sm" x="322" y="88" text-anchor="middle">layer 31</text>
+          </g>
+          <text class="sm" x="20" y="56" data-show="1-2">plane 0: K|V packed per head</text>
+          <g data-show="2">
+          <text class="b" x="10" y="116">5-D K/V split layout: two planes</text>
+          <rect class="bx l1" x="10" y="126" width="340" height="30" rx="4"/><text class="b" x="20" y="146">plane 0 = K, layers 0…L−1</text>
+          <rect class="bx l1" x="10" y="162" width="340" height="30" rx="4"/><text class="b" x="20" y="182">plane 1 = V, layers 0…L−1</text>
+          <text class="sm" x="10" y="212">same bytes in total; the kernel launches one</text><text class="sm" x="10" y="228">x-block per plane</text>
+          </g>
+          <g data-show="4-">
+          <text class="b" x="10" y="116">layer 1 = 256 tokens × 4 KiB = 1 MiB</text>
+          <rect class="bx l1" x="10" y="126" width="340" height="40" rx="4"/>
+          <rect class="fl1" data-hi="4" x="13" y="130" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="34" y="130" width="19" height="32" rx="2"/>
+          <rect class="fl1" x="55" y="130" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="76" y="130" width="19" height="32" rx="2"/>
+          <rect class="fl1" x="97" y="130" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="118" y="130" width="19" height="32" rx="2"/>
+          <rect class="fl1" x="139" y="130" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="160" y="130" width="19" height="32" rx="2"/>
+          <rect class="fl1" x="181" y="130" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="202" y="130" width="19" height="32" rx="2"/>
+          <rect class="fl1" x="223" y="130" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="244" y="130" width="19" height="32" rx="2"/>
+          <rect class="fl1" x="265" y="130" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="286" y="130" width="19" height="32" rx="2"/>
+          <rect class="fl1" x="307" y="130" width="19" height="32" rx="2"/>
+          <rect class="bx l1" data-hi="4" x="328" y="130" width="19" height="32" rx="2"/>
+          <text class="sm" x="13" y="182">page 0</text><text class="sm" x="347" y="182" text-anchor="end">page 15</text>
+          <text class="sm" x="10" y="200">one contiguous run; each page 16 × 4 KiB = 64 KiB</text>
+          </g>
+          <g data-show="5-">
+          <text class="b" x="10" y="248">one token of one layer: D = 4 KiB</text>
+          <text class="sm" x="10" y="264">8 heads × (K 128 + V 128) × 2 B</text>
+          <rect class="bx" x="10" y="272" width="340" height="40" rx="4"/>
+          <rect class="bx l1" data-hi="5" x="13" y="276" width="19" height="32" rx="2"/><text class="sm" x="22.5" y="297" text-anchor="middle">K</text>
+          <rect class="fl1" data-hi="5" x="34" y="276" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="55" y="276" width="19" height="32" rx="2"/><text class="sm" x="64.5" y="297" text-anchor="middle">K</text>
+          <rect class="fl1" x="76" y="276" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="97" y="276" width="19" height="32" rx="2"/><text class="sm" x="106.5" y="297" text-anchor="middle">K</text>
+          <rect class="fl1" x="118" y="276" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="139" y="276" width="19" height="32" rx="2"/><text class="sm" x="148.5" y="297" text-anchor="middle">K</text>
+          <rect class="fl1" x="160" y="276" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="181" y="276" width="19" height="32" rx="2"/><text class="sm" x="190.5" y="297" text-anchor="middle">K</text>
+          <rect class="fl1" x="202" y="276" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="223" y="276" width="19" height="32" rx="2"/><text class="sm" x="232.5" y="297" text-anchor="middle">K</text>
+          <rect class="fl1" x="244" y="276" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="265" y="276" width="19" height="32" rx="2"/><text class="sm" x="274.5" y="297" text-anchor="middle">K</text>
+          <rect class="fl1" x="286" y="276" width="19" height="32" rx="2"/>
+          <rect class="bx l1" x="307" y="276" width="19" height="32" rx="2"/><text class="sm" x="316.5" y="297" text-anchor="middle">K</text>
+          <rect class="fl1" x="328" y="276" width="19" height="32" rx="2"/>
+          <text class="sm" x="13" y="328">head 0: K | V</text><text class="sm" x="347" y="328" text-anchor="end">head 7: K | V</text>
+          </g>
+          <text class="mono" x="10" y="352" data-hi="3-5">offset(plane, layer, token) =</text>
+          <text class="mono" x="24" y="370" data-hi="3-5">((plane × L + layer) × 256 + token) × D</text>
+          <text class="sm" x="10" y="392">L = layers, D = bytes per token per layer;</text><text class="sm" x="10" y="408">a page of 16 tokens is one 16 × D run</text>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li>An object is one flat byte range in L1. In the example model (32 layers, 8 KV heads of 128, bf16) one 256-token chunk is 32 MiB.</li>
+          <li>The outermost axis is the plane. vLLM <code>main</code> packs K and V per head, so there is one plane. 5-D layouts give two planes, K then V, each holding every layer.</li>
+          <li>Inside a plane come the layers. Layer <i>l</i> of the chunk starts at <i>l</i> × 256 × D.</li>
+          <li>Inside a layer come the tokens. A vLLM page of 16 tokens is one 64 KiB run, so a page moves as one piece.</li>
+          <li>Inside a token come the heads, each K then V. That is exactly vLLM's NHD row, so a token copies without reshuffling.</li>
+        </ol>
+      </figure>
+      <div class="big">
+        <div><b>128 KiB</b>per token (example)</div>
+        <div><b>32 MiB</b>per 256-token object</div>
+        <div><b>64 KiB</b>per page per layer</div>
+        <div><b>128 MiB</b>GPU staging per worker</div>
+      </div>
+      <p>Example model: 32 layers, 8 KV heads of 128, bf16, vLLM pages of 16 tokens, one rank. Per token: 32 × 8 × 256 × 2 B. The staging figure is 4 chunk slots. <span class="src">platform/devices/cuda/cache_context.py:117-121, :476</span></p>
+
+      <h3>A chunk is always a whole number of pages</h3>
+      <ul>
+        <li>The client rounds the chunk size up to the model's block alignment, so a model with 400-token pages gets at least a 400-token chunk. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:306</span></li>
+        <li>Registration refuses a chunk that is not a multiple of a group's tokens per block. <span class="src">vllm_multi_process_adapter.py:1646-1655</span></li>
+        <li>The kernel checks it again: blocks per object × block size must equal the chunk. <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:449-452</span></li>
+      </ul>
+      <h3>The unfull tail uses the same layout, with fewer real pages</h3>
+      <p>A tail object has the full-chunk layout. Its block list is cut to the last real blocks and padded at the front with copies of the first; the kernel's <code>skip_prefix_n_blocks</code> skips the padding, so those slots are never read or written. <span class="src">object_group_transfer/unfull_chunk.py:146, :213-216</span></p>
+      <p>Tails are only stored with <code>lmcache.mp.save_unfull_chunk</code> and an unfull-chunk L1 (<a href="l1.html">Chapter 6</a>). A sliding-window tail may need one extra lead block, appended at the end of the object and staged at the start of the staging buffer. <span class="src">unfull_chunk.py:29, :223</span> <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:747-748</span></p>
+    </section>
+
+    <section class="sec" id="copy-address">
+      <h2>Token t lands at block_table[t // 16], slot t % 16</h2>
+      <p>The STORE carries the block table of the stored range. Everything else is arithmetic on registered pointers and strides, done on the GPU per thread block. <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:341-366</span></p>
+      <figure class="fig">
+        <div class="stage">
+        <svg class="dk" viewBox="0 0 900 330" role="img" aria-label="Address arithmetic for token 300 of a request, layer 5">
+          <rect class="bx" x="10" y="20" width="180" height="70" rx="8"/>
+          <text class="b" x="24" y="46">request token t = 300</text>
+          <text class="sm" x="24" y="66">layer 5, head 0</text>
+          <text class="sm" x="24" y="82">pages of 16 tokens</text>
+
+          <rect class="bx" x="240" y="20" width="200" height="70" rx="8"/>
+          <text class="b" x="254" y="46">chunk 300 // 256 = 1</text>
+          <text class="sm" x="254" y="66">token in chunk 300 − 256 = 44</text>
+          <text class="sm" x="254" y="82">object of chunk 1</text>
+
+          <rect class="bx" x="240" y="130" width="200" height="70" rx="8"/>
+          <text class="b" x="254" y="156">page 300 // 16 = 18</text>
+          <text class="sm" x="254" y="176">block_table[18] = 731</text>
+          <text class="sm" x="254" y="192">slot 300 % 16 = 12</text>
+
+          <rect class="bx gpu" x="500" y="130" width="390" height="90" rx="8"/>
+          <text class="b" x="514" y="154">GPU, vLLM's layer-5 tensor</text>
+          <text class="mono" x="514" y="178">ptr[5] + 731 × 64 KiB + 12 × 4 KiB</text>
+          <text class="mono" x="514" y="200">= ptr[5] + 47,906,816 + 49,152</text>
+
+          <rect class="bx l1" x="500" y="20" width="390" height="90" rx="8"/>
+          <text class="b" x="514" y="44">L1 object of chunk 1</text>
+          <text class="mono" x="514" y="68">base + (5 × 256 + 44) × 4 KiB</text>
+          <text class="mono" x="514" y="90">= base + 5,423,104</text>
+
+          <path class="ln" d="M190 55H240" marker-end="url(#ar)"/>
+          <path class="ln" d="M100 90V165H240" marker-end="url(#ar)"/>
+          <path class="ln" d="M440 55H500" marker-end="url(#ar)"/>
+          <path class="ln" d="M440 165H500" marker-end="url(#ar)"/>
+
+          <text class="sm" x="10" y="250">Inside the page and inside the object the token row is the same 4 KiB: head h starts at + h × 512 B (NHD).</text>
+          <text class="sm" x="10" y="272">The kernel does this per (plane, page, layer) thread block; the direct copy does it per (plane, layer, page) entry.</text>
+          <text class="sm" x="10" y="294">Block id 731 and the model are examples; page and object strides come from the registered shape descriptor.</text>
+        </svg>
+          <svg class="ph" viewBox="0 0 360 536" role="img" aria-label="Address arithmetic for token 300 of a request, layer 5">
+          <rect class="bx" x="10" y="8" width="340" height="52" rx="8"/><text class="b" x="22" y="30">request token t = 300</text><text class="sm" x="22" y="48">layer 5, head 0 · pages of 16 tokens</text>
+          <rect class="bx" x="40" y="78" width="310" height="52" rx="8"/><text class="b" x="52" y="98">chunk 300 // 256 = 1</text><text class="sm" x="52" y="118">token in chunk 300 − 256 = 44</text>
+          <rect class="bx l1" x="40" y="148" width="310" height="70" rx="8"/><text class="b" x="52" y="168">L1 object of chunk 1</text><text class="mono" x="52" y="190">base + (5 × 256 + 44) × 4 KiB</text><text class="mono" x="52" y="208">= base + 5,423,104</text>
+          <rect class="bx" x="40" y="238" width="310" height="64" rx="8"/><text class="b" x="52" y="258">page 300 // 16 = 18</text><text class="sm" x="52" y="276">block_table[18] = 731</text><text class="sm" x="52" y="293">slot 300 % 16 = 12</text>
+          <rect class="bx gpu" x="40" y="320" width="310" height="70" rx="8"/><text class="b" x="52" y="340">GPU, vLLM's layer-5 tensor</text><text class="mono" x="52" y="362">ptr[5] + 731 × 64 KiB + 12 × 4 KiB</text><text class="mono" x="52" y="380">= ptr[5] + 47,906,816 + 49,152</text>
+          <path class="ln" d="M195 60V78" marker-end="url(#ar)"/>
+          <path class="ln" d="M195 130V148" marker-end="url(#ar)"/>
+          <path class="ln" d="M24 60V270H40" marker-end="url(#ar)"/>
+          <path class="ln" d="M195 302V320" marker-end="url(#ar)"/>
+          <text class="sm" x="10" y="418">The token row is the same 4 KiB in the page and</text>
+          <text class="sm" x="10" y="434">in the object: head h starts at + h × 512 B (NHD).</text>
+          <text class="sm" x="10" y="456">The kernel does this per (plane, page, layer)</text>
+          <text class="sm" x="10" y="472">thread block; the direct copy does it per</text>
+          <text class="sm" x="10" y="488">(plane, layer, page) entry.</text>
+          <text class="sm" x="10" y="510">Block id 731 and the model are examples; strides</text>
+          <text class="sm" x="10" y="526">come from the registered shape descriptor.</text>
+          </svg>
+        </div>
+        <figcaption>One token, two addresses. The GPU side needs the block table; the L1 side needs only the token's position in its chunk. <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:62-135 (engine offset), :153-166 (object offset)</span></figcaption>
+      </figure>
+    </section>
+
+    <section class="sec" id="copy-store">
+      <h2>STORE: wait, reserve, gather, land, admit</h2>
+      <p>STORE is a blocking handler pinned to one thread per client, so one worker's stores and retrieves never overlap on the CPU side. It queues all its GPU work and returns; nothing waits for the copy on the CPU. <span class="src">modules/lmcache_driven_transfer.py:985-1000</span> <span class="src">multiprocess/affinity_pool.py:1-14</span></p>
+      <ol class="flow">
+        <li><div><b>Request.</b> <code>StoreRequest</code>: the IPC key (token range, request id), the instance id, one block-id list per kernel group, and the exported event handle. <span class="src">transport/grpc/protos/cache_server/client/lmcache_driven_service.proto:41</span></div></li>
+        <li><div><b>Keys and checks.</b> Resolve one ObjectKey per chunk per object group. If any group sent fewer than chunks × blocks-per-chunk ids, skip the whole store: a short list would make the kernel read out of bounds. <span class="src">modules/lmcache_driven_transfer.py:1075, :1110-1131</span></div></li>
+        <li><div><b>Block ids to the GPU.</b> Cut sliding-window lists to the blocks each chunk keeps, then copy all ids into a preallocated buffer of 1M int64 on the GPU. <span class="src">:1147</span> <span class="src">platform/base/cache_context.py:444-470</span> <span class="src">platform/devices/cuda/cache_context.py:447-450</span></div></li>
+        <li><div><b>Wait.</b> Import vLLM's event and make the server's copy stream wait on it. A stream callback later drops the imported event. <span class="src">:1151-1159</span></div></li>
+        <li><div><b>Reserve.</b> Per object group, <code>reserve_write</code> the chunk keys. Keys that are all-null or already resident get no object and are skipped. <span class="src">:1220</span></div></li>
+        <li><div><b>Gather.</b> <code>transfer_object_group</code> copies each chunk into its object, in chunk order, on the copy stream. Store uses a batch of 1 chunk. <span class="src">:1237-1247</span></div></li>
+        <li><div><b>Admit or abort.</b> Record the done event, then queue a host callback: <code>finish_write</code> if every copy was queued, <code>abort_write</code> otherwise: the reserved chunks of a STORE are committed together or not at all. <span class="src">:1273-1290</span></div></li>
+        <li><div><b>Reply.</b> The done-event handle and a success flag. The worker polls it in <code>get_finished</code>. <span class="src">:1351-1355</span> <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:400-414</span></div></li>
+      </ol>
+      <p>The callbacks use <code>cudaLaunchHostFunc</code> into a C++ buffer that a Python dispatcher thread drains, so the CUDA driver thread never takes the GIL. <span class="src">multiprocess/native_completion.py:1-27, :147-153</span></p>
+
+      <h3>Two copy paths, picked per run of chunks</h3>
+      <figure class="scene" id="copy-paths" aria-label="Staged kernel path and direct copy path" data-pace="3800">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 400" role="img" aria-label="The kernel path stages through GPU slots; the direct path copies pages straight to pinned host memory">
+            <rect class="bx gpu" x="10" y="14" width="520" height="372" rx="10"/>
+            <text class="b" x="24" y="38">GPU</text>
+            <text class="sm" x="70" y="38">vLLM pages, mapped over CUDA IPC</text>
+            <g data-hi="1,4">
+              <rect class="bx gpu" data-hi="1,4" x="24" y="56" width="36" height="24" rx="3"/><rect class="bx gpu" data-hi="1,4" x="112" y="56" width="36" height="24" rx="3"/><rect class="bx gpu" data-hi="1,4" x="200" y="56" width="36" height="24" rx="3"/><rect class="bx gpu" data-hi="1,4" x="288" y="56" width="36" height="24" rx="3"/>
+              <rect class="bx gpu" data-hi="1,4" x="68" y="88" width="36" height="24" rx="3"/><rect class="bx gpu" data-hi="1,4" x="156" y="88" width="36" height="24" rx="3"/><rect class="bx gpu" data-hi="1,4" x="332" y="88" width="36" height="24" rx="3"/><rect class="bx gpu" data-hi="1,4" x="420" y="88" width="36" height="24" rx="3"/>
+            </g>
+            <g class="fmute"><rect x="68" y="56" width="36" height="24" rx="3"/><rect x="156" y="56" width="36" height="24" rx="3"/><rect x="244" y="56" width="36" height="24" rx="3"/><rect x="376" y="56" width="36" height="24" rx="3"/><rect x="420" y="56" width="36" height="24" rx="3"/><rect x="24" y="88" width="36" height="24" rx="3"/><rect x="200" y="88" width="36" height="24" rx="3"/><rect x="244" y="88" width="36" height="24" rx="3"/><rect x="376" y="88" width="36" height="24" rx="3"/></g>
+            <text class="sm" x="24" y="134">a chunk's pages, every layer</text>
+
+            <rect class="grp" data-hi="1,2,3" x="24" y="220" width="492" height="100" rx="8"/>
+            <text class="b" x="36" y="242">staging buffer · server-owned GPU memory</text>
+            <rect class="bx" data-hi="1,2" x="36" y="254" width="110" height="52" rx="4"/><text class="sm" x="46" y="285">slot 0</text>
+            <rect class="bx" data-hi="3" x="154" y="254" width="110" height="52" rx="4"/><text class="sm" x="164" y="285">slot 1</text>
+            <rect class="bx" data-hi="3" x="272" y="254" width="110" height="52" rx="4"/><text class="sm" x="282" y="285">slot 2</text>
+            <rect class="bx" data-hi="3" x="390" y="254" width="110" height="52" rx="4"/><text class="sm" x="400" y="285">slot 3</text>
+            <rect class="fl1" data-show="1-2" x="40" y="258" width="102" height="10" rx="2"/>
+            <text class="sm" x="260" y="170">4 slots × 1 chunk; 128 MiB (example)</text>
+            <text class="sm" x="260" y="190" data-show="1">block kernel: grid (planes, blocks, layers)</text>
+            <text class="sm" x="260" y="190" data-show="2">one cudaMemcpyAsync per object, split at 64 MiB</text>
+            <text class="sm" x="260" y="190" data-show="3">retrieve: 4 H2D copies, then one kernel</text>
+            <text class="sm" x="260" y="190" data-show="4-5">not used by the direct path</text>
+
+            <rect class="bx l1" data-hi="2,4" x="590" y="14" width="300" height="372" rx="10"/>
+            <text class="b" x="604" y="38">Host · L1 (pinned DRAM)</text>
+            <rect class="bx l1" data-hi="2,4" x="604" y="254" width="272" height="52" rx="4"/>
+            <rect class="fl1" data-show="2-" x="608" y="258" width="264" height="44" rx="2"/>
+            <text class="sm" x="604" y="330">object of the chunk, 2LTD</text>
+            <text class="sm" x="604" y="350">pinned in 64 MiB pieces</text>
+            <text class="sm" x="604" y="80" data-show="4">1 batched copy per chunk:</text>
+            <text class="sm" x="604" y="98" data-show="4">1 entry per (plane, layer, page)</text>
+            <text class="sm" x="604" y="116" data-show="4">= 512 × 64 KiB (example)</text>
+            <text class="sm" x="604" y="80" data-show="5">page per layer ≥ 32 KiB?</text>
+            <text class="sm" x="604" y="98" data-show="5">token-major layout?</text>
+            <text class="sm" x="604" y="116" data-show="5">CUDA ≥ 12.8? then direct</text>
+
+            <path id="copy-p-k" class="ln" data-hi="1" d="M180 112C170 170 110 200 92 254" marker-end="url(#ar)"/>
+            <text class="sm" x="160" y="190" data-show="1">kernel (SMs)</text>
+            <path id="copy-p-d2h" class="ln" data-hi="2" d="M146 300Q160 313 200 313H500Q560 313 604 290" marker-end="url(#ar)"/>
+            <path id="copy-p-h2d" class="ln" data-hi="3" d="M604 296C470 380 260 380 210 306" marker-end="url(#ar)"/>
+            <path id="copy-p-dir" class="ln dash" data-hi="4" d="M456 76C540 76 560 200 680 254" marker-end="url(#ar)"/>
+            <text class="sm" x="604" y="170" data-show="4">copy engine, no SMs</text>
+            <circle class="tok" r="7" data-path="copy-p-k" data-step="1"/>
+            <circle class="tok" r="5" data-path="copy-p-k" data-step="1" data-delay="250"/>
+            <circle class="tok l1" r="7" data-path="copy-p-d2h" data-step="2"/>
+            <circle class="tok l1" r="7" data-path="copy-p-h2d" data-step="3"/>
+            <circle class="tok l1" r="5" data-path="copy-p-h2d" data-step="3" data-delay="250"/>
+            <circle class="tok l1" r="5" data-path="copy-p-h2d" data-step="3" data-delay="500"/>
+            <circle class="tok" r="7" data-path="copy-p-dir" data-step="4"/>
+            <circle class="tok" r="5" data-path="copy-p-dir" data-step="4" data-delay="250"/>
+            <circle class="tok" r="5" data-path="copy-p-dir" data-step="4" data-delay="500"/>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 512" role="img" aria-label="The kernel path stages through GPU slots; the direct path copies pages straight to pinned host memory">
+          <rect class="bx gpu" x="6" y="6" width="348" height="290" rx="10"/>
+          <text class="b" x="18" y="28">GPU</text><text class="sm" x="52" y="28">vLLM pages, mapped over CUDA IPC</text>
+          <g data-hi="1,4"><rect class="bx gpu" data-hi="1,4" x="18" y="40" width="24" height="20" rx="3"/><rect class="bx gpu" data-hi="1,4" x="78" y="40" width="24" height="20" rx="3"/><rect class="bx gpu" data-hi="1,4" x="138" y="40" width="24" height="20" rx="3"/><rect class="bx gpu" data-hi="1,4" x="198" y="40" width="24" height="20" rx="3"/><rect class="bx gpu" data-hi="1,4" x="18" y="66" width="24" height="20" rx="3"/><rect class="bx gpu" data-hi="1,4" x="108" y="66" width="24" height="20" rx="3"/><rect class="bx gpu" data-hi="1,4" x="168" y="66" width="24" height="20" rx="3"/><rect class="bx gpu" data-hi="1,4" x="228" y="66" width="24" height="20" rx="3"/></g>
+          <g class="fmute"><rect x="48" y="40" width="24" height="20" rx="3"/><rect x="108" y="40" width="24" height="20" rx="3"/><rect x="168" y="40" width="24" height="20" rx="3"/><rect x="228" y="40" width="24" height="20" rx="3"/><rect x="48" y="66" width="24" height="20" rx="3"/><rect x="78" y="66" width="24" height="20" rx="3"/><rect x="138" y="66" width="24" height="20" rx="3"/><rect x="198" y="66" width="24" height="20" rx="3"/></g>
+          <text class="sm" x="48" y="106">a chunk's pages, every layer</text>
+          <text class="sm" x="48" y="128" data-show="1">block kernel:</text><text class="sm" x="48" y="144" data-show="1">grid (planes, blocks, layers)</text>
+          <text class="sm" x="48" y="128" data-show="2">one cudaMemcpyAsync per object,</text><text class="sm" x="48" y="144" data-show="2">split at 64 MiB</text>
+          <text class="sm" x="48" y="128" data-show="3">retrieve: 4 H2D copies,</text><text class="sm" x="48" y="144" data-show="3">then one kernel</text>
+          <text class="sm" x="48" y="128" data-show="4-5">not used by the direct path</text>
+          <text class="sm" x="48" y="166" data-show="1">kernel (SMs)</text>
+          <text class="sm" x="48" y="166" data-show="4">copy engine, no SMs</text>
+          <rect class="grp" data-hi="1,2,3" x="14" y="180" width="282" height="106" rx="8"/>
+          <text class="b" x="48" y="198">staging buffer</text><text class="sm" x="48" y="214">server-owned GPU memory</text>
+          <text class="sm" x="48" y="230">4 slots × 1 chunk; 128 MiB (example)</text>
+          <rect class="bx" data-hi="1,2" x="26" y="238" width="62" height="40" rx="4"/><text class="sm" x="36" y="266">slot 0</text>
+          <rect class="bx" data-hi="3" x="94" y="238" width="62" height="40" rx="4"/><text class="sm" x="104" y="266">slot 1</text>
+          <rect class="bx" data-hi="3" x="162" y="238" width="62" height="40" rx="4"/><text class="sm" x="172" y="266">slot 2</text>
+          <rect class="bx" data-hi="3" x="230" y="238" width="62" height="40" rx="4"/><text class="sm" x="240" y="266">slot 3</text>
+          <rect class="fl1" data-show="1-2" x="30" y="242" width="54" height="8" rx="2"/>
+          <rect class="bx l1" data-hi="2,4" x="6" y="330" width="348" height="176" rx="10"/>
+          <rect class="bx l1" data-hi="2,4" x="18" y="340" width="322" height="40" rx="4"/>
+          <rect class="fl1" data-show="2-" x="22" y="344" width="314" height="32" rx="2"/>
+          <text class="b" x="18" y="402">Host · L1 (pinned DRAM)</text>
+          <text class="sm" x="18" y="422">object of the chunk, 2LTD</text><text class="sm" x="18" y="438">pinned in 64 MiB pieces</text>
+          <text class="sm" x="18" y="462" data-show="4">1 batched copy per chunk:</text>
+          <text class="sm" x="18" y="478" data-show="4">1 entry per (plane, layer, page)</text>
+          <text class="sm" x="18" y="494" data-show="4">= 512 × 64 KiB (example)</text>
+          <text class="sm" x="18" y="462" data-show="5">page per layer ≥ 32 KiB?</text>
+          <text class="sm" x="18" y="478" data-show="5">token-major layout?</text>
+          <text class="sm" x="18" y="494" data-show="5">CUDA ≥ 12.8? then direct</text>
+          <path id="copy-p-k-m" class="ln" data-hi="1" d="M30 88V236" marker-end="url(#ar)"/>
+          <path id="copy-p-d2h-m" class="ln" data-hi="2" d="M57 280V338" marker-end="url(#ar)"/>
+          <path id="copy-p-h2d-m" class="ln" data-hi="3" d="M125 340V280" marker-end="url(#ar)"/>
+          <path id="copy-p-dir-m" class="ln dash" data-hi="4" d="M254 50C320 50 326 90 326 140V338" marker-end="url(#ar)"/>
+          <circle class="tok" r="7" data-path="copy-p-k-m" data-step="1"/>
+          <circle class="tok" r="5" data-path="copy-p-k-m" data-step="1" data-delay="250"/>
+          <circle class="tok l1" r="7" data-path="copy-p-d2h-m" data-step="2"/>
+          <circle class="tok l1" r="7" data-path="copy-p-h2d-m" data-step="3"/>
+          <circle class="tok l1" r="5" data-path="copy-p-h2d-m" data-step="3" data-delay="250"/>
+          <circle class="tok l1" r="5" data-path="copy-p-h2d-m" data-step="3" data-delay="500"/>
+          <circle class="tok" r="7" data-path="copy-p-dir-m" data-step="4"/>
+          <circle class="tok" r="5" data-path="copy-p-dir-m" data-step="4" data-delay="250"/>
+          <circle class="tok" r="5" data-path="copy-p-dir-m" data-step="4" data-delay="500"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li>Kernel path, store: <code>multi_layer_block_kv_transfer</code> gathers the chunk's pages into a GPU staging slot in 2LTD order. One launch covers every page, every layer and both planes of a kernel group. <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:441-473</span></li>
+          <li>Then <code>lmcache_memcpy_async</code> copies the slot to the pinned object, cut so no copy crosses a 64 MiB pinned piece. Store order per batch: kernels first, then staging out. <span class="src">csrc/cuda/mp_mem_kernels.cu:131-232</span> <span class="src">csrc/cuda/mem_kernels.cu:923-956</span></li>
+          <li>Retrieve on the kernel path batches up to 4 chunks: 4 host-to-GPU copies into the slots, then one kernel scatters them. The slots are reused by the next batch, in stream order. <span class="src">modules/lmcache_driven_transfer.py:1629</span> <span class="src">platform/devices/cuda/cache_context.py:61-121</span></li>
+          <li>Direct path: one <code>cudaMemcpyBatchAsync</code> per chunk moves each page straight between vLLM memory and the pinned object. No staging slot, no SMs, only the copy engine. <span class="src">csrc/cuda/mp_mem_kernels.cu:612-725</span></li>
+          <li>The direct path is taken whenever it can be: CUDA runtime and driver ≥ 12.8, host block ids sent, a token-major layout, and a page of at least 32 KiB per layer. Otherwise the kernel path runs. <span class="src">object_group_transfer/gpu_dma.py:66-108</span> <span class="src">object_group_transfer/direct_copy.py:34-45, :53-123</span></li>
+        </ol>
+      </figure>
+      <div class="compare">
+        <div><h3>Kernel path (fallback)</h3><p>Every layout. Costs a staging slot and SMs. With the native plan executor, the whole run is issued in one call without re-taking the GIL per copy. <span class="src">object_group_transfer/staged_copy.py:48-240</span></p></div>
+        <div class="pick"><h3>Direct path (preferred)</h3><p>Token-major layouts only: formats 0, 1, 2, 3, 11, 13, 18, and the HND ones when a rank has one head. Costs CPU time per entry; no GPU memory. <span class="src">csrc/cuda/mp_mem_kernels.cu:278-327</span></p></div>
+      </div>
+      <p>In the example, a page per layer is 64 KiB, so the direct path runs. At TP 4 each rank has 2 KV heads, a page is 16 KiB, and the kernel path runs instead. <span class="src">direct_copy.py:41-45</span></p>
+      <div class="callout warn"><b>Not confirmed</b><p>The design doc measured the 32 KiB floor on an H200 (direct 1.5-4× slower at 4-16 KiB, 6-13% faster at 32-128 KiB). Those numbers are quoted in the code's comment, not measured here. <span class="src">docs/design/v1/multiprocess/lmcache_driven_transfer_copy_paths.md</span></p></div>
+      <p>Which engine moves a chunk depends on its L1: DRAM and CXL objects use the GPU copies above; a GDS L1 uses file reads and writes against GPU memory; an object a peer owns has no engine yet and raises. <span class="src">object_group_transfer/engines.py:45-65</span> <span class="src">object_group_transfer/nic_dma.py:45-48</span></p>
+    </section>
+
+    <section class="sec" id="copy-retrieve">
+      <h2>RETRIEVE is the same copy backwards, under the lookup's read locks</h2>
+      <p>The lookup already read-locked the chunks (<a href="prefetch.html">Chapter 3</a>). RETRIEVE never locks again: it reads the locked objects, copies, and hands the locks to a callback queued behind the copy.</p>
+      <ol class="flow">
+        <li><div><b>Same checks.</b> Resolve keys, check block-id counts, stage ids, and make the copy stream wait on vLLM's bind-time event. <span class="src">modules/lmcache_driven_transfer.py:1464, :1530-1560</span></div></li>
+        <li><div><b>Only the window.</b> For a sliding-window object group, skip the chunks before the window; aux groups are skipped. <span class="src">:1567-1580</span></div></li>
+        <li><div><b>Capture the locks first.</b> <code>prepare_read_completion</code> records which L1 holds each locked key, before any GPU work is queued. <span class="src">:1597-1602</span> <span class="src">distributed/storage_manager.py:1456</span></div></li>
+        <li><div><b>Read and scatter.</b> <code>unsafe_read</code> returns the objects without new locks. A missing key fails the retrieve. The H2D copy writes nothing below <code>skip_first_n_tokens</code>, so pages vLLM's prefix cache shares are left alone. <span class="src">:1614-1633</span> <span class="src">distributed/storage_manager.py:734</span></div></li>
+        <li><div><b>Complete once.</b> <code>_RetrieveCompletion.finish</code> records the done event, queues <code>finish_read_by_owner</code> on the stream, and answers. Locks are released after the copy, success or not. <span class="src">:231-295</span></div></li>
+        <li><div><b>One exception.</b> If the copy may still be running when an error is raised (<code>UnconfirmedDMAError</code>), the locks are kept and the worker gets the error. <span class="src">:1651-1656</span></div></li>
+      </ol>
+      <p>A retrieve reports tokens only if every expected object was read: full chunks in the window plus the tail. Otherwise vLLM sees a failed load (<a href="scheduler.html">Chapter 2</a>). <span class="src">:1679-1684</span></p>
+    </section>
+
+    <section class="sec" id="copy-timeline">
+      <h2>The copy runs on the server's stream, beside vLLM's forward pass</h2>
+      <p>Each registered worker gets one cache context with its own CUDA stream and staging buffer. Retrieves and stores of that worker queue on that one stream, in the order the handler thread submits them. <span class="src">platform/devices/cuda/cache_context.py:471-488</span></p>
+      <figure class="fig">
+        <div class="stage">
+        <svg class="dk" viewBox="0 0 900 320" role="img" aria-label="Timeline of one engine step with a retrieve and a store">
+          <text class="sm" x="10" y="54">vLLM compute stream</text>
+          <text class="sm" x="10" y="104">vLLM worker CPU</text>
+          <text class="sm" x="10" y="154">server GPU thread</text>
+          <text class="sm" x="10" y="204">server copy stream</text>
+          <text class="sm" x="10" y="254">dispatcher thread</text>
+          <path class="ln soft" d="M160 50H890M160 100H890M160 150H890M160 200H890M160 250H890"/>
+
+          <rect class="bx gpu" x="270" y="36" width="250" height="28" rx="4"/><text class="sm" x="282" y="55">forward, step N</text>
+          <rect class="bx gpu" x="560" y="36" width="320" height="28" rx="4"/><text class="sm" x="572" y="55">forward, step N+1</text>
+          <path class="facc" d="M258 50l8-8 8 8-8 8z"/><text class="sm" x="232" y="30">load event</text>
+          <path class="facc" d="M520 50l8-8 8 8-8 8z"/><text class="sm" x="496" y="30">store event</text>
+
+          <rect class="bx" x="170" y="88" width="80" height="24" rx="4"/><text class="sm" x="178" y="105">bind</text>
+          <rect class="bx" x="290" y="88" width="110" height="24" rx="4"/><text class="sm" x="298" y="105">RETRIEVE</text>
+          <rect class="bx" x="410" y="88" width="90" height="24" rx="4"/><text class="sm" x="418" y="105">STORE</text>
+
+          <rect class="bx" x="310" y="138" width="100" height="24" rx="4"/><text class="sm" x="318" y="155">queue scatter</text>
+          <rect class="bx" x="420" y="138" width="100" height="24" rx="4"/><text class="sm" x="428" y="155">queue gather</text>
+
+          <rect class="bx l1" x="330" y="186" width="150" height="28" rx="4"/><text class="sm" x="338" y="205">scatter H2D</text>
+          <rect class="ln dash soft" x="482" y="186" width="54" height="28" rx="4"/><text class="sm" x="486" y="205">wait</text>
+          <rect class="bx l1" x="538" y="186" width="200" height="28" rx="4"/><text class="sm" x="546" y="205">gather D2H</text>
+
+          <rect class="bx" x="482" y="238" width="96" height="24" rx="4"/><text class="sm" x="488" y="255">finish_read</text>
+          <rect class="bx" x="740" y="238" width="96" height="24" rx="4"/><text class="sm" x="746" y="255">finish_write</text>
+
+          <path class="ln dash" d="M266 58V186H330" marker-end="url(#ar)"/>
+          <path class="ln dash" d="M528 58V186" marker-end="url(#ar)"/>
+          <path class="ln" d="M345 112V138" marker-end="url(#ar)"/>
+          <path class="ln" d="M455 112V138" marker-end="url(#ar)"/>
+          <path class="ln soft" d="M480 214V238" marker-end="url(#ar)"/>
+          <path class="ln soft" d="M738 214V238" marker-end="url(#ar)"/>
+
+          <text class="sm" x="170" y="296">The scatter overlaps forward N; the gather overlaps forward N+1. Both run on one server stream, in submission order.</text>
+        </svg>
+          <svg class="ph" viewBox="0 0 360 640" role="img" aria-label="Timeline of one engine step with a retrieve and a store">
+          <text class="sm" x="38.0" y="14" text-anchor="middle">vLLM</text>
+          <text class="sm" x="38.0" y="28" text-anchor="middle">compute</text>
+          <text class="sm" x="38.0" y="42" text-anchor="middle">stream</text>
+          <text class="sm" x="108.0" y="14" text-anchor="middle">vLLM</text>
+          <text class="sm" x="108.0" y="28" text-anchor="middle">worker</text>
+          <text class="sm" x="108.0" y="42" text-anchor="middle">CPU</text>
+          <text class="sm" x="180.0" y="14" text-anchor="middle">server</text>
+          <text class="sm" x="180.0" y="28" text-anchor="middle">GPU</text>
+          <text class="sm" x="180.0" y="42" text-anchor="middle">thread</text>
+          <text class="sm" x="250.0" y="14" text-anchor="middle">server</text>
+          <text class="sm" x="250.0" y="28" text-anchor="middle">copy</text>
+          <text class="sm" x="250.0" y="42" text-anchor="middle">stream</text>
+          <text class="sm" x="323.0" y="14" text-anchor="middle">dispatcher</text>
+          <text class="sm" x="323.0" y="28" text-anchor="middle">thread</text>
+          <path class="ln soft" d="M38 52V576M108 52V576M180 52V576M250 52V576M323 52V576"/>
+          <rect class="bx gpu" x="8" y="141" width="60" height="175.0" rx="4"/><text class="sm" x="38" y="224" text-anchor="middle">forward</text><text class="sm" x="38" y="240" text-anchor="middle">step N</text>
+          <rect class="bx gpu" x="8" y="344" width="60" height="224.0" rx="4"/><text class="sm" x="38" y="452" text-anchor="middle">forward</text><text class="sm" x="38" y="468" text-anchor="middle">step N+1</text>
+          <path class="facc" d="M38 126l8 8-8 8-8-8z"/><rect class="w" x="2" y="111" width="64" height="15"/><text class="sm" x="4" y="122">load event</text>
+          <path class="facc" d="M38 324l8 8-8 8-8-8z"/><rect class="w" x="48" y="315" width="66" height="14"/><text class="sm" x="50" y="326">store event</text>
+          <rect class="bx" x="76" y="71" width="64" height="56.0" rx="4"/><text class="sm" x="108" y="103" text-anchor="middle">bind</text>
+          <rect class="bx" x="76" y="155" width="64" height="77.0" rx="4"/><text class="sm" x="108" y="198" text-anchor="middle">RETRIEVE</text>
+          <rect class="bx" x="76" y="239" width="64" height="63.0" rx="4"/><text class="sm" x="108" y="274" text-anchor="middle">STORE</text>
+          <rect class="bx" x="150" y="169" width="60" height="70.0" rx="4"/><text class="sm" x="180" y="200" text-anchor="middle">queue</text><text class="sm" x="180" y="216" text-anchor="middle">scatter</text>
+          <rect class="bx" x="150" y="246" width="60" height="70.0" rx="4"/><text class="sm" x="180" y="277" text-anchor="middle">queue</text><text class="sm" x="180" y="293" text-anchor="middle">gather</text>
+          <rect class="bx l1" x="220" y="183" width="60" height="105.0" rx="4"/><text class="sm" x="250" y="232" text-anchor="middle">scatter</text><text class="sm" x="250" y="248" text-anchor="middle">H2D</text>
+          <rect class="w" x="220" y="289.4" width="60" height="37.8" rx="4"/><rect class="ln dash soft" x="220" y="289.4" width="60" height="37.8" rx="4"/><text class="sm" x="250" y="312" text-anchor="middle">wait</text>
+          <rect class="bx l1" x="220" y="328.6" width="60" height="140.0" rx="4"/><text class="sm" x="250" y="395" text-anchor="middle">gather</text><text class="sm" x="250" y="411" text-anchor="middle">D2H</text>
+          <rect class="bx" x="290" y="289.4" width="66" height="67.2" rx="4"/><text class="sm" x="323" y="327" text-anchor="middle">finish_read</text>
+          <rect class="bx" x="290" y="470" width="66" height="67.2" rx="4"/><text class="sm" x="323" y="508" text-anchor="middle">finish_write</text>
+          <path class="ln dash" d="M46 134H250V181" marker-end="url(#ar)"/>
+          <path class="ln dash" d="M46 332H218" marker-end="url(#ar)"/>
+          <path class="ln" d="M140 200H150" marker-end="url(#ar)"/>
+          <path class="ln" d="M140 270H150" marker-end="url(#ar)"/>
+          <path class="ln soft" d="M280 286H290" marker-end="url(#ar)"/>
+          <path class="ln soft" d="M280 464H290" marker-end="url(#ar)"/>
+          <text class="sm" x="10" y="600">The scatter overlaps forward N; the gather overlaps</text>
+          <text class="sm" x="10" y="616">forward N+1. Both run on one server stream,</text>
+          <text class="sm" x="10" y="632">in submission order.</text>
+          </svg>
+        </div>
+        <figcaption>One step with a retrieve and a store for the same worker. The load event is recorded at bind, before the forward, so the scatter does not wait for it; the store event is recorded after the forward, so the gather does. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1143, :1250-1253, :1334-1336</span></figcaption>
+      </figure>
+      <div class="callout warn"><b>Not confirmed</b><p>Whether the copies actually overlap the forward on the GPU depends on free copy engines and SMs (the kernel path uses SMs). Read from code, not measured.</p></div>
+      <h3>What sets the speed</h3>
+      <table>
+        <tr><th>Setting</th><th>Default</th><th>Effect</th></tr>
+        <tr><td><code>--max-gpu-workers</code> (or <code>--max-workers</code>)</td><td>1</td><td>Threads that run STORE / RETRIEVE handlers. With 1, every worker's handlers share one thread; each worker's GPU work still has its own stream. <span class="src">multiprocess/config.py:471-484, :700-702</span></td></tr>
+        <tr><td><code>--chunk-size</code></td><td>256</td><td>Server minimum; the client may round it up. <span class="src">multiprocess/config.py:457</span></td></tr>
+        <tr><td><code>--separate-object-groups</code></td><td>on</td><td>One object per window kind in hybrid models. <span class="src">multiprocess/config.py:595</span></td></tr>
+        <tr><td>Staging slots</td><td>4 (code)</td><td>Chunks per kernel-path retrieve batch; GPU memory = 4 × chunk size. <span class="src">platform/devices/cuda/cache_context.py:476</span></td></tr>
+        <tr><td>Direct-copy floor</td><td>32 KiB (code)</td><td>Smallest page per layer for the direct path. <span class="src">direct_copy.py:45</span></td></tr>
+        <tr><td>L1 DRAM <code>use_lazy</code></td><td>true</td><td>Pins L1 in 64 MiB pieces in the background; copies are split at those edges. <span class="src">distributed/config.py:629</span> <span class="src">server_common/memory/allocators/lazy_memory_allocator.py:89, :317-343</span></td></tr>
+        <tr><td><code>LMCACHE_ROCM_ENABLE_BATCH_MEMCPY</code></td><td>unset</td><td>ROCm only: opt in to the direct path. <span class="src">direct_copy.py:25-37</span></td></tr>
+      </table>
+      <p>There is no per-layer pipelining: one launch moves every layer of a chunk, and vLLM's per-layer hooks do nothing (<a href="scheduler.html">Chapter 2</a>). Stores of one step share one event but send one STORE per request. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:2138-2185</span></p>
+    </section>
+
+    <section class="sec" id="copy-tp">
+      <h2>With TP, every rank copies its own shard</h2>
+      <div class="cards">
+        <div class="card"><span class="tag">Requests</span><h3>One STORE per rank</h3><p>Each rank's worker registers its own tensors under its own instance id and sends its own STORE and RETRIEVE with its own block ids and event.</p></div>
+        <div class="card"><span class="tag">Keys</span><h3>One object per chunk per rank</h3><p>A worker key names only its own kv rank, so each chunk gives <i>world size</i> objects with the same hash and different ranks (<a href="l2-storage.html">Chapter 7</a>). <span class="src">distributed/api.py:63-93</span></p></div>
+        <div class="card"><span class="tag">Replicated</span><h3>MLA is stored once</h3><p>A group every rank holds whole is keyed by the first rank of its replicas. Other ranks skip STORE and read that object. <span class="src">common/group_view.py:115-135</span> <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:2009-2016</span></p></div>
+        <div class="card"><span class="tag">Resources</span><h3>Own stream, own staging</h3><p>One cache context per rank: its own mapping, stream, staging slots and block-id buffer. Handlers of a client stay on one thread, so a context's slots are never shared. <span class="src">multiprocess/affinity_pool.py:1-14</span></p></div>
+        <div class="card"><span class="tag">Failure</span><h3>All or nothing, per rank</h3><p>A rank's STORE commits all its reserved chunks or none. Another rank's result does not change it. <span class="src">modules/lmcache_driven_transfer.py:1274-1290</span></p></div>
+      </div>
+      <div class="callout warn"><b>Not confirmed</b><p>A lookup asks for every rank's key of a chunk (<span class="src">distributed/api.py:77-81</span>). How a chunk stored by only some ranks is then counted was not traced here. Read from code, not run.</p></div>
+    </section>
+
+    <section class="sec" id="copy-cpu">
+      <h2>Without a GPU, shared memory stands in for CUDA IPC</h2>
+      <p>On a CPU-only host the vLLM KV cache is backed by POSIX shared memory, which the server maps too, so the copy is a memory-to-memory copy with the same STORE and RETRIEVE requests. <span class="src">platform/devices/cpu/shm.py:1-11</span></p>
+      <p><code>CPUCacheContext</code> mirrors the GPU context: 4 staging slots, in host memory, and stub streams instead of CUDA ones. <span class="src">platform/devices/cpu/cache_context.py:1-14, :163</span></p>
+    </section>
+
+  </div></div>
+
+<footer class="band"><div class="wrap"><p>Written from the source of LMCache (<code>dev</code>, <code>0eb1f77</code>) and vLLM (<code>main</code>, <code>0e2881a</code>). Notes marked “Not confirmed” were read from code but not run.</p></div></footer>
+</main>
+</div>
+<div id="scrim"></div>
+<script src="../assets/nav.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

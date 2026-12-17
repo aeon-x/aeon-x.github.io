@@ -3,21 +3,27 @@
 Personal GitHub Pages site: illustrated, source-grounded guides to LLM serving systems.
 Plain static HTML, no build step. `.nojekyll` means every file is served as-is.
 
-- `index.html`: home page, one card per guide.
-- `lmcache/index.html`: "LMCache explained", the reference guide. One self-contained file
-  (inline CSS and JS, Google Fonts only). About 700 KB: grep it and read line ranges; never read it whole.
-- `.claude/skills/new-guide/`: the `/new-guide` skill (study-buddy workflow), `template.html` (page shell
-  with every component) and `check.cjs` (Playwright QA).
+- `index.html`: home page; its guide cards are drawn from `assets/nav.js`.
+- `assets/site.css`, `assets/site.js`: shared by every page. The shell (top bar with a tab per guide,
+  folding sidebar with a filter, on-page links, prev/next, light/dark) and the guide components
+  (step-through scenes, copy buttons, tables, phone fit).
+- `assets/nav.js`: the site map. Guides, their parts (sidebar groups) and pages. Add every new page here.
+- `lmcache/`: "LMCache explained". `index.html` is the overview; one file per chapter. Chapters 1 to 8
+  cover vLLM, 9 to 12 (`sglang-*.html`) cover SGLang. Pages are 15 to 100 KB: grep them and read line ranges.
+- `sglang-lmcache/index.html`: redirect stub for the old SGLang guide URL (now part 2 of `lmcache/`).
+- `.claude/skills/new-guide/`: the `/new-guide` skill (study-buddy workflow), `template.html` (a chapter
+  page with every component), `template-overview.html` and `check.cjs` (Playwright QA).
 
 ## Adding or changing a guide
 
 Use the `new-guide` skill. In short: research from pinned source commits, cite `path:line` for every
-claim, follow one concrete example through every chapter, build from `template.html`, pass
-`check.cjs`, add a card to `index.html`.
+claim, follow one concrete example through every chapter, build each page from the templates, add it
+to `assets/nav.js`, pass `check.cjs`.
 
-Keep each guide self-contained in `<slug>/index.html`. Don't add frameworks, bundlers or shared CSS:
-a guide must keep working when another one changes.
+A page holds only its own content; don't add frameworks or bundlers. A change to `assets/` affects
+every page, so check the whole site after one. Keep old URLs working when a page moves (redirect stub,
+or the old-hash map at the top of `lmcache/index.html`).
 
-Check any page with:
+Check the whole site, or some pages or folders:
 
-    node .claude/skills/new-guide/check.cjs <slug>/index.html --shots --out <scratch dir>
+    node .claude/skills/new-guide/check.cjs [pages or dirs] --shots --out <scratch dir>

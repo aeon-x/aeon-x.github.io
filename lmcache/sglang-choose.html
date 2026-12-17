@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HiCache or LMCache · LMCache explained</title>
+<meta name="description" content="SGLang&#x27;s own tiers and the LMCache path answer the same hooks: where they differ, what each refuses to run with, and the pattern any external cache can follow.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="has-sb" data-guide="lmcache">
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk-a" d="M0 0L10 5L0 10z"/></marker>
+</defs></svg>
+<header id="top"></header>
+<div class="shell">
+<aside id="sb" aria-label="Guide pages"></aside>
+<main id="main">
+<div class="ch-hero band"><div class="wrap">
+    <div>
+      <div class="kicker">Chapter 12</div>
+      <h1>HiCache or LMCache</h1>
+      <p class="lede">SGLang can grow its GPU tree downward in two ways that cannot be combined: HiCache, its own host pool and storage tier inside the SGLang process, or LMCache, a separate server. Both answer the same tree hooks. This chapter compares them, lists what <code>--enable-lmcache</code> refuses to run with, and names the pattern behind both.</p>
+      <nav class="onpage" aria-label="On this page"></nav>
+    </div>
+    <figure class="scene" id="choose-hero" aria-label="HiCache and LMCache side by side" data-pace="3800">
+      <div class="stage">
+        <svg viewBox="0 0 460 320" role="img" aria-label="Left, HiCache: the SGLang process holds the GPU tree and a host pool, above an L3 storage backend. Right, LMCache: the SGLang process holds the GPU tree, a separate LMCache server holds L1, above L2 storage. After a restart, HiCache's host pool is gone and LMCache's L1 remains.">
+          <text class="b" x="16" y="26">HiCache</text><text class="b" x="244" y="26">LMCache</text>
+          <rect class="grp" data-hi="2" x="16" y="38" width="200" height="146" rx="10"/><text class="sm" x="28" y="56">SGLang process</text>
+          <rect class="bx c1" data-hi="1" x="28" y="66" width="176" height="42" rx="7"/><text class="b" x="40" y="92">GPU tree</text>
+          <rect class="bx c2" data-hi="2" data-dim="4" x="28" y="124" width="176" height="42" rx="7"/><text class="b" x="40" y="150" data-dim="4">host pool (L2)</text>
+          <rect class="bx c3" data-hi="3" x="16" y="220" width="200" height="42" rx="7"/><text class="b" x="28" y="246">L3 storage backend</text>
+          <path class="ln" d="M116 108V124"/><path class="ln" d="M116 184V220"/>
+
+          <rect class="grp" x="244" y="38" width="200" height="82" rx="10"/><text class="sm" x="256" y="56">SGLang process</text>
+          <rect class="bx c1" data-hi="1" x="256" y="66" width="176" height="42" rx="7"/><text class="b" x="268" y="92">GPU tree</text>
+          <rect class="grp" data-hi="2" x="244" y="132" width="200" height="72" rx="10"/><text class="sm" x="256" y="150">LMCache server</text>
+          <rect class="bx c2" data-hi="2" x="256" y="156" width="176" height="38" rx="7"/><text class="b" x="268" y="180">L1 host memory</text>
+          <rect class="bx c3" data-hi="3" x="244" y="220" width="200" height="42" rx="7"/><text class="b" x="256" y="246">L2 adapters</text>
+          <path class="ln" d="M344 120V132"/><path class="ln" d="M344 204V220"/>
+          <text class="b" x="116" y="296" text-anchor="middle" data-show="4">host pool lost</text>
+          <text class="b" x="344" y="296" text-anchor="middle" data-show="4">L1 kept</text>
+        </svg>
+      </div>
+      <ol class="caps">
+        <li>Both keep SGLang's GPU radix tree on top, and feed it through the same hooks.</li>
+        <li>HiCache's host tier is memory owned by the SGLang process. LMCache's L1 belongs to a separate server process.</li>
+        <li>Both can put storage underneath: HiCache's L3 backends, or LMCache's L2 adapters.</li>
+        <li>Restart SGLang: HiCache's host pool goes with the process; LMCache's server, and its L1, are still there.</li>
+      </ol>
+    </figure>
+  </div></div>
+
+  <div class="band"><div class="wrap">
+
+    <section class="sec" id="choose-hicache"><h2>HiCache is the same tree with a host pool and a storage tier, all inside SGLang</h2>
+      <p>There is no separate HiCache tree class at this commit. With <code>--enable-hierarchical-cache</code>, the factory builds the usual <code>UnifiedRadixCache</code> and calls <code>init_hicache</code>, which attaches a cache controller, host pools and, if configured, a storage backend. Each tree node then has a host value next to its device value. <span class="src">mem_cache/registry.py:232 · mem_cache/unified_radix_cache.py:671 · mem_cache/hybrid_cache/hybrid_cache_controller.py:366</span></p>
+      <div class="cards">
+        <div class="card"><span class="tag">GPU to host</span><p>Write policy <code>write_through</code> by default: a node is backed up to host on its first hit; <code>write_through_selective</code> waits for the second; <code>write_back</code> backs up on eviction. <span class="src">mem_cache/unified_radix_cache.py:782</span></p></div>
+        <div class="card"><span class="tag">Host to GPU</span><p>Load-back copies run on their own stream, layer by layer, so loading layer N+1 overlaps computing layer N. <span class="src">managers/cache_controller.py:107 · docs/docs/advanced_features/hicache_design.mdx:148</span></p></div>
+        <div class="card"><span class="tag">Storage to host</span><p>A prefetch starts from 256 tokens and gives up after 1.0 s plus 0.25 s per 1,024 tokens under the default <code>timeout</code> policy. <span class="src">mem_cache/unified_radix_cache.py:701, :3568</span></p></div>
+        <div class="card"><span class="tag">Threads</span><p>Prefetch, prefetch I/O, prefetch sync and backup threads run inside the scheduler process. <span class="src">managers/cache_controller.py:566</span></p></div>
+      </div>
+      <table>
+        <tr><th>Flag</th><th>Default</th></tr>
+        <tr><td><code>--enable-hierarchical-cache</code></td><td>off</td></tr>
+        <tr><td><code>--hicache-host-memory-mode</code></td><td><code>cache</code> (L2 is a tier); <code>buffer_only</code> uses host memory only for staging, and is the default when the GPU shares memory with the host and a backend is set</td></tr>
+        <tr><td><code>--hicache-ratio</code> / <code>--hicache-size</code></td><td>ratio 2.0 of the GPU pool in cache mode / 0 (use the ratio)</td></tr>
+        <tr><td><code>--hicache-write-policy</code></td><td><code>write_through</code></td></tr>
+        <tr><td><code>--hicache-io-backend</code> / <code>--hicache-mem-layout</code></td><td><code>kernel</code> / <code>page_first</code></td></tr>
+        <tr><td><code>--hicache-storage-backend</code></td><td>none; 16 choices, e.g. <code>file</code>, <code>mooncake</code>, <code>hf3fs</code>, <code>nixl</code>, <code>aibrix</code>, <code>dynamic</code></td></tr>
+        <tr><td><code>--hicache-storage-prefetch-policy</code></td><td><code>timeout</code>; or <code>best_effort</code>, <code>wait_complete</code></td></tr>
+      </table>
+      <p class="src">arg_groups/fields/memory.py:109, :113, :122, :126, :137, :144, :151, :166, :190 · docs/docs/advanced_features/hicache_design.mdx:189</p>
+    </section>
+
+    <section class="sec" id="choose-compare"><h2>Where they differ: who owns host memory, what survives, and how long a request waits</h2>
+      <table>
+        <tr><th></th><th>HiCache</th><th>LMCache</th></tr>
+        <tr><td>Host memory owner</td><td>The SGLang process: L2 is private to one instance</td><td>The LMCache server process</td></tr>
+        <tr><td>Survives an SGLang restart</td><td>L2 no; L3 only if the backend persists</td><td>Yes: the server keeps running</td></tr>
+        <tr><td>Shared across instances</td><td>Only through L3, if configured to span them</td><td>Any instance connected to the same server <i>(inferred, not run)</i></td></tr>
+        <tr><td>Unit</td><td>Pages of <code>--page-size</code></td><td>Chunks of 256 tokens; only full chunks are stored</td></tr>
+        <tr><td>Slow storage</td><td>Prefetch stops at the policy's deadline; the request proceeds with what arrived</td><td>The request waits in the queue until the server answers</td></tr>
+        <tr><td>Load into GPU</td><td>Layer by layer, overlapped with compute</td><td>One retrieve; the forward stream waits for all of it</td></tr>
+        <tr><td>Storage backends</td><td>SGLang's own list</td><td>LMCache's L2 adapters: file system, S3, Valkey, Mooncake, NIXL, peer-to-peer and more</td></tr>
+      </table>
+      <p class="src">docs/docs/advanced_features/hicache_design.mdx:19, :61, :148 · mem_cache/storage/lmcache/README.md:32 · lmcache/v1/distributed/l2_adapters/ · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:232, :892 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1157</p>
+    </section>
+
+    <section class="sec" id="choose-support"><h2><code>--enable-lmcache</code> refuses a long list of features that HiCache supports</h2>
+      <table>
+        <tr><th>Feature</th><th>With LMCache</th><th>With HiCache</th><th>Source (LMCache rule)</th></tr>
+        <tr><td>HiCache itself</td><td>Refused: mutually exclusive</td><td>—</td><td><span class="src">arg_groups/kv_cache_hook.py:649</span></td></tr>
+        <tr><td>Radix cache disabled</td><td>Refused</td><td>Needs the tree too</td><td><span class="src">:659</span></td></tr>
+        <tr><td>Speculative decoding</td><td>Refused</td><td>Supported; draft models get their own host pools</td><td><span class="src">:664</span></td></tr>
+        <tr><td>DP attention</td><td>Refused</td><td>No such rule found</td><td><span class="src">:668</span></td></tr>
+        <tr><td><code>--dcp-size</code> &gt; 1</td><td>Refused</td><td>Supported, with limits on drafts</td><td><span class="src">:672 · arg_groups/hicache_hook.py:241</span></td></tr>
+        <tr><td>Streaming sessions</td><td>Refused</td><td>—</td><td><span class="src">arg_groups/kv_cache_hook.py:677</span></td></tr>
+        <tr><td>Prefill/decode disaggregation</td><td>Refused: colocated only</td><td>Supported on both sides</td><td><span class="src">:685</span></td></tr>
+        <tr><td>Unified memory</td><td>Refused: LMCache would get virtual ids</td><td>Supported</td><td><span class="src">:805</span></td></tr>
+        <tr><td>KV-cache sharding, int8 Mamba checkpoints</td><td>Refused</td><td>—</td><td><span class="src">arg_groups/kv_shard_hook.py:270 · arg_groups/mamba_hook.py:94</span></td></tr>
+        <tr><td>Diffusion LLM inference</td><td>LMCache silently turned off, with a warning</td><td>—</td><td><span class="src">arg_groups/dllm_hook.py:76</span></td></tr>
+        <tr><td>Multimodal media prefixes, retraction backup</td><td>Not supported by the subclass</td><td>—</td><td><span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:54, :397</span></td></tr>
+      </table>
+      <p class="src">HiCache column: docs/docs/advanced_features/hicache_design.mdx:153, :161 · docs/docs/advanced_features/unified_memory.mdx:116</p>
+      <p>Turning LMCache on also disables one SGLang fast path: the prefill shared-read barrier is kept, because offload copies are ordered only behind the schedule stream. <span class="src">model_executor/runner_utils/shared_read_event.py:33</span></p>
+    </section>
+
+    <section class="sec" id="choose-when"><h2>Choosing: LMCache for a cache that outlives SGLang, HiCache for feature coverage</h2>
+      <div class="compare">
+        <div><h3>Choose LMCache when</h3><p>The cache must survive SGLang restarts and upgrades, the same LMCache server and storage already serve vLLM, or you want LMCache's L2 adapters and controls. Accept: no speculative decoding, DP attention, PD disaggregation or unified memory, full chunks only, and a request that waits for slow storage.</p></div>
+        <div><h3>Choose HiCache when</h3><p>You need any of the features LMCache refuses, prefetch deadlines, or layer-overlapped loads. Accept: host memory private to each instance and lost on restart; sharing only through an L3 backend.</p></div>
+      </div>
+      <p>The SGLang docs call LMCache "an alternative solution to HiCache" and give no further guidance; the table above is drawn from the code. <span class="src">docs/docs/advanced_features/hicache_design.mdx:175</span></p>
+    </section>
+
+    <section class="sec" id="choose-pattern"><h2>The pattern: a storage tier is a radix-tree subclass that answers HiCache's hooks</h2>
+      <p>The scheduler decides when: at arrival, at each admission pass, at the start of a step, at checkpoints. The tree decides how. That is a template method: <code>BasePrefixCache</code> fixes the call points, and each tier fills them in. FlexKV follows the same pattern from the older <code>RadixCache</code>: <code>FlexKVRadixCache</code> overrides <code>init_load_back</code>, <code>checkpoint</code>, <code>prefetch_from_storage</code> and <code>check_prefetch_progress</code>. <span class="src">mem_cache/storage/flexkv/flexkv_radix_cache.py:74, :283, :389, :497, :506</span></p>
+      <p>To plug in another external cache, the LMCache subclass is the recipe:</p>
+      <ol class="flow">
+        <li><p><b>Subclass</b> <code>UnifiedRadixCache</code> and register it, with <code>register_radix_cache_backend</code> or a branch in the factory. <span class="src">mem_cache/registry.py:61</span></p></li>
+        <li><p><b>Answer</b> <code>prefetch_from_storage</code> and <code>check_prefetch_progress</code> without blocking: return False until the answer is in.</p></li>
+        <li><p><b>Report</b> the external hit as <code>host_hit_length</code> from <code>match_prefix</code>, so admission calls <code>init_load_back</code>.</p></li>
+        <li><p><b>Lock before allocating</b>, load into private pages, and publish them at <code>checkpoint</code>.</p></li>
+        <li><p><b>Store from tree pages</b> at <code>checkpoint</code>, and hold a lock until <code>check_hicache_events</code> sees the store finish.</p></li>
+        <li><p><b>Agree</b> every decision across TP and PP ranks with a MIN, and keep every rank's queue of operations in the same order.</p></li>
+        <li><p><b>Refuse</b> the features you do not handle in the argument checks, as <code>kv_cache_hook.py</code> does for LMCache. <span class="src">arg_groups/kv_cache_hook.py:648</span></p></li>
+      </ol>
+    </section>
+
+    <section class="sec" id="choose-unconfirmed"><h2>What this guide could not check</h2>
+      <p>Nothing here was run: there was no GPU. These points in particular rest on reading alone.</p>
+      <ul>
+        <li>Models with only sliding-window attention probably fail at startup with LMCache (<a href="sglang-integration.html#integration-hybrid">Chapter 11</a>).</li>
+        <li>What a request computes if its retrieve fails only after admission (<a href="sglang-integration.html#integration-fail">Chapter 11</a>).</li>
+        <li>Whether several SGLang instances sharing one LMCache server reuse each other's chunks in practice.</li>
+        <li>Whether pipeline parallelism works end to end on the LMCache path; the connector takes PP ranks, but no PP test was found.</li>
+        <li>HiCache with DP attention: no rule refuses it, but it was not checked further.</li>
+      </ul>
+    </section>
+
+  </div></div>
+
+<footer class="band"><div class="wrap"><p>Written from the source of SGLang (<code>main</code>, <code>17e1daa</code>) and LMCache (<code>dev</code>, <code>4089b52</code>). Nothing here was run: there was no GPU. Notes marked “Not confirmed” are read from code and could not be checked.</p></div></footer>
+</main>
+</div>
+<div id="scrim"></div>
+<script src="../assets/nav.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

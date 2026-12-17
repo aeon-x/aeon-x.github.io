@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The L1 manager · LMCache explained</title>
+<meta name="description" content="How the server&#x27;s own memory tier stages, admits, locks and evicts each chunk, and why every L2 adapter works through one L1.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="has-sb" data-guide="lmcache">
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk-a" d="M0 0L10 5L0 10z"/></marker>
+</defs></svg>
+<header id="top"></header>
+<div class="shell">
+<aside id="sb" aria-label="Guide pages"></aside>
+<main id="main">
+<div class="ch-hero band"><div class="wrap">
+    <div>
+      <div class="kicker">Chapter 6</div>
+      <h1>The L1 manager</h1>
+      <p class="lede">L1 is the LMCache server's own memory. Every chunk the engine stores lands there first, and every chunk reloaded from L2 passes through it. One state machine guards each chunk with a two-phase write and counted read locks; the medium underneath is only an allocator.</p>
+      <nav class="onpage" aria-label="On this page"></nav>
+    </div>
+    <figure class="scene" id="l1-hero" aria-label="The write path into L1" data-pace="3600">
+      <div class="stage">
+        <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="An engine store is routed by the write policy, staged in L1, filled by a GPU copy, admitted, and written through to L2">
+          <rect class="bx gpu" data-hi="1,4" x="10" y="14" width="170" height="104" rx="8"/>
+          <text class="b" x="22" y="38">Engine GPU</text><text class="sm" x="22" y="56">vLLM / SGLang</text>
+          <g class="fgpu"><rect x="22" y="68" width="30" height="22" rx="3"/><rect x="58" y="68" width="30" height="22" rx="3"/><rect x="94" y="68" width="30" height="22" rx="3"/><rect x="130" y="68" width="14" height="22" rx="3"/></g>
+          <text class="sm" x="22" y="108">3 full chunks + tail</text>
+
+          <rect class="bx" data-hi="1-3" x="220" y="14" width="410" height="104" rx="8"/>
+          <text class="b" x="234" y="38">StorageManager</text><text class="sm mono" x="234" y="56">tag storage_manager</text>
+          <rect class="bx" data-hi="2" x="400" y="26" width="218" height="80" rx="6"/>
+          <text class="b" x="412" y="48">DefaultWritePolicy</text>
+          <text class="sm" x="412" y="68">full → first L1</text><text class="sm" x="412" y="86">unfull → _unfull_chunks</text>
+
+          <rect class="bx l1" data-hi="3-5" x="10" y="160" width="400" height="170" rx="8"/>
+          <text class="b" x="170" y="182">L1 _default</text><text class="sm" x="170" y="198">DRAM · first L1</text>
+          <rect class="ln dash soft" data-hi="3,4" x="24" y="206" width="170" height="110" rx="6"/>
+          <text class="b" x="36" y="226">staging</text><text class="sm" x="36" y="242">write-locked, hidden</text>
+          <g data-show="3"><rect class="ln soft" x="36" y="256" width="30" height="22" rx="3"/><rect class="ln soft" x="74" y="256" width="30" height="22" rx="3"/><rect class="ln soft" x="112" y="256" width="30" height="22" rx="3"/></g>
+          <g class="fl1" data-show="4"><rect x="36" y="256" width="30" height="22" rx="3"/><rect x="74" y="256" width="30" height="22" rx="3"/><rect x="112" y="256" width="30" height="22" rx="3"/></g>
+          <text class="sm" x="36" y="302" data-show="3-4">empty buffers</text>
+          <rect class="ln dash soft" data-hi="5" x="226" y="206" width="170" height="110" rx="6"/>
+          <text class="b" x="238" y="226">resident</text><text class="sm" x="238" y="242">readable, evictable</text>
+          <g class="fl1" data-show="5-"><rect x="238" y="256" width="30" height="22" rx="3"/><rect x="276" y="256" width="30" height="22" rx="3"/><rect x="314" y="256" width="30" height="22" rx="3"/></g>
+
+          <rect class="bx l1" data-hi="2-5" x="430" y="160" width="200" height="170" rx="8"/>
+          <text class="b" x="444" y="182">L1 _unfull_chunks</text><text class="sm" x="444" y="198">DRAM · FIFO eviction</text>
+          <rect class="ln soft" data-show="3" x="444" y="256" width="14" height="22" rx="3"/>
+          <rect class="fl1" data-show="4-" x="444" y="256" width="14" height="22" rx="3"/>
+          <text class="sm" x="466" y="272" data-show="3-">tail chunk</text>
+          <text class="sm" x="444" y="312">never sent to L2</text>
+
+          <rect class="bx" data-hi="6" x="226" y="360" width="170" height="56" rx="7"/>
+          <text class="b" x="238" y="384">StoreController</text><text class="sm" x="238" y="402">read-lock, send</text>
+          <rect class="bx l2" data-hi="6" x="430" y="360" width="200" height="56" rx="7"/>
+          <text class="b" x="444" y="384">L2 adapters</text>
+          <g class="fl2" data-show="6"><rect x="540" y="376" width="22" height="18" rx="3"/><rect x="568" y="376" width="22" height="18" rx="3"/><rect x="596" y="376" width="22" height="18" rx="3"/></g>
+
+          <text class="sm" x="14" y="372" data-show="3">all-or-nothing: if one buffer</text>
+          <text class="sm" x="14" y="390" data-show="3">fails, every key gets</text>
+          <text class="sm mono" x="14" y="408" data-show="3">OUT_OF_MEMORY</text>
+
+          <path id="l1-h-req" class="ln" data-hi="1" d="M180 66H220" marker-end="url(#ar)"/>
+          <path id="l1-h-full" class="ln" data-hi="2" d="M260 118V146H150V206" marker-end="url(#ar)"/>
+          <text class="sm" x="196" y="140">full</text>
+          <path id="l1-h-tail" class="ln" data-hi="2" d="M560 118V160" marker-end="url(#ar)"/>
+          <text class="sm" x="568" y="144">tail</text>
+          <path id="l1-h-fill" class="ln dash" data-hi="4" d="M60 118V206" marker-end="url(#ar)"/>
+          <text class="sm" x="66" y="150" data-show="4">GPU copy</text>
+          <path id="l1-h-admit" class="ln" data-hi="5" d="M194 267H226" marker-end="url(#ar)"/>
+          <path id="l1-h-note" class="ln" data-hi="5,6" d="M311 316V360" marker-end="url(#ar)"/>
+          <text class="sm mono" x="318" y="348" data-show="5-">write finished</text>
+          <path id="l1-h-l2" class="ln" data-hi="6" d="M396 388H430" marker-end="url(#ar)"/>
+
+          <circle class="tok" r="8" data-path="l1-h-req" data-step="1"/>
+          <circle class="tok" r="7" data-path="l1-h-full" data-step="2"/>
+          <circle class="tok" r="7" data-path="l1-h-full" data-step="2" data-delay="250"/>
+          <circle class="tok" r="7" data-path="l1-h-full" data-step="2" data-delay="500"/>
+          <circle class="tok" r="6" data-path="l1-h-tail" data-step="2" data-delay="300"/>
+          <circle class="tok" r="8" data-path="l1-h-fill" data-step="4"/>
+          <circle class="tok l1" r="8" data-path="l1-h-admit" data-step="5" data-dur="700"/>
+          <circle class="tok l1" r="8" data-path="l1-h-note" data-step="5" data-delay="700"/>
+          <circle class="tok l1" r="8" data-path="l1-h-l2" data-step="6" data-dur="800"/>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 646" role="img" aria-label="An engine store is routed by the write policy, staged in L1, filled by a GPU copy, admitted, and written through to L2">
+          <rect class="bx gpu" data-hi="1,4" x="10" y="10" width="340" height="64" rx="8"/>
+          <text class="b" x="22" y="34">Engine GPU</text><text class="sm" x="22" y="54">vLLM / SGLang</text>
+          <g class="fgpu"><rect x="214" y="20" width="30" height="22" rx="3"/><rect x="250" y="20" width="30" height="22" rx="3"/><rect x="286" y="20" width="30" height="22" rx="3"/><rect x="322" y="20" width="14" height="22" rx="3"/></g>
+          <text class="sm" x="214" y="62">3 full chunks + tail</text>
+
+          <rect class="bx" data-hi="1-3" x="48" y="96" width="302" height="120" rx="8"/>
+          <text class="b" x="60" y="118">StorageManager</text><text class="sm mono" x="196" y="118">tag storage_manager</text>
+          <rect class="bx" data-hi="2" x="60" y="128" width="278" height="78" rx="6"/>
+          <text class="b" x="72" y="150">DefaultWritePolicy</text>
+          <text class="sm" x="72" y="170">full → first L1</text><text class="sm" x="72" y="190">unfull → _unfull_chunks</text>
+
+          <rect class="bx l1" data-hi="2-5" x="190" y="240" width="160" height="94" rx="8"/>
+          <text class="b" x="200" y="262">L1 _unfull_chunks</text><text class="sm" x="200" y="280">DRAM · FIFO eviction</text>
+          <rect class="ln soft" data-show="3" x="200" y="290" width="14" height="20" rx="3"/>
+          <rect class="fl1" data-show="4-" x="200" y="290" width="14" height="20" rx="3"/>
+          <text class="sm" x="222" y="305" data-show="3-">tail chunk</text>
+          <text class="sm" x="200" y="326">never sent to L2</text>
+
+          <rect class="bx l1" data-hi="3-5" x="10" y="352" width="340" height="152" rx="8"/>
+          <text class="b" x="130" y="374">L1 _default</text><text class="sm" x="222" y="374">DRAM · first L1</text>
+          <rect class="ln dash soft" data-hi="3,4" x="22" y="386" width="144" height="108" rx="6"/>
+          <text class="b" x="40" y="408">staging</text><text class="sm" x="40" y="424">write-locked, hidden</text>
+          <g data-show="3"><rect class="ln soft" x="40" y="436" width="30" height="22" rx="3"/><rect class="ln soft" x="78" y="436" width="30" height="22" rx="3"/><rect class="ln soft" x="116" y="436" width="30" height="22" rx="3"/></g>
+          <g class="fl1" data-show="4"><rect x="40" y="436" width="30" height="22" rx="3"/><rect x="78" y="436" width="30" height="22" rx="3"/><rect x="116" y="436" width="30" height="22" rx="3"/></g>
+          <text class="sm" x="40" y="480" data-show="3-4">empty buffers</text>
+          <rect class="ln dash soft" data-hi="5" x="196" y="386" width="144" height="108" rx="6"/>
+          <text class="b" x="208" y="408">resident</text><text class="sm" x="208" y="424">readable, evictable</text>
+          <g class="fl1" data-show="5-"><rect x="208" y="436" width="30" height="22" rx="3"/><rect x="246" y="436" width="30" height="22" rx="3"/><rect x="284" y="436" width="30" height="22" rx="3"/></g>
+
+          <rect class="bx l2" data-hi="6" x="10" y="534" width="160" height="56" rx="7"/>
+          <text class="b" x="22" y="556">L2 adapters</text>
+          <g class="fl2" data-show="6"><rect x="22" y="566" width="22" height="16" rx="3"/><rect x="50" y="566" width="22" height="16" rx="3"/><rect x="78" y="566" width="22" height="16" rx="3"/></g>
+          <rect class="bx" data-hi="6" x="196" y="534" width="144" height="56" rx="7"/>
+          <text class="b" x="208" y="556">StoreController</text><text class="sm" x="208" y="576">read-lock, send</text>
+
+          <text class="sm" x="14" y="616" data-show="3">all-or-nothing: if one buffer fails, every key gets</text>
+          <text class="sm mono" x="14" y="634" data-show="3">OUT_OF_MEMORY</text>
+
+          <path id="l1-h-req-m" class="ln" data-hi="1" d="M160 74V96" marker-end="url(#ar)"/>
+          <path id="l1-h-full-m" class="ln" data-hi="2" d="M100 216V386" marker-end="url(#ar)"/>
+          <text class="sm" x="106" y="236">full</text>
+          <path id="l1-h-tail-m" class="ln" data-hi="2" d="M270 216V240" marker-end="url(#ar)"/>
+          <text class="sm" x="280" y="232">tail</text>
+          <path id="l1-h-fill-m" class="ln dash" data-hi="4" d="M30 74V386" marker-end="url(#ar)"/>
+          <text class="sm" x="36" y="300" data-show="4">GPU copy</text>
+          <path id="l1-h-admit-m" class="ln" data-hi="5" d="M166 447H196" marker-end="url(#ar)"/>
+          <path id="l1-h-note-m" class="ln" data-hi="5,6" d="M268 494V534" marker-end="url(#ar)"/>
+          <text class="sm mono" x="254" y="520" text-anchor="end" data-show="5-">write finished</text>
+          <path id="l1-h-l2-m" class="ln" data-hi="6" d="M196 562H170" marker-end="url(#ar)"/>
+
+          <circle class="tok" r="8" data-path="l1-h-req-m" data-step="1"/>
+          <circle class="tok" r="7" data-path="l1-h-full-m" data-step="2"/>
+          <circle class="tok" r="7" data-path="l1-h-full-m" data-step="2" data-delay="250"/>
+          <circle class="tok" r="7" data-path="l1-h-full-m" data-step="2" data-delay="500"/>
+          <circle class="tok" r="6" data-path="l1-h-tail-m" data-step="2" data-delay="300"/>
+          <circle class="tok" r="8" data-path="l1-h-fill-m" data-step="4"/>
+          <circle class="tok l1" r="8" data-path="l1-h-admit-m" data-step="5" data-dur="700"/>
+          <circle class="tok l1" r="8" data-path="l1-h-note-m" data-step="5" data-delay="700"/>
+          <circle class="tok l1" r="8" data-path="l1-h-l2-m" data-step="6" data-dur="800"/>
+        </svg>
+      </div>
+      <ol class="caps">
+        <li>The engine asks the server to store a request: three full chunks and an unfull tail. The request names keys; the bytes are still on the GPU.</li>
+        <li><code>DefaultWritePolicy</code> picks one L1 per key: full chunks to the first L1, the tail to the L1 tagged <code>_unfull_chunks</code>. An out-of-memory target is final; nothing spills to another L1.</li>
+        <li><code>reserve_write</code> allocates a buffer per key and parks it as a staging object under (key, writer tag), write-locked and invisible to readers. If any buffer cannot be allocated, every key in the call fails.</li>
+        <li>The GPU copy fills the buffers, asynchronously. Readers still cannot see them.</li>
+        <li><code>finish_write</code> admits each buffer as the resident object and tells the listeners that the write finished.</li>
+        <li>The first L1's store controller read-locks the new keys and writes them to L2 in the background. Tails never leave their L1.</li>
+      </ol>
+    </figure>
+  </div></div>
+  <div class="band"><div class="wrap">
+
+    <section class="sec" id="l1-new">
+      
+      <p>File references are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code> or <code>vllm/</code>.</p>
+    </section>
+
+    <section class="sec" id="l1-media">
+      <h2>One state machine, four media</h2>
+      <p><code>BaseL1Manager</code> owns keys, locks, staging, listeners and metrics. A subclass only builds the memory allocator and declares its memory tags. <span class="src">distributed/l1_manager/base.py:149</span></p>
+      <figure class="fig">
+        <div class="stage scroll">
+          <svg class="dk" viewBox="0 0 900 270" style="min-width:600px" role="img" aria-label="Four L1 subclasses share BaseL1Manager and differ only in where the bytes live">
+            <rect class="bx" x="20" y="16" width="860" height="66" rx="8"/>
+            <text class="b" x="36" y="42">BaseL1Manager</text>
+            <text class="sm" x="36" y="62">keys · write and read locks · staging · listeners · metrics · eviction hooks</text>
+            <path class="ln soft" d="M120 82V120M340 82V120M560 82V120M780 82V120"/>
+            <rect class="bx" x="20" y="120" width="200" height="50" rx="6"/><text class="b mono" x="34" y="142">DramL1Manager</text><text class="sm" x="34" y="160">tag (DRAM, LOCAL)</text>
+            <rect class="bx" x="240" y="120" width="200" height="50" rx="6"/><text class="b mono" x="254" y="142">DevDaxL1Manager</text><text class="sm" x="254" y="160">tag (CXL, LOCAL)</text>
+            <rect class="bx" x="460" y="120" width="200" height="50" rx="6"/><text class="b mono" x="474" y="142">GdsL1Manager</text><text class="sm" x="474" y="160">tag (GDS, LOCAL)</text>
+            <rect class="bx" x="680" y="120" width="200" height="50" rx="6"/><text class="b mono" x="694" y="142">ShadowL1Manager</text><text class="sm" x="694" y="160">borrowed segment, SHADOW</text>
+            <rect class="bx l1" x="20" y="190" width="200" height="66" rx="6"/><text class="b" x="34" y="214">pinned host DRAM</text><text class="sm" x="34" y="234">lazy growth, hugepages,</text><text class="sm" x="34" y="250">shared memory, mlock</text>
+            <rect class="bx l1" x="240" y="190" width="200" height="66" rx="6"/><text class="b" x="254" y="214">CXL Device-DAX</text><text class="sm" x="254" y="234">a mapped arena at</text><text class="sm" x="254" y="250">path + offset_gb</text>
+            <rect class="bx l1" x="460" y="190" width="200" height="66" rx="6"/><text class="b" x="474" y="214">NVMe slab</text><text class="sm" x="474" y="234">through GPUDirect Storage,</text><text class="sm" x="474" y="250">one per process</text>
+            <rect class="ln dash" x="680" y="190" width="200" height="66" rx="6"/><text class="b" x="694" y="214">no memory of its own</text><text class="sm" x="694" y="234">leases on a peer's dram,</text><text class="sm" x="694" y="250">cxl or gds segment</text>
+            <path class="ln" d="M120 170V188" marker-end="url(#ar)"/><path class="ln" d="M340 170V188" marker-end="url(#ar)"/><path class="ln" d="M560 170V188" marker-end="url(#ar)"/><path class="ln" d="M780 170V188" marker-end="url(#ar)"/>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 420" role="img" aria-label="Four L1 subclasses share BaseL1Manager and differ only in where the bytes live">
+            <rect class="bx" x="10" y="10" width="340" height="80" rx="8"/>
+            <text class="b" x="24" y="34">BaseL1Manager</text>
+            <text class="sm" x="24" y="56">keys · write and read locks · staging ·</text>
+            <text class="sm" x="24" y="74">listeners · metrics · eviction hooks</text>
+            <path class="ln soft" d="M18 90V377M18 143H30M18 221H30M18 299H30M18 377H30"/>
+            <rect class="bx" x="30" y="110" width="128" height="66" rx="6"/><text class="b mono" x="40" y="136">DramL1Manager</text><text class="sm" x="40" y="156">tag (DRAM, LOCAL)</text>
+            <rect class="bx" x="30" y="188" width="128" height="66" rx="6"/><text class="b mono" x="40" y="214">DevDaxL1Manager</text><text class="sm" x="40" y="234">tag (CXL, LOCAL)</text>
+            <rect class="bx" x="30" y="266" width="128" height="66" rx="6"/><text class="b mono" x="40" y="292">GdsL1Manager</text><text class="sm" x="40" y="312">tag (GDS, LOCAL)</text>
+            <rect class="bx" x="30" y="344" width="128" height="66" rx="6"/><text class="b mono" x="40" y="366">ShadowL1Manager</text><text class="sm" x="40" y="384">borrowed segment,</text><text class="sm" x="40" y="400">SHADOW</text>
+            <rect class="bx l1" x="176" y="110" width="174" height="66" rx="6"/><text class="b" x="188" y="132">pinned host DRAM</text><text class="sm" x="188" y="150">lazy growth, hugepages,</text><text class="sm" x="188" y="166">shared memory, mlock</text>
+            <rect class="bx l1" x="176" y="188" width="174" height="66" rx="6"/><text class="b" x="188" y="210">CXL Device-DAX</text><text class="sm" x="188" y="228">a mapped arena at</text><text class="sm" x="188" y="244">path + offset_gb</text>
+            <rect class="bx l1" x="176" y="266" width="174" height="66" rx="6"/><text class="b" x="188" y="288">NVMe slab</text><text class="sm" x="188" y="306">through GPUDirect</text><text class="sm" x="188" y="322">Storage, one per process</text>
+            <rect class="ln dash" x="176" y="344" width="174" height="66" rx="6"/><text class="b" x="188" y="366">no memory of its own</text><text class="sm" x="188" y="384">leases on a peer's dram,</text><text class="sm" x="188" y="400">cxl or gds segment</text>
+            <path class="ln" d="M158 143H174" marker-end="url(#ar)"/><path class="ln" d="M158 221H174" marker-end="url(#ar)"/><path class="ln" d="M158 299H174" marker-end="url(#ar)"/><path class="ln" d="M158 377H174" marker-end="url(#ar)"/>
+          </svg>
+        </div>
+        <figcaption>Every medium plugs into the same state machine. The factory picks the subclass from the <code>type</code> field. <span class="src">distributed/l1_manager/factory.py:16</span></figcaption>
+      </figure>
+      <table>
+        <thead><tr><th><code>type</code></th><th>Class</th><th>Own JSON fields (default)</th></tr></thead>
+        <tbody>
+          <tr><td><code>DRAM</code></td><td><code>DramL1Manager</code> <span class="src">l1_manager/dram.py:16</span></td><td><code>use_lazy</code> (true), <code>init_size_gb</code> (20), <code>shm_name</code>, <code>use_hugepages</code> (false), <code>mlock</code> (false)</td></tr>
+          <tr><td><code>DEVDAX</code></td><td><code>DevDaxL1Manager</code> <span class="src">l1_manager/devdax.py:25</span></td><td><code>path</code> (required), <code>offset_gb</code> (0), <code>shared</code></td></tr>
+          <tr><td><code>GDS</code></td><td><code>GdsL1Manager</code> <span class="src">l1_manager/gds.py:23</span></td><td><code>path</code>, <code>backend</code> (auto), <code>direct_io</code> (true), <code>io_concurrency</code> (0, range 0-4)</td></tr>
+          <tr><td><code>SHADOW</code></td><td><code>ShadowL1Manager</code> <span class="src">l1_manager/shadow.py:44</span></td><td><code>segment</code> (dram, cxl, gds)</td></tr>
+        </tbody>
+      </table>
+      <p>Every entry also takes <code>tag</code>, <code>size_gb</code>, <code>align_bytes</code> (4096), <code>read_ttl_seconds</code> (300), <code>write_ttl_seconds</code> (600) and an <code>eviction</code> object. Unknown fields are rejected, and only DRAM may use the tag <code>_default</code>. <span class="src">distributed/config.py:94</span></p>
+
+      <h3>Configuring several tiers</h3>
+      <p>Repeat <code>--l1-manager</code> once per tier; flag order is placement order. The legacy flags (<code>--l1-size-gb</code>, <code>--l1-devdax-path</code>, <code>--gds-l1-path</code>) still work, but not together with <code>--l1-manager</code>. <span class="src">distributed/config.py:1062</span></p>
+      <div class="cards">
+        <div class="card"><span class="tag">Startup check</span><h3>Tags are unique</h3><p>The first L1 cannot be SHADOW, because it receives engine writes.</p><p><span class="src">distributed/config.py:846</span></p></div>
+        <div class="card"><span class="tag">Startup check</span><h3>One GDS slab</h3><p>At most one GDS L1 per process.</p></div>
+        <div class="card"><span class="tag">Startup check</span><h3>No shared DAX range</h3><p>A DEVDAX range cannot be both an L1 and a <code>dax</code> L2 device. A second DEVDAX L1 over a mapped range is rejected, and the managers already built are closed.</p><p><span class="src">l1_manager/factory.py:43</span></p></div>
+        <div class="card"><span class="tag">Limit</span><h3>Shared DEVDAX refused</h3><p><code>shared</code> parses (eviction then defaults to <code>noop</code>) but the manager refuses it: "A shared Device-DAX L1 is not served yet".</p><p><span class="src">l1_manager/devdax.py:45</span></p></div>
+        <div class="card"><span class="tag">New</span><h3>OpenDS for GDS</h3><p>The GDS backend list now includes OpenDS.</p><p><span class="src">lmcache/v1/gpu_connector/gds_backends/opends.py</span></p></div>
+        <div class="card"><span class="tag">New</span><h3>SPDK changes DRAM</h3><p>When an L2 adapter uses the SPDK I/O engine, every DRAM L1 switches to hugepages with lazy allocation off.</p><p><span class="src">distributed/config.py:1397</span></p></div>
+      </div>
+    </section>
+
+    <section class="sec" id="l1-life">
+      <h2>A chunk is staged, admitted, then freed</h2>
+      <p>The write has two phases because the bytes arrive later, from an asynchronous GPU copy or an L2 load. Readers must never see a half-written buffer.</p>
+      <figure class="scene" id="l1-states" aria-label="Lifecycle of one L1 object" data-pace="3800">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 420" role="img" aria-label="State machine of an L1 object: staging, resident, read-locked, freed, quarantined">
+            <circle class="fink" cx="40" cy="205" r="8"/>
+            <rect class="bx l1" data-hi="1,5,6" x="110" y="170" width="180" height="70" rx="8"/>
+            <text class="b" x="124" y="196">staging</text><text class="sm" x="124" y="216">write-locked, hidden</text>
+            <rect class="bx l1" data-hi="2,3,4" x="400" y="60" width="170" height="70" rx="8"/>
+            <text class="b" x="414" y="86">resident</text><text class="sm" x="414" y="106">readable, evictable</text>
+            <rect class="bx l1" data-hi="3,5" x="700" y="60" width="180" height="70" rx="8"/>
+            <text class="b" x="714" y="86">read-locked</text><text class="sm" x="714" y="106">count ≥ 1, never evicted</text>
+            <rect class="bx" data-hi="4,5,6" x="700" y="290" width="180" height="80" rx="8"/>
+            <text class="b" x="714" y="318">freed</text><text class="sm" x="714" y="338">back to the allocator</text>
+            <rect class="bx l2" data-hi="6" x="110" y="320" width="180" height="70" rx="8"/>
+            <text class="b" x="124" y="346">quarantined</text><text class="sm" x="124" y="366">held until close()</text>
+
+            <path id="l1-s-res" class="ln" data-hi="1" d="M48 205H110" marker-end="url(#ar)"/>
+            <text class="sm mono" x="14" y="258">reserve_write</text>
+            <path id="l1-s-fin" class="ln" data-hi="2" d="M290 185C345 185 345 95 400 95" marker-end="url(#ar)"/>
+            <text class="sm mono" x="326" y="132" text-anchor="end">finish_write</text>
+            <path id="l1-s-rr" class="ln" data-hi="3" d="M570 80H700" marker-end="url(#ar)"/>
+            <text class="sm mono" x="588" y="72">reserve_read</text>
+            <path id="l1-s-fr" class="ln" data-hi="3" d="M700 112H570" marker-end="url(#ar)"/>
+            <text class="sm mono" x="592" y="128">finish_read</text>
+            <path id="l1-s-fwrr" class="ln" data-hi="5" d="M200 170V30H790V60" marker-end="url(#ar)"/>
+            <text class="sm mono" x="310" y="22">finish_write_and_reserve_read</text>
+            <path id="l1-s-tmp" class="ln" data-hi="5" d="M790 130V290" marker-end="url(#ar)"/>
+            <text class="sm" x="782" y="200" text-anchor="end">temporary object:</text>
+            <text class="sm mono" x="782" y="216" text-anchor="end">last finish_read</text>
+            <path id="l1-s-ev" class="ln" data-hi="4" d="M540 130V320H700" marker-end="url(#ar)"/>
+            <text class="sm" x="548" y="238">eviction or delete,</text><text class="sm" x="548" y="254">only with no read lock</text>
+            <path id="l1-s-del" class="ln" data-hi="6" d="M290 225H500V350H700" marker-end="url(#ar)"/>
+            <text class="sm mono" x="300" y="218">finish_write_and_delete</text>
+            <text class="sm" x="300" y="244">or write TTL expired, evicted</text>
+            <path id="l1-s-q" class="ln" data-hi="6" d="M200 240V320" marker-end="url(#ar)"/>
+            <text class="sm" x="208" y="276">still pinned by</text><text class="sm" x="208" y="292">an undrained transfer</text>
+            <path id="l1-s-cl" class="ln dash" data-hi="6" d="M290 382H790V370" marker-end="url(#ar)"/>
+            <text class="sm mono" x="560" y="400">close()</text>
+
+            <circle class="tok l1" r="8" data-path="l1-s-res" data-step="1"/>
+            <circle class="tok l1" r="8" data-path="l1-s-fin" data-step="2"/>
+            <circle class="tok" r="8" data-path="l1-s-rr" data-step="3"/>
+            <circle class="tok" r="8" data-path="l1-s-fr" data-step="3" data-delay="1500"/>
+            <circle class="tok" r="8" data-path="l1-s-ev" data-step="4"/>
+            <circle class="tok l2" r="8" data-path="l1-s-fwrr" data-step="5" data-dur="1800"/>
+            <circle class="tok" r="8" data-path="l1-s-tmp" data-step="5" data-delay="1900"/>
+            <circle class="tok" r="8" data-path="l1-s-del" data-step="6"/>
+            <circle class="tok" r="8" data-path="l1-s-q" data-step="6" data-delay="400"/>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 554" role="img" aria-label="State machine of an L1 object: staging, resident, read-locked, freed, quarantined">
+            <circle class="fink" cx="70" cy="18" r="8"/>
+            <rect class="bx l1" data-hi="1,5,6" x="28" y="56" width="150" height="60" rx="8"/>
+            <text class="b" x="40" y="80">staging</text><text class="sm" x="40" y="100">write-locked, hidden</text>
+            <rect class="bx l1" data-hi="2,3,4" x="28" y="226" width="150" height="60" rx="8"/>
+            <text class="b" x="40" y="250">resident</text><text class="sm" x="40" y="270">readable, evictable</text>
+            <rect class="bx l1" data-hi="3,5" x="220" y="226" width="110" height="76" rx="8"/>
+            <text class="b" x="230" y="250">read-locked</text><text class="sm" x="230" y="270">count ≥ 1,</text><text class="sm" x="230" y="288">never evicted</text>
+            <rect class="bx" data-hi="4,5,6" x="200" y="420" width="150" height="60" rx="8"/>
+            <text class="b" x="212" y="444">freed</text><text class="sm" x="212" y="464">back to the allocator</text>
+            <rect class="bx l2" data-hi="6" x="28" y="420" width="150" height="60" rx="8"/>
+            <text class="b" x="40" y="444">quarantined</text><text class="sm" x="40" y="464">held until close()</text>
+
+            <path id="l1-s-res-m" class="ln" data-hi="1" d="M70 26V56" marker-end="url(#ar)"/>
+            <text class="sm mono" x="80" y="44">reserve_write</text>
+            <path id="l1-s-fin-m" class="ln" data-hi="2" d="M70 116V226" marker-end="url(#ar)"/>
+            <text class="sm mono" x="78" y="176">finish_write</text>
+            <path id="l1-s-rr-m" class="ln" data-hi="3" d="M178 240H220" marker-end="url(#ar)"/>
+            <text class="sm mono" x="176" y="218" text-anchor="end">reserve_read</text>
+            <path id="l1-s-fr-m" class="ln" data-hi="3" d="M220 272H178" marker-end="url(#ar)"/>
+            <text class="sm mono" x="160" y="304" text-anchor="end">finish_read</text>
+            <path id="l1-s-fwrr-m" class="ln" data-hi="5" d="M178 70H344V250H330" marker-end="url(#ar)"/>
+            <text class="sm mono" x="190" y="46">finish_write_and_</text><text class="sm mono" x="190" y="62">reserve_read</text>
+            <path id="l1-s-tmp-m" class="ln" data-hi="5" d="M320 302V420" marker-end="url(#ar)"/>
+            <text class="sm" x="314" y="370" text-anchor="end">temporary object:</text>
+            <text class="sm mono" x="314" y="386" text-anchor="end">last finish_read</text>
+            <path id="l1-s-ev-m" class="ln" data-hi="4" d="M168 286V396H250V420" marker-end="url(#ar)"/>
+            <text class="sm" x="176" y="322">eviction or delete,</text><text class="sm" x="176" y="338">only with no read lock</text>
+            <path id="l1-s-del-m" class="ln" data-hi="6" d="M28 104H14V506H275V480" marker-end="url(#ar)"/>
+            <text class="sm mono" x="24" y="526">finish_write_and_delete</text>
+            <text class="sm" x="24" y="542">or write TTL expired, evicted</text>
+            <path id="l1-s-q-m" class="ln" data-hi="6" d="M28 104H14V450H28" marker-end="url(#ar)"/>
+            <text class="sm" x="24" y="362">still pinned by</text><text class="sm" x="24" y="378">an undrained transfer</text>
+            <path id="l1-s-cl-m" class="ln dash" data-hi="6" d="M178 466H200" marker-end="url(#ar)"/>
+            <text class="sm mono" x="189" y="494" text-anchor="middle">close()</text>
+
+            <circle class="tok l1" r="8" data-path="l1-s-res-m" data-step="1"/>
+            <circle class="tok l1" r="8" data-path="l1-s-fin-m" data-step="2"/>
+            <circle class="tok" r="8" data-path="l1-s-rr-m" data-step="3"/>
+            <circle class="tok" r="8" data-path="l1-s-fr-m" data-step="3" data-delay="1500"/>
+            <circle class="tok" r="8" data-path="l1-s-ev-m" data-step="4"/>
+            <circle class="tok l2" r="8" data-path="l1-s-fwrr-m" data-step="5" data-dur="1800"/>
+            <circle class="tok" r="8" data-path="l1-s-tmp-m" data-step="5" data-delay="1900"/>
+            <circle class="tok" r="8" data-path="l1-s-del-m" data-step="6"/>
+            <circle class="tok" r="8" data-path="l1-s-q-m" data-step="6" data-delay="400"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li><code>reserve_write(keys, is_temporary, layout_desc, tag)</code> allocates a buffer per key and parks it as a staging object under (key, tag). It is write-locked and invisible to readers. <span class="src">l1_manager/base.py:506</span></li>
+          <li>Once the writer has filled the buffer, <code>finish_write(keys, tag)</code> admits it as the resident object. Listeners get <code>on_l1_keys_write_finished</code>, unless the object is temporary. <span class="src">base.py:630</span></li>
+          <li>Readers wrap their use in <code>reserve_read</code> / <code>finish_read</code>. The read lock is counted: one call may take up to 128 locks per key, one per TP worker that reads it. <span class="src">base.py:325, :410, :41</span></li>
+          <li>Eviction or <code>delete</code> frees a resident object only when no read lock is held. <span class="src">base.py:790</span></li>
+          <li>Prefetch uses <code>finish_write_and_reserve_read</code>: admit and read-lock in one critical section, so eviction cannot slip in between. An object reserved as temporary is freed when its last reader calls <code>finish_read</code>. <span class="src">base.py:704</span></li>
+          <li>A failed engine store calls <code>finish_write_and_delete</code> (via <code>StorageManager.abort_write</code>): the staging buffer is dropped without ever being admitted. A staging object whose write lock expired is evictable. If its buffer is still pinned by an undrained transfer, it is quarantined instead of freed. <span class="src">base.py:854, :1304</span></li>
+        </ol>
+      </figure>
+      <div class="callout"><b>A full L1 never blocks</b>
+        <p>Allocation is all-or-nothing per call. If the allocator cannot supply every buffer, each key in the batch gets <code>OUT_OF_MEMORY</code> and the partial allocations are freed. Nothing is evicted on the spot; the eviction thread frees space later. <span class="src">l1_manager/base.py:587</span></p>
+      </div>
+    </section>
+
+    <section class="sec" id="l1-tags">
+      <h2>Writers stage by tag; the first admission wins</h2>
+      <p>Staging is keyed by writer tag, so different writers can stage the same key at once. The first one admitted wins; a later admission throws its own buffer away and still reports <code>SUCCESS</code>.</p>
+      <table>
+        <thead><tr><th>Writer</th><th>Tag</th><th>Source</th></tr></thead>
+        <tbody>
+          <tr><td>Engine store (<code>StorageManager</code>)</td><td><code>storage_manager</code></td><td><span class="src">distributed/storage_manager.py:97</span></td></tr>
+          <tr><td>Prefetch request</td><td><code>prefetch:&lt;request_id&gt;</code></td><td><span class="src">distributed/storage_controllers/prefetch_controller.py:99</span></td></tr>
+          <tr><td>Serde L2 wrapper</td><td><code>serde_wrapper</code></td><td><span class="src">distributed/l2_adapters/serde_wrapper.py:73</span></td></tr>
+        </tbody>
+      </table>
+      <div class="compare">
+        <div><h3>Engine store of a resident key</h3><p>Gets <code>KEY_NOT_WRITABLE</code>. A chunk is never written twice.</p></div>
+        <div><h3>Prefetch of a key that lands meanwhile</h3><p>Reserves with <code>allow_resident=True</code>. If another request admits the key first, admission keeps the resident copy and read-locks that one instead.</p></div>
+      </div>
+    </section>
+
+    <section class="sec" id="l1-locks">
+      <h2>Locks expire, and pinned buffers are quarantined</h2>
+      <div class="cards">
+        <div class="card"><h3>Two TTL locks per object</h3><p>One write lock and one counted read lock, both <code>TTLLock</code>s using the L1's <code>write_ttl_seconds</code> (600) and <code>read_ttl_seconds</code> (300).</p></div>
+        <div class="card"><h3>Expired writes are reclaimable</h3><p>An expired write reservation makes the staging object evictable. A new writer with the same tag inherits the buffer, with a warning.</p></div>
+        <div class="card"><h3>What eviction may take</h3><p><code>is_key_evictable</code>: a resident object with no read lock, or a staging object whose write lock expired.</p><p><span class="src">l1_manager/base.py:999</span></p></div>
+        <div class="card"><h3>Quarantine</h3><p>A staging buffer still pinned by an undrained transfer stays out of the allocator until <code>close</code>. Watch the <code>lmcache_mp.l1_quarantined_bytes</code> gauge.</p><p><span class="src">base.py:1304</span></p></div>
+        <div class="card"><h3>Temporary objects</h3><p>Reserved with <code>is_temporary</code>, deleted when the last reader calls <code>finish_read</code>. Prefetch uses this under the <code>skip_l1</code> prefetch policy.</p></div>
+      </div>
+    </section>
+
+    <section class="sec" id="l1-owner">
+      <h2>Each object remembers which L1 holds it</h2>
+      <ol class="flow">
+        <li><div>Each manager draws a process-local <code>l1_manager_id</code>. <span class="src">l1_manager/base.py:44</span></div></li>
+        <li><div><code>reserve_write</code> stamps it on every <code>MemoryObj</code>. <span class="src">base.py:603</span></div></li>
+        <li><div><code>StorageManager.finish_write(keys, l1_owners)</code> and read completion route by that owner, without asking the write policy again. <span class="src">distributed/storage_manager.py:349</span></div></li>
+        <li><div>With several L1s, an engine retrieve carries owners from its prefetch session. A read without owners probes the L1s in order and logs a warning. <span class="src">lmcache/v1/multiprocess/engine_context.py:631</span> <span class="src">distributed/storage_manager.py:1515</span></div></li>
+      </ol>
+    </section>
+
+    <section class="sec" id="l1-place">
+      <h2>Full chunks go to the first L1, tails to their own</h2>
+      <p><code>StorageManager</code> builds one eviction controller and one store controller per L1, and one prefetch controller for all of them. <code>reserve_write</code> asks the write policy for a target per key, checks every key is placed exactly once, then reserves in each target. <span class="src">distributed/storage_manager.py:128, :285</span></p>
+      
+      <div class="compare">
+        <div><h3><code>--unfull-chunk-l1-size-gb 0</code> (default)</h3><p>The server stores no unfull chunks at all, and lookups skip them. <span class="src">lmcache/v1/multiprocess/engine_context.py:542</span></p><p>If tails did reach the policy without the tail L1, they would go to the first L1 with a warning. <span class="src">write_policy.py:120-133</span></p></div>
+        <div class="pick"><h3>Size above 0</h3><p>The config appends a DRAM L1 tagged <code>_unfull_chunks</code> after the configured ones. It copies the first L1's TTLs, lazy settings and alignment, with no shared memory or hugepages. <span class="src">distributed/config.py:181, :1083</span></p><p>Eviction is fixed: FIFO, triggered at 95% usage, removing 5% of its keys per pass. <span class="src">config.py:835</span></p></div>
+      </div>
+      <div class="cards">
+        <div class="card"><h3>Tails never reach L2</h3><p>The store controller drops unfull-chunk keys either way. <span class="src">distributed/storage_controllers/store_controller.py:658</span></p></div>
+        <div class="card"><h3>P2P refuses two L1s</h3><p>The extra tail L1 makes two L1s, so P2P will not start with it. <span class="src">distributed/config.py:1013</span></p></div>
+        <div class="card"><h3>Extra tiers sit idle</h3><p>A DEVDAX or GDS entry after DRAM is allocated but gets no traffic with the built-in policy.</p></div>
+      </div>
+    </section>
+
+    <section class="sec" id="l1-bind">
+      <h2>L2 binds to one L1</h2>
+      <p><code>resolve_l1_affinity</code> ties each L2 adapter to the first L1, in placement order, whose memory tags match the adapter's most preferred wanted tags. Most adapters want <code>(DRAM, LOCAL)</code>, then <code>(CXL, LOCAL)</code>. Stores, serde and prefetch reloads for that adapter all use that one L1. <span class="src">distributed/storage_controllers/utils.py:414</span> <span class="src">distributed/l2_adapters/config.py:393</span></p>
+      <figure class="scene" id="l1-bind-scene" aria-label="Engine writes, write-through and reloads with several L1s" data-pace="3800">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 440" role="img" aria-label="Engine writes go to the first L1, tails to _unfull_chunks, and every L2 adapter reads and writes through the first DRAM L1">
+            <rect class="bx gpu" data-hi="1" x="20" y="20" width="200" height="70" rx="8"/>
+            <text class="b" x="34" y="46">Engine GPU</text><text class="sm" x="34" y="66">store / retrieve (l1_owners)</text>
+            <rect class="bx" data-hi="1" x="300" y="20" width="320" height="70" rx="8"/>
+            <text class="b" x="314" y="46">StorageManager</text><text class="sm" x="314" y="66">DefaultWritePolicy · tag storage_manager</text>
+
+            <rect class="bx l1" data-hi="1-3" x="20" y="150" width="240" height="110" rx="8"/>
+            <text class="b" x="34" y="176">L1 _default · DRAM</text><text class="sm" x="34" y="196">first L1, (DRAM, LOCAL)</text><text class="sm" x="34" y="214">staging → resident → freed</text><text class="sm" x="34" y="232">eviction from config,</text><text class="sm" x="34" y="248">e.g. LRU 0.8 / 0.2</text>
+            <rect class="bx l1" data-hi="1" x="330" y="150" width="240" height="110" rx="8"/>
+            <text class="b" x="344" y="176">L1 _unfull_chunks</text><text class="sm mono" x="344" y="196">--unfull-chunk-l1-size-gb</text><text class="sm" x="344" y="214">FIFO 0.95 / 0.05</text><text class="sm" x="344" y="232">never to L2</text>
+            <rect class="bx l1" data-hi="4" data-dim="1-3" x="640" y="150" width="240" height="110" rx="8"/>
+            <text class="b" x="654" y="176" data-dim="1-3">L1 DEVDAX or GDS</text><text class="sm" x="654" y="196" data-dim="1-3">optional, after DRAM</text><text class="sm" x="654" y="214" data-dim="1-3">allocated, no traffic</text><text class="sm" x="654" y="232" data-dim="1-3">with the built-in policy</text>
+
+            <rect class="bx" data-hi="2" x="20" y="320" width="240" height="70" rx="8"/>
+            <text class="b" x="34" y="346">StoreController (per L1)</text><text class="sm" x="34" y="366">read-locks resident keys</text><text class="sm" x="34" y="382">cap trigger × (1 − ratio)</text>
+            <rect class="bx l2" data-hi="2,3" x="330" y="320" width="240" height="100" rx="8"/>
+            <text class="b" x="344" y="346">L2 adapters</text><text class="sm" x="344" y="366">bound to the first</text><text class="sm" x="344" y="382">(DRAM, LOCAL) L1 by</text><text class="sm mono" x="344" y="400">resolve_l1_affinity</text>
+            <rect class="bx" data-hi="3" x="640" y="320" width="240" height="100" rx="8"/>
+            <text class="b" x="654" y="346">PrefetchController</text><text class="sm" x="654" y="366">lock → lookup → plan</text><text class="sm" x="654" y="382">→ reserve prefetch:&lt;id&gt;</text><text class="sm" x="654" y="400">→ admit and read-lock</text>
+
+            <path id="l1-b-eng" class="ln" data-hi="1" d="M220 55H300" marker-end="url(#ar)"/>
+            <text class="sm" x="232" y="48">store</text>
+            <path id="l1-b-full" class="ln" data-hi="1" d="M380 90V120H140V150" marker-end="url(#ar)"/>
+            <text class="sm" x="160" y="114">full chunks</text>
+            <path id="l1-b-tail" class="ln" data-hi="1" d="M450 90V150" marker-end="url(#ar)"/>
+            <text class="sm" x="458" y="126">unfull chunks</text>
+            <path id="l1-b-note" class="ln" data-hi="2" d="M140 260V320" marker-end="url(#ar)"/>
+            <text class="sm" x="132" y="296" text-anchor="end">write finished</text>
+            <path id="l1-b-store" class="ln" data-hi="2" d="M260 355H330" marker-end="url(#ar)"/>
+            <text class="sm" x="264" y="346">async</text>
+            <path id="l1-b-load" class="ln" data-hi="3" d="M570 370H640" marker-end="url(#ar)"/>
+            <text class="sm" x="578" y="362">lookup,</text><text class="sm" x="578" y="388">load</text>
+            <path id="l1-b-reload" class="ln" data-hi="3" d="M760 320V300H200V260" marker-end="url(#ar)"/>
+            <text class="sm" x="420" y="294">stage + admit reloads</text>
+
+            <circle class="tok" r="8" data-path="l1-b-eng" data-step="1" data-dur="700"/>
+            <circle class="tok" r="7" data-path="l1-b-full" data-step="1" data-delay="700"/>
+            <circle class="tok" r="6" data-path="l1-b-tail" data-step="1" data-delay="900"/>
+            <circle class="tok l1" r="8" data-path="l1-b-note" data-step="2"/>
+            <circle class="tok l1" r="8" data-path="l1-b-store" data-step="2" data-delay="1200" data-dur="800"/>
+            <circle class="tok l2" r="8" data-path="l1-b-load" data-step="3" data-dur="800"/>
+            <circle class="tok l2" r="8" data-path="l1-b-reload" data-step="3" data-delay="800" data-dur="1800"/>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 626" role="img" aria-label="Engine writes go to the first L1, tails to _unfull_chunks, and every L2 adapter reads and writes through the first DRAM L1">
+            <rect class="bx gpu" data-hi="1" x="10" y="10" width="340" height="52" rx="8"/>
+            <text class="b" x="22" y="32">Engine GPU</text><text class="sm" x="22" y="50">store / retrieve (l1_owners)</text>
+            <rect class="bx" data-hi="1" x="10" y="92" width="340" height="52" rx="8"/>
+            <text class="b" x="22" y="114">StorageManager</text><text class="sm" x="22" y="132">DefaultWritePolicy · tag storage_manager</text>
+
+            <rect class="bx l1" data-hi="1-3" x="10" y="184" width="180" height="104" rx="8"/>
+            <text class="b" x="22" y="206">L1 _default · DRAM</text><text class="sm" x="22" y="224">first L1, (DRAM, LOCAL)</text><text class="sm" x="22" y="242">staging → resident → freed</text><text class="sm" x="22" y="260">eviction from config,</text><text class="sm" x="22" y="278">e.g. LRU 0.8 / 0.2</text>
+            <rect class="bx l1" data-hi="1" x="200" y="184" width="150" height="104" rx="8"/>
+            <text class="b" x="210" y="206">L1 _unfull_chunks</text><text class="sm mono" x="210" y="224">--unfull-chunk-</text><text class="sm mono" x="210" y="240">l1-size-gb</text><text class="sm" x="210" y="260">FIFO 0.95 / 0.05</text><text class="sm" x="210" y="278">never to L2</text>
+
+            <rect class="bx" data-hi="2" x="10" y="330" width="180" height="70" rx="8"/>
+            <text class="b" x="22" y="352">StoreController (per L1)</text><text class="sm" x="22" y="370">read-locks resident keys</text><text class="sm" x="22" y="388">cap trigger × (1 − ratio)</text>
+            <rect class="bx" data-hi="3" x="196" y="330" width="154" height="84" rx="8"/>
+            <text class="b" x="206" y="352">PrefetchController</text><text class="sm" x="206" y="370">lock → lookup → plan</text><text class="sm" x="206" y="388">→ reserve prefetch:&lt;id&gt;</text><text class="sm" x="206" y="406">→ admit and read-lock</text>
+            <rect class="bx l2" data-hi="2,3" x="10" y="456" width="340" height="74" rx="8"/>
+            <text class="b" x="22" y="480">L2 adapters</text><text class="sm" x="22" y="498">bound to the first (DRAM, LOCAL) L1 by</text><text class="sm mono" x="22" y="516">resolve_l1_affinity</text>
+
+            <rect class="bx l1" data-hi="4" data-dim="1-3" x="10" y="552" width="340" height="64" rx="8"/>
+            <text class="b" x="22" y="576" data-dim="1-3">L1 DEVDAX or GDS</text><text class="sm" x="22" y="596" data-dim="1-3">optional, after DRAM</text><text class="sm" x="180" y="576" data-dim="1-3">allocated, no traffic</text><text class="sm" x="180" y="596" data-dim="1-3">with the built-in policy</text>
+
+            <path id="l1-b-eng-m" class="ln" data-hi="1" d="M180 62V92" marker-end="url(#ar)"/>
+            <text class="sm" x="190" y="80">store</text>
+            <path id="l1-b-full-m" class="ln" data-hi="1" d="M90 144V184" marker-end="url(#ar)"/>
+            <text class="sm" x="102" y="164">full chunks</text>
+            <path id="l1-b-tail-m" class="ln" data-hi="1" d="M275 144V184" marker-end="url(#ar)"/>
+            <text class="sm" x="262" y="164" text-anchor="end">unfull chunks</text>
+            <path id="l1-b-note-m" class="ln" data-hi="2" d="M90 288V330" marker-end="url(#ar)"/>
+            <text class="sm" x="84" y="314" text-anchor="end">write finished</text>
+            <path id="l1-b-store-m" class="ln" data-hi="2" d="M90 400V456" marker-end="url(#ar)"/>
+            <text class="sm" x="98" y="432">async</text>
+            <path id="l1-b-load-m" class="ln" data-hi="3" d="M275 456V414" marker-end="url(#ar)"/>
+            <text class="sm" x="262" y="440" text-anchor="end">lookup, load</text>
+            <path id="l1-b-reload-m" class="ln" data-hi="3" d="M330 330V302H150V288" marker-end="url(#ar)"/>
+            <text class="sm" x="160" y="320">stage + admit reloads</text>
+
+            <circle class="tok" r="8" data-path="l1-b-eng-m" data-step="1" data-dur="700"/>
+            <circle class="tok" r="7" data-path="l1-b-full-m" data-step="1" data-delay="700"/>
+            <circle class="tok" r="6" data-path="l1-b-tail-m" data-step="1" data-delay="900"/>
+            <circle class="tok l1" r="8" data-path="l1-b-note-m" data-step="2"/>
+            <circle class="tok l1" r="8" data-path="l1-b-store-m" data-step="2" data-delay="1200" data-dur="800"/>
+            <circle class="tok l2" r="8" data-path="l1-b-load-m" data-step="3" data-dur="800"/>
+            <circle class="tok l2" r="8" data-path="l1-b-reload-m" data-step="3" data-delay="800" data-dur="1800"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li>The engine stores through <code>StorageManager</code>. Full chunks go to the first L1, unfull chunks to <code>_unfull_chunks</code>.</li>
+          <li>When a write finishes, that L1's store controller read-locks the keys and writes them to the L2 adapters in the background. Tails are filtered out.</li>
+          <li>The prefetch controller looks up and loads from L2, then stages and admits the reloaded chunks in each adapter's bound L1: the first <code>(DRAM, LOCAL)</code> one.</li>
+          <li>A DEVDAX or GDS L1 placed after DRAM is allocated, but neither the write policy nor any adapter sends it traffic.</li>
+        </ol>
+      </figure>
+      <div class="cards">
+        <div class="card"><span class="tag">Startup failure</span><h3>GDS-only server</h3><p>A server whose only L1 is GDS fails at startup with a host-buffer adapter.</p></div>
+        <div class="card"><span class="tag">Single L1 only</span><h3>P2P and shared-memory transfer</h3><p>Both need exactly one registerable L1 region.</p></div>
+        <div class="card"><span class="tag">Single L1 only</span><h3>DEVDAX hot-plug</h3><p><code>/reconfigure/dax/l1/*</code> needs exactly one DEVDAX L1. <span class="src">distributed/storage_manager.py:1598</span></p></div>
+      </div>
+      <div class="callout warn"><b>Not confirmed</b>
+        <p>Read from code, not run: if the first L1 is DEVDAX and <code>--unfull-chunk-l1-size-gb</code> is set, <code>_unfull_chunks</code> becomes the first <code>(DRAM, LOCAL)</code> L1. <code>resolve_l1_affinity</code> would then bind L2 adapters to the tail L1 rather than the DEVDAX tier, and DEVDAX writes would never reach L2. <span class="src">distributed/storage_controllers/utils.py:436-440</span></p>
+      </div>
+    </section>
+
+    <section class="sec" id="l1-store">
+      <h2>Stores write through to L2 in the background</h2>
+      <ol class="flow">
+        <li><div><code>finish_write</code> fires <code>on_l1_keys_write_finished</code>; the L1's <code>StoreController</code> queues the keys, minus unfull chunks. <span class="src">distributed/storage_controllers/store_controller.py:643</span></div></li>
+        <li><div>It read-locks each group and sends it to the adapters the store policy chooses.</div></li>
+        <li><div>In-flight read-locked bytes are capped at <code>total × trigger_watermark × (1 − eviction_ratio)</code>: 0.64 of the L1 with defaults. Groups over the cap wait unlocked. Under <code>noop</code> eviction there is no cap. <span class="src">store_controller.py:692</span></div></li>
+        <li><div>On success, <code>select_l1_deletions</code> decides whether the L1 copy goes. A key still read-locked is retried later. <span class="src">store_controller.py:869</span></div></li>
+      </ol>
+      <table>
+        <thead><tr><th><code>--l2-store-policy</code></th><th>Sends to</th><th>Then in L1</th></tr></thead>
+        <tbody>
+          <tr><td><code>default</code></td><td>every adapter</td><td>kept</td></tr>
+          <tr><td><code>skip_l1</code></td><td>every adapter</td><td>deleted after a successful store</td></tr>
+          <tr><td><code>p2p</code></td><td>a peer, above a DRAM usage threshold</td><td>deleted if sent to a peer</td></tr>
+        </tbody>
+      </table>
+      <div class="callout warn"><b>Not confirmed</b>
+        <p>The <code>p2p</code> row ("above a DRAM usage threshold") comes from the class docstring, read from code, not run; its target selection was not traced. <span class="src">distributed/storage_controllers/p2p_store_policy.py:38</span></p>
+      </div>
+    </section>
+
+    <section class="sec" id="l1-prefetch">
+      <h2>Prefetch locks, plans, loads, then admits</h2>
+      <p>The full story is in <a href="prefetch.html">Chapter 3</a>; here is what it does to L1.</p>
+      <ol class="flow">
+        <li><div><b>Lock pass.</b> <code>reserve_read</code> every key in every L1 the request may read; hits stay locked and count as prefetch-locked bytes. <span class="src">distributed/storage_controllers/prefetch_controller.py:1350</span></div></li>
+        <li><div><b>Lookup</b> on every eligible L2 adapter, skipped when L1 alone already serves the request.</div></li>
+        <li><div><b>Plan</b> once over L1 and L2 locks, and release every lock outside the plan. <span class="src">prefetch_controller.py:1401</span></div></li>
+        <li><div><b>Reserve</b> staging buffers in each adapter's bound L1. Failures are published as <code>l1_oom</code> or <code>l1_contended</code>, and the request is replanned on what was reserved. <span class="src">prefetch_controller.py:296, :1485</span></div></li>
+        <li><div><b>Load and admit</b> results through <code>finish_write_and_reserve_read</code>.</div></li>
+        <li><div><b>Finish.</b> Plan again on L1 locks, then <code>touch_keys</code> the hits in chunk order. Only this touch refreshes LRU; taking or releasing a lock does not. <span class="src">prefetch_controller.py:1809</span> <span class="src">distributed/eviction.py:195</span></div></li>
+      </ol>
+      <table>
+        <thead><tr><th><code>--l2-prefetch-policy</code></th><th>Objects loaded from L2</th></tr></thead>
+        <tbody>
+          <tr><td><code>default</code></td><td>stay in L1, evictable</td></tr>
+          <tr><td><code>skip_l1</code></td><td>temporary, freed after the retrieve</td></tr>
+          <tr><td><code>retain</code></td><td>deprecated alias of <code>default</code></td></tr>
+        </tbody>
+      </table>
+      <p>Under <code>NO_LOCK</code> (warm prefetch), loaded objects are kept and no locks remain afterwards.</p>
+    </section>
+
+    <section class="sec" id="l1-evict">
+      <h2>Eviction deletes a share of keys, not of bytes</h2>
+      <p>Each L1 is sized once by <code>size_gb</code>. Lazy DRAM grows from <code>init_size_gb</code>, and usage ratios use the grown size. Four thresholds on that usage decide what may happen.</p>
+      <figure class="fig">
+        <div class="stage scroll">
+          <svg class="dk" viewBox="0 0 900 180" style="min-width:600px" role="img" aria-label="L1 usage scale with thresholds at 0.5, 0.64, 0.8 and 0.95">
+            <rect class="bx l1" x="40" y="80" width="800" height="24" rx="5"/>
+            <rect class="fl1" x="40" y="80" width="400" height="24" rx="5" opacity=".35"/>
+            <text class="sm" x="40" y="128" text-anchor="middle">0</text><text class="sm" x="840" y="128" text-anchor="middle">1</text>
+            <path class="ln" d="M440 66V112"/><text class="b" x="440" y="40" text-anchor="middle">0.5 prefetch admission</text><text class="sm mono" x="440" y="58" text-anchor="middle">--l2-prefetch-inflight-watermark</text>
+            <path class="ln" d="M552 72V118"/><text class="b" x="552" y="140" text-anchor="middle">0.64 store cap</text><text class="sm" x="552" y="158" text-anchor="middle">0.8 × (1 − 0.2)</text>
+            <path class="ln" d="M680 66V112"/><text class="b" x="680" y="40" text-anchor="middle">0.8 eviction pass</text><text class="sm mono" x="680" y="58" text-anchor="middle">--eviction-trigger-watermark</text>
+            <path class="ln dash" d="M800 72V118"/><text class="b" x="760" y="140" text-anchor="middle">0.95 tail L1 trigger</text><text class="sm" x="760" y="158" text-anchor="middle">FIFO, fixed</text>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 370" role="img" aria-label="L1 usage scale with thresholds at 0.5, 0.64, 0.8 and 0.95">
+            <rect class="bx l1" x="40" y="40" width="24" height="300" rx="5"/>
+            <rect class="fl1" x="40" y="190" width="24" height="150" rx="5" opacity=".35"/>
+            <text class="sm" x="52" y="26" text-anchor="middle">1</text><text class="sm" x="52" y="360" text-anchor="middle">0</text>
+            <path class="ln dash" d="M30 55H84"/><text class="b" x="92" y="53">0.95 tail L1 trigger</text><text class="sm" x="92" y="71">FIFO, fixed</text>
+            <path class="ln" d="M30 100H84"/><text class="b" x="92" y="98">0.8 eviction pass</text><text class="sm mono" x="92" y="116">--eviction-trigger-watermark</text>
+            <path class="ln" d="M30 148H84"/><text class="b" x="92" y="146">0.64 store cap</text><text class="sm" x="92" y="164">0.8 × (1 − 0.2)</text>
+            <path class="ln" d="M30 190H84"/><text class="b" x="92" y="188">0.5 prefetch admission</text><text class="sm mono" x="92" y="206">--l2-prefetch-inflight-watermark</text>
+          </svg>
+        </div>
+        <figcaption>Default thresholds on one L1's usage. Below 0.5, prefetch may start; the store controller keeps at most 0.64 read-locked; at 0.8 an eviction pass deletes 20% of the tracked keys. The tail L1 uses its own fixed 0.95 / 5%.</figcaption>
+      </figure>
+      <table>
+        <thead><tr><th>Threshold</th><th>Default</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>--l2-prefetch-inflight-watermark</code></td><td>0.5</td><td>Staging + lookup + prefetch-locked bytes + the new request must fit under this share before a prefetch starts. <span class="src">prefetch_controller.py:1239</span></td></tr>
+          <tr><td>Store in-flight cap</td><td>0.64</td><td><code>trigger × (1 − ratio)</code>.</td></tr>
+          <tr><td><code>--eviction-trigger-watermark</code></td><td>0.8</td><td>Usage at which an eviction pass runs.</td></tr>
+          <tr><td><code>--eviction-ratio</code></td><td>0.2</td><td>Share of the policy's tracked keys one pass deletes.</td></tr>
+        </tbody>
+      </table>
+      <p>Admission also needs free space for the request's worst case. That worst case is charged to every L1 that has an L2 adapter, so it is conservative with several L1s.</p>
+
+      <figure class="scene" id="l1-evict-scene" aria-label="An LRU eviction pass and FIFO on the tail L1" data-pace="3600">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 360" role="img" aria-label="LRU eviction removes 20 percent of tracked keys from the least recently used end, skipping locked keys; FIFO on the tail L1 ignores reads">
+            <rect class="grp" data-hi="1-5" x="10" y="10" width="590" height="340" rx="10"/>
+            <text class="b" x="26" y="36">L1 _default · LRU</text><text class="sm" x="26" y="54">trigger 0.8 · ratio 0.2</text>
+            <rect class="bx" x="26" y="72" width="540" height="22" rx="4"/>
+            <rect class="fl1" data-show="1" x="26" y="72" width="378" height="22" rx="4"/>
+            <rect class="fl1" data-show="2-3" x="26" y="72" width="459" height="22" rx="4"/>
+            <rect class="fl1" data-show="4-" x="26" y="72" width="367" height="22" rx="4"/>
+            <path class="ln dash" d="M458 64V102"/><text class="sm" x="464" y="62">0.8</text>
+            <text class="sm" data-show="1" x="26" y="124">every second: usage below 0.8, skip</text>
+            <text class="sm" data-show="2" x="26" y="124">writes push usage past 0.8: run one pass</text>
+            <text class="sm" data-show="3" x="26" y="124">10 tracked keys × 0.2 = 2, oldest first, skip locked k2</text>
+            <text class="sm" data-show="4" x="26" y="124">delete k1 and k3; usage drops</text>
+            <text class="sm" data-show="5-" x="26" y="124">a prefetch finishes: touch_keys(k4) makes k4 newest</text>
+
+            <text class="sm" x="80" y="180">locked</text>
+            <g>
+              <rect class="bx l1" data-hi="3" data-show="1-3" x="26" y="190" width="40" height="40" rx="5"/><text data-show="1-3" x="46" y="215" text-anchor="middle">k1</text>
+              <rect class="bx" x="76" y="190" width="40" height="40" rx="5"/><text x="96" y="215" text-anchor="middle">k2</text>
+              <rect class="bx l1" data-hi="3" data-show="1-3" x="126" y="190" width="40" height="40" rx="5"/><text data-show="1-3" x="146" y="215" text-anchor="middle">k3</text>
+              <rect class="bx l1" data-show="1-4" x="176" y="190" width="40" height="40" rx="5"/><text data-show="1-4" x="196" y="215" text-anchor="middle">k4</text>
+              <rect class="bx l1" x="226" y="190" width="40" height="40" rx="5"/><text x="246" y="215" text-anchor="middle">k5</text>
+              <rect class="bx l1" x="276" y="190" width="40" height="40" rx="5"/><text x="296" y="215" text-anchor="middle">k6</text>
+              <rect class="bx l1" x="326" y="190" width="40" height="40" rx="5"/><text x="346" y="215" text-anchor="middle">k7</text>
+              <rect class="bx l1" x="376" y="190" width="40" height="40" rx="5"/><text x="396" y="215" text-anchor="middle">k8</text>
+              <rect class="bx l1" x="426" y="190" width="40" height="40" rx="5"/><text x="446" y="215" text-anchor="middle">k9</text>
+              <rect class="bx l1" data-show="1-2" x="476" y="190" width="40" height="40" rx="5"/><text data-show="1-2" x="496" y="215" text-anchor="middle">k10</text>
+              <rect class="bx l1" data-show="3-" x="476" y="190" width="40" height="40" rx="5"/><text data-show="3-" x="496" y="215" text-anchor="middle">k10</text>
+              <rect class="bx l1" data-show="5-" data-hi="5" x="526" y="190" width="40" height="40" rx="5"/><text data-show="5-" x="546" y="215" text-anchor="middle">k4</text>
+            </g>
+            <path id="l1-e-touch" class="ln dash soft" data-show="5" d="M196 190C196 150 546 150 546 190"/>
+            <circle class="tok l1" r="8" data-path="l1-e-touch" data-step="5"/>
+            <path class="ln soft" d="M26 252H566" marker-end="url(#ar)"/>
+            <text class="sm" x="26" y="270">least recently used</text><text class="sm" x="566" y="270" text-anchor="end">most recently used</text>
+            <text class="sm" x="26" y="304">It counts the keys the policy tracks, from reserve_write on;</text>
+            <text class="sm" x="26" y="322">how many bytes each key holds does not matter.</text>
+
+            <rect class="grp" data-hi="6" x="610" y="10" width="280" height="340" rx="10"/>
+            <text class="b" x="624" y="36">L1 _unfull_chunks · FIFO</text><text class="sm" x="624" y="54">trigger 0.95 · 5% of keys</text>
+            <rect class="bx" x="624" y="72" width="250" height="22" rx="4"/>
+            <rect class="fl1" data-show="6" x="624" y="72" width="242" height="22" rx="4"/>
+            <rect class="fl1" data-show="1-5" x="624" y="72" width="200" height="22" rx="4"/>
+            <path class="ln dash" d="M861 64V102"/>
+            <text class="sm" data-show="6" x="624" y="124">read t2: order unchanged</text>
+            <text class="sm" data-show="6" x="624" y="142">pass evicts the oldest, t1</text>
+            <rect class="bx l1" data-hi="6" x="624" y="190" width="50" height="40" rx="5"/><text x="649" y="215" text-anchor="middle">t1</text>
+            <rect class="bx l1" x="686" y="190" width="50" height="40" rx="5"/><text x="711" y="215" text-anchor="middle">t2</text>
+            <rect class="bx l1" x="748" y="190" width="50" height="40" rx="5"/><text x="773" y="215" text-anchor="middle">t3</text>
+            <rect class="bx l1" x="810" y="190" width="50" height="40" rx="5"/><text x="835" y="215" text-anchor="middle">t4</text>
+            <path class="ln soft" d="M624 252H860" marker-end="url(#ar)"/>
+            <text class="sm" x="624" y="270">oldest write</text><text class="sm" x="860" y="270" text-anchor="end">newest</text>
+            <text class="sm" x="624" y="304">Reads do not refresh: the reader</text>
+            <text class="sm" x="624" y="322">soon replaces its tail with a newer one.</text>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 606" role="img" aria-label="LRU eviction removes 20 percent of tracked keys from the least recently used end, skipping locked keys; FIFO on the tail L1 ignores reads">
+            <rect class="grp" data-hi="1-5" x="10" y="10" width="340" height="302" rx="10"/>
+            <text class="b" x="24" y="34">L1 _default · LRU</text><text class="sm" x="24" y="52">trigger 0.8 · ratio 0.2</text>
+            <rect class="bx" x="24" y="66" width="312" height="20" rx="4"/>
+            <rect class="fl1" data-show="1" x="24" y="66" width="218" height="20" rx="4"/>
+            <rect class="fl1" data-show="2-3" x="24" y="66" width="265" height="20" rx="4"/>
+            <rect class="fl1" data-show="4-" x="24" y="66" width="212" height="20" rx="4"/>
+            <path class="ln dash" d="M274 58V94"/><text class="sm" x="280" y="58">0.8</text>
+            <text class="sm" data-show="1" x="24" y="112">every second: usage below 0.8, skip</text>
+            <text class="sm" data-show="2" x="24" y="112">writes push usage past 0.8: run one pass</text>
+            <text class="sm" data-show="3" x="24" y="112">10 tracked keys × 0.2 = 2, oldest first,</text>
+            <text class="sm" data-show="3" x="24" y="128">skip locked k2</text>
+            <text class="sm" data-show="4" x="24" y="112">delete k1 and k3; usage drops</text>
+            <text class="sm" data-show="5-" x="24" y="112">a prefetch finishes: touch_keys(k4)</text>
+            <text class="sm" data-show="5-" x="24" y="128">makes k4 newest</text>
+
+            <text class="sm" x="61.6" y="156" text-anchor="middle">locked</text>
+            <g>
+              <rect class="bx l1" data-hi="3" data-show="1-3" x="18" y="164" width="28" height="34" rx="4"/><text class="mono" data-show="1-3" x="32" y="186" text-anchor="middle">k1</text>
+              <rect class="bx" x="47.6" y="164" width="28" height="34" rx="4"/><text class="mono" x="61.6" y="186" text-anchor="middle">k2</text>
+              <rect class="bx l1" data-hi="3" data-show="1-3" x="77.2" y="164" width="28" height="34" rx="4"/><text class="mono" data-show="1-3" x="91.2" y="186" text-anchor="middle">k3</text>
+              <rect class="bx l1" data-show="1-4" x="106.8" y="164" width="28" height="34" rx="4"/><text class="mono" data-show="1-4" x="120.8" y="186" text-anchor="middle">k4</text>
+              <rect class="bx l1" x="136.4" y="164" width="28" height="34" rx="4"/><text class="mono" x="150.4" y="186" text-anchor="middle">k5</text>
+              <rect class="bx l1" x="166" y="164" width="28" height="34" rx="4"/><text class="mono" x="180" y="186" text-anchor="middle">k6</text>
+              <rect class="bx l1" x="195.6" y="164" width="28" height="34" rx="4"/><text class="mono" x="209.6" y="186" text-anchor="middle">k7</text>
+              <rect class="bx l1" x="225.2" y="164" width="28" height="34" rx="4"/><text class="mono" x="239.2" y="186" text-anchor="middle">k8</text>
+              <rect class="bx l1" x="254.8" y="164" width="28" height="34" rx="4"/><text class="mono" x="268.8" y="186" text-anchor="middle">k9</text>
+              <rect class="bx l1" x="284.4" y="164" width="28" height="34" rx="4"/><text class="mono" x="298.4" y="186" text-anchor="middle">k10</text>
+              <rect class="bx l1" data-show="5-" data-hi="5" x="314" y="164" width="28" height="34" rx="4"/><text class="mono" data-show="5-" x="328" y="186" text-anchor="middle">k4</text>
+            </g>
+            <path id="l1-e-touch-m" class="ln dash soft" data-show="5" d="M120.8 164C120.8 132 328 132 328 164"/>
+            <circle class="tok l1" r="8" data-path="l1-e-touch-m" data-step="5"/>
+            <path class="ln soft" d="M22 218H338" marker-end="url(#ar)"/>
+            <text class="sm" x="22" y="236">least recently used</text><text class="sm" x="338" y="236" text-anchor="end">most recently used</text>
+            <text class="sm" x="24" y="264">It counts the keys the policy tracks,</text>
+            <text class="sm" x="24" y="280">from reserve_write on; how many bytes</text>
+            <text class="sm" x="24" y="296">each key holds does not matter.</text>
+
+            <rect class="grp" data-hi="6" x="10" y="326" width="340" height="270" rx="10"/>
+            <text class="b" x="24" y="350">L1 _unfull_chunks · FIFO</text><text class="sm" x="24" y="368">trigger 0.95 · 5% of keys</text>
+            <rect class="bx" x="24" y="382" width="312" height="20" rx="4"/>
+            <rect class="fl1" data-show="6" x="24" y="382" width="302" height="20" rx="4"/>
+            <rect class="fl1" data-show="1-5" x="24" y="382" width="250" height="20" rx="4"/>
+            <path class="ln dash" d="M320 374V410"/>
+            <text class="sm" data-show="6" x="24" y="428">read t2: order unchanged</text>
+            <text class="sm" data-show="6" x="24" y="444">pass evicts the oldest, t1</text>
+            <rect class="bx l1" data-hi="6" x="24" y="456" width="50" height="40" rx="5"/><text x="49" y="481" text-anchor="middle">t1</text>
+            <rect class="bx l1" x="86" y="456" width="50" height="40" rx="5"/><text x="111" y="481" text-anchor="middle">t2</text>
+            <rect class="bx l1" x="148" y="456" width="50" height="40" rx="5"/><text x="173" y="481" text-anchor="middle">t3</text>
+            <rect class="bx l1" x="210" y="456" width="50" height="40" rx="5"/><text x="235" y="481" text-anchor="middle">t4</text>
+            <path class="ln soft" d="M24 518H336" marker-end="url(#ar)"/>
+            <text class="sm" x="24" y="536">oldest write</text><text class="sm" x="336" y="536" text-anchor="end">newest</text>
+            <text class="sm" x="24" y="564">Reads do not refresh: the reader</text>
+            <text class="sm" x="24" y="580">soon replaces its tail with a newer one.</text>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li>One eviction thread per L1 wakes every second and compares usage with the trigger (0.8). Below it, the pass is skipped. <span class="src">distributed/storage_controllers/eviction_controller.py:160</span></li>
+          <li>Usage crosses the trigger, so the thread asks the policy for eviction actions.</li>
+          <li>LRU takes <code>int(tracked keys × 0.2)</code> keys (at least one) from the least recently used end, skipping any key <code>is_key_evictable</code> rejects, such as the read-locked k2. <span class="src">distributed/eviction_policy/lru.py:168-185</span></li>
+          <li>The chosen keys are deleted. How many bytes that frees depends on the keys' sizes, not on the ratio.</li>
+          <li>Only an explicit touch refreshes recency: the prefetch controller's <code>touch_keys</code> at the end of a prefetch moves k4 to the newest end. Locks do not. <span class="src">distributed/eviction.py:195</span></li>
+          <li>The tail L1 uses FIFO: same bookkeeping, but reads are ignored, so a pass at 95% usage evicts the oldest-written 5% of tails. <span class="src">distributed/eviction_policy/fifo.py:11</span></li>
+        </ol>
+      </figure>
+
+      <div class="cards">
+        <div class="card"><h3>Policies</h3><p>LRU, ARC, IsolatedLRU and noop. FIFO is internal to the unfull-chunk L1.</p></div>
+        <div class="card"><h3>No default policy</h3><p><code>--eviction-policy</code> has no default, so each L1 needs one from the flag or its own <code>eviction</code> field. <span class="src">distributed/config.py:150</span></p></div>
+        <div class="card"><h3>Ignored flag</h3><p><code>--l2-prefetch-max-in-flight</code> is accepted but ignored, with a warning. <span class="src">distributed/config.py:1285</span></p></div>
+        <div class="card"><h3>A pairing that leaks</h3><p><code>skip_l1</code> store with <code>default</code> prefetch and <code>noop</code> eviction logs a warning: reloaded objects would never be freed.</p></div>
+      </div>
+      <div class="callout warn"><b>Not confirmed</b>
+        <p>The ARC changes (#7213, #7236) and <code>--l1-mlock</code> on XPU (#7160) were not checked line by line. They predate the earlier baseline and are left out. <code>docs/design/v1/distributed/storage_controllers/prefetch_controller.md:279</code> ("One L1 manager") is still stale against the code.</p>
+      </div>
+    </section>
+
+  </div></div>
+
+<footer class="band"><div class="wrap"><p>Written from the source of LMCache (<code>dev</code>, <code>0eb1f77</code>) and vLLM (<code>main</code>, <code>0e2881a</code>). Notes marked “Not confirmed” were read from code but not run.</p></div></footer>
+</main>
+</div>
+<div id="scrim"></div>
+<script src="../assets/nav.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

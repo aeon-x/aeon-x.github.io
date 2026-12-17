@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>One SGLang request, every hop · LMCache explained</title>
+<meta name="description" content="One 1,100-token request followed from arrival to its new chunk in LMCache, with every hop linked to the chapter that explains it. Start here.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="has-sb" data-guide="lmcache">
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk-a" d="M0 0L10 5L0 10z"/></marker>
+</defs></svg>
+<header id="top"></header>
+<div class="shell">
+<aside id="sb" aria-label="Guide pages"></aside>
+<main id="main">
+<div class="ch-hero band"><div class="wrap">
+    <div>
+      <div class="kicker">Chapter 9</div>
+      <h1>One SGLang request, every hop</h1>
+      <p class="lede">This page follows one request, R, from the moment the scheduler receives it to the moment its one new chunk is in LMCache. The idea to remember: SGLang treats LMCache as one more tier below its GPU tree. A hit is loaded and prefilled in the same scheduler step, and the GPU, not the scheduler, waits for the copy.</p>
+      <nav class="onpage" aria-label="On this page"></nav>
+    </div>
+    <figure class="scene" id="journey-hero" aria-label="Where R's 1,100 tokens come from, step by step" data-pace="3800">
+      <div class="stage">
+        <svg viewBox="0 0 460 280" role="img" aria-label="R's prompt as a bar of 1,100 tokens. 384 come from SGLang's GPU tree, 384 are loaded from LMCache, 332 are computed, and chunk c3 is stored.">
+          <rect class="fmute" x="20" y="44" width="420" height="28" rx="4"/>
+          <rect class="fc1" x="20" y="44" width="146.6" height="28" rx="4"/>
+          <rect class="fc2" data-show="4-" x="166.6" y="44" width="146.6" height="28"/>
+          <rect class="fink" data-show="5-" x="313.2" y="44" width="126.8" height="28" rx="4"/>
+          <g class="w"><rect x="117" y="44" width="2" height="28"/><rect x="215" y="44" width="2" height="28"/><rect x="312" y="44" width="2" height="28"/><rect x="410" y="44" width="2" height="28"/></g>
+          <g class="mono" text-anchor="middle"><text x="69" y="34">c0</text><text x="167" y="34">c1</text><text x="264" y="34">c2</text><text x="362" y="34">c3</text></g>
+          <text class="sm" x="426" y="34" text-anchor="middle">tail</text>
+          <g class="mono"><text x="20" y="88">0</text><text x="118" y="88" text-anchor="middle">256</text><text x="216" y="88" text-anchor="middle">512</text><text x="313" y="88" text-anchor="middle">768</text><text x="411" y="88" text-anchor="middle">1,024</text></g>
+          <path class="ln" d="M20 104V112H166V104"/>
+          <text x="20" y="130" data-hi="1">GPU tree hit: 384 tokens</text>
+          <path class="ln" data-show="2-3" d="M20 146V154H411V146"/>
+          <text x="20" y="172" data-show="2">LOOKUP 0 to 1,024 · hint: 384</text>
+          <text x="20" y="172" data-show="3">Answer: 768 tokens (c0 to c2)</text>
+          <path class="ln" data-show="4-" d="M166 146V154H313V146"/>
+          <text x="166" y="172" data-show="4-">RETRIEVE: 384 tokens</text>
+          <path class="ln" data-show="5-" d="M313 188V196H440V188"/>
+          <text x="440" y="214" text-anchor="end" data-show="5-">prefill: 332 tokens</text>
+          <path class="ln" data-show="6" d="M313 230V238H411V230"/>
+          <text x="440" y="256" text-anchor="end" data-show="6">STORE c3 · the tail is not stored</text>
+        </svg>
+      </div>
+      <ol class="caps">
+        <li>SGLang's radix tree already holds the first 384 tokens, left by an earlier request.</li>
+        <li>LMCache is asked about the whole prompt up to the last full chunk, with the GPU hit as a hint.</li>
+        <li>The server answers 768: c0 and c1 were in L1, c2 was brought up from L2, c3 is a miss.</li>
+        <li>The 384 tokens past the GPU hit are copied from L1 into new GPU pages.</li>
+        <li>Prefill computes tokens 768 to 1,100.</li>
+        <li>The one new full chunk, c3, is stored. The 76-token tail is not.</li>
+      </ol>
+    </figure>
+  </div></div>
+
+  <div class="band"><div class="wrap">
+
+    <section class="sec" id="journey-scenario"><h2>The example: 1,100 tokens, starting in three places</h2>
+      <p>Everything below follows one request, R, through one setup. Each number on this page comes from this scenario. Change it and the hops stay the same; only which tier serves which tokens changes.</p>
+      <div class="callout"><b>Example scenario</b>
+        <p>A 1,100-token prompt on a full-attention model, 16-token pages, 256-token LMCache chunks: four full chunks (c0 to c3) and a 76-token tail. An earlier request, Q, shared R's first 384 tokens, so they are still in SGLang's GPU tree. c0 and c1 are in LMCache's L1. c2 was evicted from L1 but is still in L2. c3 and the tail have never been seen. R asks for 50 output tokens.</p>
+      </div>
+      <figure class="fig"><div class="stage">
+        <svg class="dk" viewBox="0 0 900 190" role="img" aria-label="Four rows, one per place, over R's 1,100 tokens. SGLang's GPU tree holds 0 to 384, LMCache L1 holds 0 to 512, L2 holds 512 to 768, and 768 to 1,100 is nowhere yet.">
+          <g class="mono" text-anchor="middle"><text x="150" y="30">0</text><text x="318" y="30">256</text><text x="401" y="30">384</text><text x="485" y="30">512</text><text x="653" y="30">768</text><text x="820" y="30">1,024</text><text x="872" y="30">1,100</text></g>
+          <text class="b" x="16" y="60">SGLang GPU tree</text><rect class="fc1" x="150" y="44" width="251" height="22" rx="4"/>
+          <text class="b" x="16" y="90">LMCache L1</text><rect class="fc2" x="150" y="74" width="335" height="22" rx="4"/>
+          <text class="b" x="16" y="120">L2 (fs)</text><rect class="fc3" x="487" y="104" width="166" height="22" rx="4"/>
+          <text class="b" x="16" y="150">nowhere yet</text><rect class="fmute" x="655" y="134" width="215" height="22" rx="4"/>
+          <g class="ln dash soft"><path d="M318 40V160"/><path d="M485 40V160"/><path d="M653 40V160"/><path d="M820 40V160"/></g>
+          <g class="mono" text-anchor="middle"><text x="234" y="180">c0</text><text x="401" y="180">c1</text><text x="569" y="180">c2</text><text x="736" y="180">c3</text></g>
+          <text class="sm" x="845" y="180" text-anchor="middle">tail</text>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 540" role="img" aria-label="Four columns, one per place, over R's 1,100 tokens drawn top to bottom. SGLang's GPU tree holds 0 to 384, LMCache L1 holds 0 to 512, L2 holds 512 to 768, and 768 to 1,100 is nowhere yet.">
+          <g class="sm" text-anchor="middle"><text x="87" y="44">GPU tree</text><text x="147" y="44">L1</text><text x="207" y="44">L2</text><text x="267" y="44">nowhere</text></g>
+          <g class="mono" text-anchor="end"><text x="52" y="64">0</text><text x="52" y="166">256</text><text x="52" y="218">384</text><text x="52" y="269">512</text><text x="52" y="371">768</text><text x="52" y="474">1,024</text><text x="52" y="504">1,100</text></g>
+          <rect class="fc1" x="60" y="60" width="54" height="153" rx="4"/>
+          <rect class="fc2" x="120" y="60" width="54" height="204" rx="4"/>
+          <rect class="fc3" x="180" y="266" width="54" height="101" rx="4"/>
+          <rect class="fmute" x="240" y="369" width="54" height="131" rx="4"/>
+          <g class="ln dash soft"><path d="M56 162H300"/><path d="M56 265H300"/><path d="M56 367H300"/><path d="M56 470H300"/></g>
+          <g class="mono"><text x="304" y="116">c0</text><text x="304" y="218">c1</text><text x="304" y="320">c2</text><text x="304" y="422">c3</text></g>
+          <text class="sm" x="304" y="490">tail</text>
+        </svg></div>
+        <figcaption>Where R's tokens start. The GPU hit, 384 tokens, is 24 pages: all of c0 and half of c1.</figcaption>
+      </figure>
+      <table>
+        <tr><th>Setting</th><th>In this scenario</th><th>Why it matters</th></tr>
+        <tr><td>SGLang</td><td><code>--enable-lmcache --lmcache-config-file mp.yaml --page-size 16</code>, TP=1</td><td>One scheduler process, so every cross-rank agreement below is a no-op. <span class="src">mem_cache/registry.py:104</span></td></tr>
+        <tr><td>Chunked prefill</td><td>8,192 tokens, the default on an 80 GB GPU</td><td>R's 332 new tokens fit in one prefill. <span class="src">arg_groups/memory_hook.py:130</span></td></tr>
+        <tr><td>LMCache server</td><td>One server, one DRAM L1, one <code>fs</code> L2 adapter, 256-token chunks</td><td>The server side is the same as in chapters 1 to 8.</td></tr>
+        <tr><td>Config file</td><td><code>mp_host: 127.0.0.1</code>, <code>mp_port: 5556</code></td><td>SGLang dials the standalone <code>lmcache server</code> at this address. <span class="src">mem_cache/storage/lmcache/example_config_mp.yaml:1</span></td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="journey-arrive"><h2>Arrival: the GPU tree covers 384 tokens, and LMCache is asked about 1,024</h2>
+      <p>When R arrives, the scheduler matches it against the GPU tree first, then starts an LMCache lookup before R even joins the waiting queue. The lookup is a background request; the scheduler does not wait for it.</p>
+      <div class="cards">
+        <div class="card"><span class="tag">Where</span><p>Scheduler, <code>_add_request_to_queue</code> then <code>_prefetch_kvcache</code>. <span class="src">managers/scheduler.py:4588 · :4441</span></p></div>
+        <div class="card"><span class="tag">What moves</span><p>One LOOKUP message: token IDs 0 to 1,024 and a hint that 384 are on the GPU. No KV.</p></div>
+        <div class="card"><span class="tag">Who runs it</span><p>The scheduler thread. Only the lead rank (TP rank 0) sends the RPC. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:861</span></p></div>
+        <div class="card"><span class="tag">What can go wrong</span><p>Server unhealthy: no LOOKUP is sent and the hit is 0. A prompt under 256 tokens: nothing to ask, no RPC. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:849, :859</span></p></div>
+      </div>
+      <ol class="flow">
+        <li><p><b>GPU match.</b> <code>init_next_round_input</code> matches R against the tree. The key stops at 1,099 tokens, so at least one token is always computed for the logits, and is cut to whole pages: 1,088. Q's node shares only the first 384 tokens, so it is split there, and R's match is 384. <span class="src">managers/scheduler.py:4447 · managers/req.py:1235 · mem_cache/radix_cache.py:767</span></p></li>
+        <li><p><b>Prefetch hook.</b> The scheduler calls <code>prefetch_from_storage</code>, the hook HiCache uses to start a storage read. The LMCache subclass answers it with <code>submit_lookup</code>: all 1,088 page-aligned tokens, plus <code>local_hit_tokens=384</code>. <span class="src">managers/scheduler.py:4487 · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:181, :219</span></p></li>
+        <li><p><b>LOOKUP.</b> The connector floors the end to whole chunks, 1,024, and sends LOOKUP for 0 to 1,024. The GPU hit travels as <code>lmcache.hint.engine_computed_tokens</code>, for the server's load policy. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:842, :862</span></p></li>
+        <li><p><b>Queue.</b> R joins the waiting queue. Its flow, an <code>LMCacheExternalFlow</code>, holds the key and the pending lookup. <span class="src">managers/scheduler.py:4590 · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:227</span></p></li>
+      </ol>
+      <div class="callout"><b>Unlike vLLM, the lookup starts at token 0</b>
+        <p>vLLM's connector asks LMCache only past its APC hit. SGLang asks about the whole prefix and sends the GPU hit as a hint. The server therefore locks c0 too; SGLang releases that lock once the answer arrives (next section). <a href="scheduler.html">Chapter 2</a></p>
+      </div>
+      <p><a href="sglang-radix.html">Deep dive: Chapter 10</a></p>
+    </section>
+
+    <section class="sec" id="journey-lookup"><h2>Lookup: the server locks c0 to c2 and brings c2 up from fs</h2>
+      <p>On the server, nothing is SGLang-specific. The lookup module turns tokens 0 to 1,024 into four chunk keys and submits one prefetch. c0 and c1 are L1 hits and are locked at once. c2 is found in the <code>fs</code> adapter and loaded into L1, then locked. c3 is a miss, so the prefix stops at c2: 768 tokens.</p>
+      <div class="cards">
+        <div class="card"><span class="tag">Where</span><p>LMCache server: lookup module, prefetch controller, L1, <code>fs</code> adapter.</p></div>
+        <div class="card"><span class="tag">What moves</span><p>One chunk, c2, from an fs file into L1.</p></div>
+        <div class="card"><span class="tag">Who runs it</span><p>Server threads. SGLang's scheduler keeps running steps meanwhile.</p></div>
+        <div class="card"><span class="tag">What can go wrong</span><p>L1 too full to stage c2, or the fs read fails: the answer gets shorter, here 512.</p></div>
+      </div>
+      <p>The server side is drawn step by step in <a href="prefetch.html">Chapter 3</a>. Its locks matter here: they keep c0 to c2 in L1 until SGLang has copied them, or releases them.</p>
+    </section>
+
+    <section class="sec" id="journey-wait"><h2>Waiting: R is skipped, not blocked, until the answer arrives</h2>
+      <p>Each time the scheduler looks for requests to admit, it asks R's flow for progress. While the server is still prefetching, the answer is "not yet", and the admission loop moves on to the next request. There is no separate waiting state: R stays in the waiting queue. <span class="src">managers/scheduler.py:5598 · :5605</span></p>
+      <figure class="scene narrow" id="journey-poll" aria-label="Polling the lookup until it answers" data-pace="3600">
+        <div class="stage">
+          <svg viewBox="0 0 480 190" role="img" aria-label="Chunks c0 to c3 with the server's locks. The poll first says not yet, then answers 768 with c0 to c2 locked, then SGLang releases the lock on c0 because the GPU already holds it.">
+            <g class="mono" text-anchor="middle"><text x="88" y="40">c0</text><text x="188" y="40">c1</text><text x="288" y="40">c2</text><text x="388" y="40">c3</text></g>
+            <rect class="fc2" x="40" y="52" width="96" height="30" rx="4"/>
+            <rect class="fc2" x="140" y="52" width="96" height="30" rx="4"/>
+            <rect class="fc3" data-show="1" x="240" y="52" width="96" height="30" rx="4"/>
+            <rect class="fc2" data-show="2-" x="240" y="52" width="96" height="30" rx="4"/>
+            <rect class="fmute" x="340" y="52" width="96" height="30" rx="4"/>
+            <rect class="ln dash" data-show="2" x="36" y="48" width="304" height="38" rx="6"/>
+            <rect class="ln dash" data-show="3" x="136" y="48" width="204" height="38" rx="6"/>
+            <path class="ln" d="M190 46V92"/>
+            <text class="sm" x="190" y="108" text-anchor="middle">GPU hit: 384</text>
+            <text x="40" y="144" data-show="1">Poll: QUERY_PREFETCH_STATUS → still running. Skip R.</text>
+            <text x="40" y="144" data-show="2">Poll: 768 tokens, c0 to c2 locked in L1.</text>
+            <text x="40" y="144" data-show="3">The GPU holds all of c0: release its lock.</text>
+            <text class="b" x="40" y="170" data-show="3">host_hit_length = 768 − 384 = 384</text>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li>The lead rank asks the server for the prefetch status. While c2 is still being read, the reply means "not yet", and R is skipped this pass.</li>
+          <li>A later poll returns 768: c0 to c2 are in L1 and locked for R.</li>
+          <li>The GPU hit covers c0 completely, so SGLang frees the server's lock on c0. R will load the other 384 tokens.</li>
+        </ol>
+      </figure>
+      <p>When the poll answers, <code>check_prefetch_progress</code> re-matches R on the GPU and takes the minimum across ranks (a no-op at TP=1). It frees the server's locks on every chunk the GPU covers whole, here only c0, and records <code>total_hit=768</code> and <code>local_hit_tokens=384</code>. From then on, <code>match_prefix</code> reports the difference, 384, as <code>host_hit_length</code>: to the scheduler, LMCache looks like a host-memory tier. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:240, :257, :151 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:889</span></p>
+    </section>
+
+    <section class="sec" id="journey-load"><h2>Load: R gets 24 new GPU pages, and the copy is ordered on the forward stream</h2>
+      <p>A host hit makes admission call <code>init_load_back</code>. HiCache would copy from its host pool here; the LMCache subclass sends a RETRIEVE instead, and the server writes straight into SGLang's GPU pages. <span class="src">managers/scheduler_components/prefill_admission.py:1384 · managers/req.py:890</span></p>
+      <div class="cards">
+        <div class="card"><span class="tag">Where</span><p><code>init_load_back</code>, then <code>_start_external_load</code>, inside admission. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:370, :566</span></p></div>
+        <div class="card"><span class="tag">What moves</span><p>384 tokens of KV, from L1 into 24 GPU pages, over CUDA IPC.</p></div>
+        <div class="card"><span class="tag">Who runs it</span><p>The scheduler submits; the server copies; the forward stream waits on the server's event.</p></div>
+        <div class="card"><span class="tag">What can go wrong</span><p>No free slots even after eviction, or the server rejects the retrieve: the load is dropped and R is prefilled from 384.</p></div>
+      </div>
+      <figure class="scene narrow" id="journey-load-scene" aria-label="The retrieve for R, page by page" data-pace="4000">
+        <div class="stage">
+          <svg viewBox="0 0 480 320" role="img" aria-label="LMCache objects c1 and c2, split in halves, above R's GPU pages. The first half of c1 goes to dummy page 0 because the GPU already has it; the other three halves are copied into three groups of new pages.">
+            <text class="sm" x="16" y="70">L1</text>
+            <g class="mono" text-anchor="middle"><text x="192" y="38">c1</text><text x="340" y="38">c2</text></g>
+            <g class="fc2"><rect x="120" y="50" width="70" height="30" rx="4"/><rect x="194" y="50" width="70" height="30" rx="4"/><rect x="268" y="50" width="70" height="30" rx="4"/><rect x="342" y="50" width="70" height="30" rx="4"/></g>
+            <text class="sm" x="16" y="230">GPU</text>
+            <rect class="fmute" x="46" y="210" width="46" height="30" rx="4"/>
+            <g class="fc1"><rect data-hi="1" class="bx c1" x="104" y="210" width="56" height="30" rx="4"/><rect data-hi="1" class="bx c1" x="164" y="210" width="56" height="30" rx="4"/><rect data-hi="1" class="bx c1" x="224" y="210" width="56" height="30" rx="4"/></g>
+            <g data-show="2-"><rect class="bx" data-hi="2" x="292" y="210" width="56" height="30" rx="4"/><rect class="bx" data-hi="2" x="352" y="210" width="56" height="30" rx="4"/><rect class="bx" data-hi="2" x="412" y="210" width="56" height="30" rx="4"/></g>
+            <g class="fc2" data-show="5-"><rect x="292" y="210" width="56" height="30" rx="4"/><rect x="352" y="210" width="56" height="30" rx="4"/><rect x="412" y="210" width="56" height="30" rx="4"/></g>
+            <g class="sm" text-anchor="middle"><text x="69" y="258">page 0</text><text x="132" y="258">0</text><text x="192" y="258">128</text><text x="252" y="258">256</text><text x="320" y="258" data-show="2-">384</text><text x="380" y="258" data-show="2-">512</text><text x="440" y="258" data-show="2-">640</text></g>
+            <text class="sm" x="104" y="278" data-show="1-">tree pages, anchor locked</text>
+            <text class="sm" x="292" y="278" data-show="2-">24 new pages</text>
+            <path class="ln dash soft" data-show="3-" d="M155 82L69 206"/>
+            <path id="ld-1" class="ln" data-show="3-" data-hi="4" d="M229 82L318 206"/>
+            <path id="ld-2" class="ln" data-show="3-" data-hi="4" d="M303 82L378 206"/>
+            <path id="ld-3" class="ln" data-show="3-" data-hi="4" d="M377 82L438 206"/>
+            <text class="sm" x="40" y="130" data-show="3-">skip 128 tokens</text>
+            <text class="sm" x="40" y="146" data-show="3-">(8 × page 0)</text>
+            <text class="b" x="46" y="308" data-show="5">prefix_len: 384 → 768</text>
+            <circle class="tok c2" r="7" data-path="ld-1" data-step="4"/>
+            <circle class="tok c2" r="7" data-path="ld-2" data-step="4" data-delay="150"/>
+            <circle class="tok c2" r="7" data-path="ld-3" data-step="4" data-delay="300"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li>Lock the tree node at token 384 first, because allocating can evict and must not take R's GPU hit.</li>
+          <li>Allocate 384 slots, evicting other unlocked pages if needed: 24 new pages.</li>
+          <li>Send RETRIEVE for 256 to 768, starting at the chunk boundary. Tokens 256 to 383 are already on the GPU, so the block list starts with 8 copies of dummy page 0.</li>
+          <li>The server copies the second half of c1 and all of c2 into the new pages. The event it records is waited on by SGLang's forward stream.</li>
+          <li>Admission adds the loaded length: R's prefix is now 768 tokens, and R goes into this step's prefill batch.</li>
+        </ol>
+      </figure>
+      <p>The submit call waits on the CPU only for the server's reply, which carries the event handle; it gives up after <code>mq_timeout</code>, 300 s by default. From then on, ordering is the GPU's job: the forward stream waits on the event, and the prefill that reads these pages runs after the copy. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:1095, :1120, :1157 · lmcache/v1/transport/futures.py:331</span></p>
+      <div class="callout"><b>No parking</b>
+        <p>vLLM parks a hit request in <code>WAITING_FOR_REMOTE_KVS</code> for at least one step while its KV loads. SGLang admits R in the same step it submits the load. The loaded pages belong to R alone until R inserts them into the tree, so other requests cannot hit them early. <a href="scheduler.html">Chapter 2</a></p>
+      </div>
+      <p><a href="sglang-integration.html">Deep dive: Chapter 11</a></p>
+    </section>
+
+    <section class="sec" id="journey-prefill"><h2>Prefill: only 332 of 1,100 tokens are computed</h2>
+      <div class="big"><div><b>384</b>tokens from the GPU tree</div><div><b>384</b>tokens from LMCache</div><div><b>332</b>tokens computed</div></div>
+      <p>The batch allocates 332 more slots, 21 pages, the last holding 12 tokens. The prefill attends over all 1,100 tokens: 48 pages R found or loaded, and 21 it fills now. <span class="src">mem_cache/allocation.py:445</span></p>
+    </section>
+
+    <section class="sec" id="journey-save"><h2>Save: right after prefill, c3 goes to LMCache; the tail does not</h2>
+      <p>R is not finished after its prefill, so the scheduler checkpoints it: the tree takes in what R has computed so far. The LMCache subclass stores from that same call. <span class="src">managers/scheduler_components/batch_result_processor.py:583 · mem_cache/common.py:286</span></p>
+      <figure class="scene narrow" id="journey-save-scene" aria-label="Choosing what to store" data-pace="3800">
+        <div class="stage">
+          <svg viewBox="0 0 480 220" role="img" aria-label="R's 1,100 tokens. The loaded part is published into the tree, 1,088 page-aligned tokens are inserted, the range is floored to 1,024, and only 768 to 1,024, chunk c3, is stored.">
+            <g class="mono"><text x="20" y="36">0</text><text x="327" y="36" text-anchor="middle">768</text><text x="430" y="36" text-anchor="middle">1,024</text></g>
+            <rect class="fc1" x="20" y="46" width="153.6" height="28" rx="4"/>
+            <rect class="fc2" x="173.6" y="46" width="153.6" height="28"/>
+            <rect class="fink" x="327.2" y="46" width="132.8" height="28" rx="4"/>
+            <path class="ln" data-show="1-" d="M174 88V96H327V88"/>
+            <text x="174" y="114" data-show="1-">published</text>
+            <path class="ln" data-show="2-" d="M20 128V136H455V128"/>
+            <text x="20" y="154" data-show="2-">inserted: 1,088 tokens (68 pages)</text>
+            <text class="sm" x="460" y="154" text-anchor="end" data-show="2-">12 private</text>
+            <path class="ln" data-show="3-" d="M327 168V176H430V168"/>
+            <text x="20" y="196" data-show="3-" data-hi="4">STORE 768 to 1,024: c3</text>
+            <text class="sm" x="20" y="214" data-show="4">node locked until the store completes</text>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li>Publish: the 24 loaded pages stop being R's alone and are handed to the tree.</li>
+          <li>Insert: the tree takes the page-aligned 1,088 tokens. The last 12 sit in a partial page that stays in R's row.</li>
+          <li>The store range is floored to whole chunks, 1,024, and starts at 768: the lookup already proved c0 to c2 are in LMCache.</li>
+          <li>The subclass locks the tree node at 1,024 and sends STORE for c3. The lock keeps those GPU pages from being evicted until the server has copied them.</li>
+        </ol>
+      </figure>
+      <p>The stored KV is read from the tree's pages, not R's row, and only up to the shortest prefix every rank still holds on the GPU. The server copies c3 into L1 and, by default, writes it through to fs, as in Chapter 7. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:281, :892, :943, :956 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1252</span></p>
+    </section>
+
+    <section class="sec" id="journey-finish"><h2>Finish: the store completes, R decodes, and the session ends</h2>
+      <p>At the start of every scheduler step, <code>check_hicache_events</code> polls the flow's load and the pending store. The finished load retires R's flow. The finished store unlocks the node at 1,024. <span class="src">managers/scheduler.py:5016 · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:291, :331</span></p>
+      <p>R then decodes 50 tokens. When it finishes, the scheduler releases it with one last checkpoint, up to 1,150 tokens. The tree takes 1,136. The store range floors to 1,024 again, which does not pass the 1,024 already stored, so nothing is sent. Once no store is pending for R, the connector sends END_SESSION. <span class="src">mem_cache/common.py:443, :484 · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:921, :1007 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1478</span></p>
+      <p>Later, SGLang may evict R's pages from its tree, least recently used leaves first. LMCache still has c0 to c3. The next request with this prompt matches whatever is left on the GPU and loads the rest, up to 1,024 tokens, from LMCache.</p>
+    </section>
+
+    <section class="sec" id="journey-timeline"><h2>The same request, as a timeline</h2>
+      <table>
+        <tr><th>When</th><th>SGLang scheduler</th><th>LMCache server</th><th>Chapter</th></tr>
+        <tr><td>Arrival</td><td>GPU match 384; LOOKUP 0 to 1,024; R queued</td><td>Locks c0, c1; starts reading c2 from fs</td><td><a href="sglang-radix.html">2</a></td></tr>
+        <tr><td>Next passes</td><td>Polls; R skipped; other requests run</td><td>c2 staged into L1 and locked</td><td><a href="sglang-integration.html">3</a></td></tr>
+        <tr><td>Answer</td><td>Frees lock on c0; host hit 384</td><td>Reports 768</td><td><a href="sglang-integration.html">3</a></td></tr>
+        <tr><td>Admission</td><td>Locks anchor; 24 pages; RETRIEVE; R in the batch</td><td>Copies 384 tokens into GPU pages</td><td><a href="sglang-integration.html">3</a></td></tr>
+        <tr><td>Forward</td><td>Prefill 332 tokens after the copy event</td><td>—</td><td>—</td></tr>
+        <tr><td>Result</td><td>Checkpoint: publish, insert 1,088, STORE c3</td><td>Copies c3 into L1; writes it to fs</td><td><a href="sglang-integration.html">3</a></td></tr>
+        <tr><td>Next steps</td><td>Load and store complete; node unlocked; decode</td><td>Releases read locks</td><td><a href="sglang-integration.html">3</a></td></tr>
+        <tr><td>Finish</td><td>Last checkpoint stores nothing; END_SESSION</td><td>Closes R's session</td><td><a href="sglang-integration.html">3</a></td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="journey-whatif"><h2>What if the scenario changes</h2>
+      <div class="cards">
+        <div class="card"><h3>c0 to c3 all on the GPU</h3><p>At TP=1, a GPU hit that reaches the last full chunk means no LOOKUP is sent at all. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:849</span></p></div>
+        <div class="card"><h3>The server is down</h3><p>The heartbeat marks it unhealthy: lookups answer 0, stores are skipped, and R is prefilled from 384. <a href="sglang-integration.html#integration-fail">Chapter 11</a></p></div>
+        <div class="card"><h3>No room for 24 pages</h3><p>Allocation evicts first. If it still fails, the load is declined, the lookup locks are freed and R is prefilled from 384. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:611</span></p></div>
+        <div class="card"><h3>fs is slow</h3><p>R waits in the queue as long as the server takes. There is no timeout policy like HiCache's. <a href="sglang-choose.html">Chapter 12</a></p></div>
+        <div class="card"><h3>A 200-token prompt</h3><p>Shorter than one chunk: nothing to look up and nothing to store.</p></div>
+        <div class="card"><h3>TP=2</h3><p>Each rank sends its own STORE for its own heads; every decision is first agreed with a MIN across ranks. <a href="sglang-integration.html#integration-tp">Chapter 11</a></p></div>
+      </div>
+    </section>
+
+    <section class="sec" id="journey-recap"><h2>Recap: where every token came from, and where it ended up</h2>
+      <table>
+        <tr><th>Tokens</th><th>Came from</th><th>Ended up in</th></tr>
+        <tr><td>0 to 384</td><td>SGLang's GPU tree (Q's node, split)</td><td>The tree; c0 was already in LMCache</td></tr>
+        <tr><td>384 to 512</td><td>LMCache L1 (c1)</td><td>The tree, after publish</td></tr>
+        <tr><td>512 to 768</td><td>L2, staged into L1 (c2)</td><td>The tree, after publish</td></tr>
+        <tr><td>768 to 1,024</td><td>Computed</td><td>The tree, and LMCache as c3</td></tr>
+        <tr><td>1,024 to 1,088</td><td>Computed</td><td>The tree only: not a full chunk</td></tr>
+        <tr><td>1,088 to 1,100</td><td>Computed</td><td>R's partial page, until the last checkpoint</td></tr>
+      </table>
+    </section>
+
+  </div></div>
+
+<footer class="band"><div class="wrap"><p>Written from the source of SGLang (<code>main</code>, <code>17e1daa</code>) and LMCache (<code>dev</code>, <code>4089b52</code>). Nothing here was run: there was no GPU. Notes marked “Not confirmed” are read from code and could not be checked.</p></div></footer>
+</main>
+</div>
+<div id="scrim"></div>
+<script src="../assets/nav.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>
