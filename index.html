@@ -4,43 +4,29 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>aeon-x</title>
-<meta name="description" content="Personal page of aeon-x: illustrated guides to LLM serving systems.">
-<style>
-:root{color-scheme:light dark;
---bg:light-dark(#e7e4df,#171513);--panel:light-dark(#fff,#211e1b);--ink:light-dark(#141210,#ece8e2);
---mute:light-dark(#5b5650,#a59f97);--line:light-dark(#d3cec6,#34302b);--acc:light-dark(#c8371f,#ff6a4d)}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:680px;margin:0 auto;padding:72px 24px 48px}
-h1{font-size:40px;line-height:1.1;margin:0 0 8px;letter-spacing:-.01em}
-.sub{color:var(--mute);margin:0 0 48px}
-.sub a{color:inherit}
-h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--mute);margin:0 0 12px}
-a.card{display:block;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:20px 22px;
-color:inherit;text-decoration:none;transition:border-color .15s}
-a.card:hover,a.card:focus-visible{border-color:var(--acc)}
-a.card+a.card{margin-top:14px}
-.card b{display:block;font-size:20px;margin-bottom:4px}
-.card b::after{content:" →";color:var(--acc)}
-.card span{color:var(--mute)}
-footer{max-width:680px;margin:0 auto;padding:0 24px 48px;color:var(--mute);font-size:14px}
-</style>
+<meta name="description" content="aeon-x: illustrated, source-grounded guides to LLM serving systems, with step-through diagrams.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/site.css">
 </head>
 <body>
-<main>
-<h1>aeon-x</h1>
-<p class="sub">Code on GitHub: <a href="https://github.com/aeon-x">@aeon-x</a></p>
-
-<h2>Guides</h2>
-<a class="card" href="lmcache/">
-<b>LMCache explained</b>
-<span>How LMCache multiprocess mode stores, moves and reloads vLLM's KV cache. Eight chapters with step-by-step diagrams, starting with one request's full path.</span>
-</a>
-<a class="card" href="sglang-lmcache/">
-<b>SGLang + LMCache explained</b>
-<span>How SGLang's radix cache works and how LMCache plugs into it as an external tier. Four chapters: one request's path, the radix tree, the integration hooks, and HiCache or LMCache.</span>
-</a>
+<a class="skip" href="#main">Skip to content</a>
+<header id="top"></header>
+<div class="shell">
+<main id="main">
+<div class="band"><div class="wrap">
+<h1>Guides to LLM serving systems</h1>
+<p class="lead">Each guide is read from the source at pinned commits, cites a file and line for every claim, and follows one concrete request through diagrams you can step through.</p>
+</div></div>
+<div class="band" style="padding-top:0"><div class="wrap">
+<div class="guides"></div>
+<noscript><p><a href="lmcache/">LMCache explained</a></p></noscript>
+</div></div>
+<footer class="band"><div class="wrap"><p>Hosted on GitHub Pages. Source: <a href="https://github.com/aeon-x/aeon-x.github.io">aeon-x/aeon-x.github.io</a>.</p></div></footer>
 </main>
-<footer>Hosted on GitHub Pages.</footer>
+</div>
+<script src="assets/nav.js"></script>
+<script src="assets/site.js"></script>
 </body>
 </html>

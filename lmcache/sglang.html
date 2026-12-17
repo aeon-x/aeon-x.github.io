@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SGLang overview · LMCache explained</title>
+<meta name="description" content="How SGLang finds, loads and saves KV cache through LMCache: no connector, one radix-tree subclass answering the hooks of SGLang&#x27;s own tiered cache. Overview of chapters 9 to 12 of LMCache explained.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="has-sb" data-guide="lmcache">
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk-a" d="M0 0L10 5L0 10z"/></marker>
+</defs></svg>
+<header id="top"></header>
+<div class="shell">
+<aside id="sb" aria-label="Guide pages"></aside>
+<main id="main">
+<div class="band"><div class="wrap hero">
+<div>
+<div class="kicker">Part 2 · LMCache with SGLang</div>
+<h1>How SGLang finds, loads and saves KV cache through LMCache</h1>
+<p class="lede">A guided tour of SGLang's prefix cache and its LMCache integration, for readers who know vLLM and the LMCache server. SGLang does not use a connector: one subclass of its radix tree answers the same hooks as SGLang's own tiered cache, HiCache. The guide follows one request through it, then takes the tree, the integration and the choice between HiCache and LMCache in turn.</p>
+<div class="chips">
+<span class="chip"><b style="background:var(--c1)"></b>SGLang GPU KV pool</span>
+<span class="chip"><b style="background:var(--c2)"></b>LMCache L1: host memory</span>
+<span class="chip"><b style="background:var(--c3)"></b>L2: disk, object stores, peers</span>
+</div>
+<p class="meta">Checked against SGLang <code>main</code> at <code>17e1daa</code> and LMCache <code>dev</code> at <code>4089b52</code>, 16 December 2026. Read from code, not run. Paths starting with <code>lmcache/</code> are in LMCache; all others are relative to SGLang's <code>python/sglang/srt/</code>.</p>
+</div>
+<figure class="scene" id="home-flow" aria-label="The life of one request in SGLang with LMCache" data-pace="3800">
+<div class="stage">
+<svg class="dk" viewBox="0 0 640 440" role="img" aria-label="An SGLang process with its scheduler, radix cache and GPU KV pool, next to the LMCache server with L1 memory, above L2 storage. A request's chunks move between them step by step.">
+<rect class="grp" x="10" y="10" width="200" height="320" rx="10"/>
+<text class="b" x="22" y="32">SGLang process</text>
+<text class="sm" x="22" y="48">one per TP rank</text>
+<rect class="bx" data-hi="5" x="22" y="58" width="176" height="46" rx="7"/><text class="b" x="34" y="77">Scheduler</text><text class="sm" x="34" y="94">waiting queue, admission</text>
+<rect class="bx" data-hi="1,2,6" x="22" y="114" width="176" height="46" rx="7"/><text class="b" x="34" y="133">Radix cache</text><text class="sm" x="34" y="150">LMCache subclass</text>
+<rect class="bx c1" data-hi="1,4,5" x="22" y="170" width="176" height="146" rx="7"/><text class="b" x="34" y="191">GPU KV pool</text>
+<g class="fc1"><rect x="34" y="204" width="30" height="22" rx="3"/><rect x="68" y="204" width="13" height="22" rx="3"/><rect x="83" y="204" width="13" height="22" rx="3" data-show="4-"/><rect x="100" y="204" width="30" height="22" rx="3" data-show="4-"/><rect x="134" y="204" width="30" height="22" rx="3" data-show="5-"/><rect x="168" y="204" width="10" height="22" rx="3" data-show="5-"/></g>
+<g class="mono" text-anchor="middle"><text x="49" y="242">c0</text><text x="82" y="242">c1</text><text x="115" y="242">c2</text><text x="149" y="242">c3</text></g>
+<text class="sm" x="34" y="268">pages of 16 tokens</text>
+
+<rect class="grp" x="310" y="10" width="320" height="320" rx="10"/>
+<text class="b" x="324" y="32">LMCache server</text>
+<text class="sm" x="324" y="48">a separate process</text>
+<rect class="bx" data-hi="2" x="324" y="58" width="292" height="46" rx="7"/><text class="b" x="338" y="77">Server modules (gRPC)</text><text class="sm" x="338" y="94">lookup, retrieve, store</text>
+<rect class="bx c2" data-hi="3,4,6" x="324" y="114" width="292" height="202" rx="7"/><text class="b" x="338" y="135">L1 · host memory</text>
+<g class="fc2"><rect x="338" y="150" width="40" height="28" rx="3"/><rect x="384" y="150" width="40" height="28" rx="3"/><rect x="430" y="150" width="40" height="28" rx="3" data-show="3-"/><rect x="476" y="150" width="40" height="28" rx="3" data-show="6-"/></g>
+<g class="mono" text-anchor="middle"><text x="358" y="196">c0</text><text x="404" y="196">c1</text><text x="450" y="196" data-show="3-">c2</text><text x="496" y="196" data-show="6-">c3</text></g>
+<text class="sm" x="338" y="224">one object per 256-token chunk</text>
+
+<rect class="bx c3" data-hi="3,7" x="310" y="370" width="320" height="60" rx="8"/><text class="b" x="324" y="394">L2 storage</text><text class="sm" x="324" y="414">disk, S3, Valkey, peers</text>
+<g class="fc3"><rect x="540" y="388" width="26" height="20" rx="3"/><rect x="572" y="388" width="26" height="20" rx="3" data-show="7-"/></g>
+
+<path id="hf-lookup" class="ln" data-hi="2" d="M198 137H250V81H324" marker-end="url(#ar)"/>
+<text class="sm" x="256" y="74">LOOKUP</text>
+<path id="hf-pre" class="ln" data-hi="3" d="M400 370V316" marker-end="url(#ar)"/>
+<text class="sm" x="408" y="348">prefetch</text>
+<path id="hf-load" class="ln" data-hi="4" d="M324 236H198" marker-end="url(#ar)"/>
+<text class="sm" x="261" y="228" text-anchor="middle">RETRIEVE</text>
+<path id="hf-save" class="ln" data-hi="6" d="M198 290H324" marker-end="url(#ar)"/>
+<text class="sm" x="261" y="282" text-anchor="middle">STORE</text>
+<path id="hf-store" class="ln" data-hi="7" d="M590 316V370" marker-end="url(#ar)"/>
+<text class="sm" x="582" y="348" text-anchor="end">write-through</text>
+<circle class="tok" r="8" data-path="hf-lookup" data-step="2"/>
+<circle class="tok c3" r="8" data-path="hf-pre" data-step="3"/>
+<circle class="tok c2" r="8" data-path="hf-load" data-step="4"/>
+<circle class="tok" r="8" data-path="hf-save" data-step="6"/>
+<circle class="tok c2" r="8" data-path="hf-store" data-step="7"/>
+</svg>
+<svg class="ph" viewBox="0 0 360 700" role="img" aria-label="An SGLang process with its scheduler, radix cache and GPU KV pool, above the LMCache server with L1 memory, above L2 storage. A request's chunks move between them step by step.">
+<rect class="grp" x="10" y="10" width="340" height="250" rx="10"/>
+<text class="b" x="24" y="32">SGLang process</text>
+<text class="sm" x="24" y="48">one per TP rank</text>
+<rect class="bx" data-hi="5" x="24" y="58" width="150" height="46" rx="7"/><text class="b" x="36" y="78">Scheduler</text><text class="sm" x="36" y="95">admission</text>
+<rect class="bx" data-hi="1,2,6" x="186" y="58" width="150" height="46" rx="7"/><text class="b" x="198" y="78">Radix cache</text><text class="sm" x="198" y="95">LMCache subclass</text>
+<rect class="bx c1" data-hi="1,4,5" x="24" y="116" width="312" height="130" rx="7"/><text class="b" x="38" y="138">GPU KV pool</text>
+<g class="fc1"><rect x="38" y="152" width="40" height="22" rx="3"/><rect x="82" y="152" width="18" height="22" rx="3"/><rect x="102" y="152" width="18" height="22" rx="3" data-show="4-"/><rect x="124" y="152" width="40" height="22" rx="3" data-show="4-"/><rect x="168" y="152" width="40" height="22" rx="3" data-show="5-"/><rect x="212" y="152" width="14" height="22" rx="3" data-show="5-"/></g>
+<g class="mono" text-anchor="middle"><text x="58" y="190">c0</text><text x="101" y="190">c1</text><text x="144" y="190">c2</text><text x="188" y="190">c3</text></g>
+<text class="sm" x="38" y="226">pages of 16 tokens</text>
+
+<rect class="grp" x="10" y="330" width="340" height="260" rx="10"/>
+<text class="b" x="24" y="352">LMCache server</text>
+<text class="sm" x="24" y="368">a separate process</text>
+<rect class="bx" data-hi="2" x="186" y="378" width="150" height="46" rx="7"/><text class="b" x="198" y="398">Server modules</text><text class="sm" x="198" y="415">gRPC handlers</text>
+<rect class="bx c2" data-hi="3,4,6" x="24" y="436" width="312" height="140" rx="7"/><text class="b" x="38" y="458">L1 · host memory</text>
+<g class="fc2"><rect x="38" y="472" width="40" height="26" rx="3"/><rect x="84" y="472" width="40" height="26" rx="3"/><rect x="130" y="472" width="40" height="26" rx="3" data-show="3-"/><rect x="176" y="472" width="40" height="26" rx="3" data-show="6-"/></g>
+<g class="mono" text-anchor="middle"><text x="58" y="516">c0</text><text x="104" y="516">c1</text><text x="150" y="516" data-show="3-">c2</text><text x="196" y="516" data-show="6-">c3</text></g>
+<text class="sm" x="38" y="556">one object per chunk</text>
+
+<rect class="bx c3" data-hi="3,7" x="10" y="630" width="340" height="60" rx="8"/><text class="b" x="24" y="654">L2 storage</text><text class="sm" x="24" y="674">disk, S3, Valkey, peers</text>
+<g class="fc3"><rect x="260" y="648" width="26" height="20" rx="3"/><rect x="292" y="648" width="26" height="20" rx="3" data-show="7-"/></g>
+
+<path id="hf-lookup-m" class="ln" data-hi="2" d="M336 81H344V401H336" marker-end="url(#ar)"/>
+<text class="sm" x="338" y="296" text-anchor="end">LOOKUP</text>
+<path id="hf-load-m" class="ln" data-hi="4" d="M142 436V246" marker-end="url(#ar)"/>
+<text class="sm" x="134" y="290" text-anchor="end">RETRIEVE</text>
+<path id="hf-save-m" class="ln" data-hi="6" d="M172 246V436" marker-end="url(#ar)"/>
+<text class="sm" x="180" y="300">STORE</text>
+<path id="hf-pre-m" class="ln" data-hi="3" d="M100 630V576" marker-end="url(#ar)"/>
+<text class="sm" x="108" y="608">prefetch</text>
+<path id="hf-store-m" class="ln" data-hi="7" d="M300 576V630" marker-end="url(#ar)"/>
+<text class="sm" x="292" y="608" text-anchor="end">write-through</text>
+<circle class="tok" r="8" data-path="hf-lookup-m" data-step="2"/>
+<circle class="tok c3" r="8" data-path="hf-pre-m" data-step="3"/>
+<circle class="tok c2" r="8" data-path="hf-load-m" data-step="4"/>
+<circle class="tok" r="8" data-path="hf-save-m" data-step="6"/>
+<circle class="tok c2" r="8" data-path="hf-store-m" data-step="7"/>
+</svg>
+</div>
+<ol class="caps">
+<li>The radix cache matches the prompt against SGLang's GPU tree: 384 tokens are already there. Chapter 10.</li>
+<li>The LMCache subclass sends a LOOKUP for tokens 0 to 1,024. The scheduler skips the request and keeps scheduling others. Chapter 11.</li>
+<li>The server finds c0 and c1 in L1 and prefetches c2 from L2 into L1. The answer is 768 tokens.</li>
+<li>At admission, SGLang allocates 384 GPU slots and the server copies the cached KV straight into them. Chapter 11.</li>
+<li>The scheduler runs the prefill: only the last 332 of 1,100 tokens are computed.</li>
+<li>Right after prefill, the subclass stores c3, the one new full chunk. The tail is not stored. Chapter 11.</li>
+<li>The server writes c3 to L2 in the background, exactly as in Chapter 7.</li>
+</ol>
+</figure>
+</div></div>
+
+<div class="band" style="background:var(--panel)"><div class="wrap">
+<h2>Four chapters, in the order a request meets them</h2>
+<p>Chapter 9 follows one request end to end. Chapter 10 explains the SGLang side for a vLLM reader: processes, pools and the radix tree. Chapter 11 is the integration itself. Chapter 12 compares it with HiCache and names the pattern behind both. The LMCache server is the same one chapters 1 to 8 explain; these chapters link back there rather than repeat it.</p>
+<div class="toc" data-part="1"></div>
+</div></div>
+
+<div class="band"><div class="wrap">
+<h2>Words you'll meet</h2>
+<dl class="gloss">
+<div><dt>Radix cache</dt><dd>SGLang's prefix cache: a tree of token sequences whose nodes hold KV slot indices. Plays the role of vLLM's APC.</dd></div>
+<div><dt>Page</dt><dd><code>--page-size</code> tokens of KV, the unit of allocation and of tree keys. 1 by default; 16 in this guide.</dd></div>
+<div><dt>Chunk</dt><dd>256 tokens: the unit LMCache stores and finds. A chunk is a whole number of pages.</dd></div>
+<div><dt><code>req_to_token</code></dt><dd>A table with one row per running request, holding the KV slot of every token. SGLang's block table.</dd></div>
+<div><dt>Lock reference</dt><dd><code>lock_ref</code> on a tree node. A node with a lock, or with locked descendants, cannot be evicted.</dd></div>
+<div><dt>Checkpoint</dt><dd><code>checkpoint(req, up_to)</code>: inserts a request's computed KV into the tree. The LMCache subclass stores from here.</dd></div>
+<div><dt>HiCache</dt><dd>SGLang's own GPU, host and storage tiers. Its hooks are the ones LMCache answers. The two cannot be on together.</dd></div>
+<div><dt>Flow</dt><dd><code>LMCacheExternalFlow</code>: one request's lookup and load, from LOOKUP until the loaded KV belongs to the tree.</dd></div>
+<div><dt>Host hit</dt><dd><code>host_hit_length</code>: tokens a lower tier can supply. LMCache reports its hit here.</dd></div>
+<div><dt>Forward stream</dt><dd>The CUDA stream the model runs on. LMCache's copy is ordered on it, so the GPU waits instead of the scheduler.</dd></div>
+</dl>
+</div></div>
+
+<footer class="band"><div class="wrap"><p>Written from the source of SGLang (<code>main</code>, <code>17e1daa</code>) and LMCache (<code>dev</code>, <code>4089b52</code>). Nothing here was run: there was no GPU. Notes marked “Not confirmed” are read from code and could not be checked.</p></div></footer>
+</main>
+</div>
+<div id="scrim"></div>
+<script src="../assets/nav.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

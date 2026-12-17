@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Isolated IPC · LMCache explained</title>
+<meta name="description" content="How the LMCache server copies vLLM&#x27;s KV cache straight out of GPU memory, and what isolated IPC changes so the two containers share nothing but the GPU.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="has-sb" data-guide="lmcache">
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk-a" d="M0 0L10 5L0 10z"/></marker>
+</defs></svg>
+<header id="top"></header>
+<div class="shell">
+<aside id="sb" aria-label="Guide pages"></aside>
+<main id="main">
+<div class="ch-hero band"><div class="wrap">
+    <div>
+      <div class="kicker">Chapter 4</div>
+      <h1>Isolated IPC: share the GPU, nothing else</h1>
+      <p class="lede">The vLLM worker and the LMCache server are separate processes on the same GPU. Requests go over gRPC, but KV bytes never do: the server maps vLLM's KV cache and copies blocks itself. Isolated IPC makes that mapping, and the GPU ordering around it, work between containers that share only the GPUs.</p>
+      <nav class="onpage" aria-label="On this page"></nav>
+    </div>
+    <figure class="scene" id="ipc-hero" data-pace="3800" aria-label="One store under isolated IPC">
+      <div class="stage">
+        <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="The vLLM worker sends block IDs and an event handle over gRPC; the LMCache server waits on the event in GPU memory, copies the block from the mapped KV cache into L1 and replies with its own event handle">
+          <rect class="grp" x="10" y="10" width="204" height="208" rx="10"/>
+          <text class="b" x="24" y="34">vLLM worker</text>
+          <rect class="bx" data-hi="1,3" x="24" y="48" width="176" height="94" rx="6"/><text class="b" x="36" y="78">Connector</text><text class="sm" x="36" y="96">sends handles,</text><text class="sm" x="36" y="112">not bytes</text>
+          <rect class="bx" data-hi="2,6" x="24" y="152" width="176" height="42" rx="6"/><text class="b" x="36" y="170">Compute stream</text><text class="sm" x="36" y="186">writes KV, waits on reply</text>
+          <text class="sm" x="24" y="211">container A</text>
+
+          <rect class="grp" x="426" y="10" width="204" height="208" rx="10"/>
+          <text class="b" x="440" y="34">LMCache server</text>
+          <rect class="bx" data-hi="1,3" x="440" y="48" width="176" height="94" rx="6"/><text class="b" x="452" y="78">Driven transfer</text><text class="sm" x="452" y="96">imports handles,</text><text class="sm" x="452" y="112">drives the copy</text>
+          <rect class="bx" data-hi="4,5,6" x="440" y="152" width="176" height="42" rx="6"/><text class="b" x="452" y="170">Copy stream</text><text class="sm" x="452" y="186">waits, then copies</text>
+          <text class="sm" x="440" y="211">container B</text>
+
+          <text class="b" x="320" y="24" text-anchor="middle">gRPC</text>
+          <text class="sm" x="320" y="40" text-anchor="middle">requests and handles only</text>
+          <path id="ipc-h-reg" class="ln" data-hi="1" d="M200 66H440" marker-end="url(#ar)"/>
+          <text class="sm" x="320" y="59" text-anchor="middle" data-show="1">RegisterKvCache + KV handle</text>
+          <path id="ipc-h-store" class="ln" data-hi="3" d="M200 98H440" marker-end="url(#ar)"/>
+          <text class="sm" x="320" y="91" text-anchor="middle" data-show="3-">Store: block IDs + 81 B handle</text>
+          <path id="ipc-h-reply" class="ln" data-hi="6" d="M440 130H200" marker-end="url(#ar)"/>
+          <text class="sm" x="320" y="123" text-anchor="middle" data-show="6">reply: done-event handle</text>
+
+<rect class="bx gpu" x="10" y="240" width="620" height="104" rx="8"/>
+          <text class="b" x="446" y="262">GPU memory</text>
+          <rect class="bx" data-hi="2,4" x="24" y="274" width="170" height="56" rx="6"/>
+          <text class="sm" x="36" y="294">worker semaphore</text>
+          <text class="mono" x="36" y="318" data-show="1">slot = 6</text><text class="mono" x="36" y="318" data-show="2-">slot = 7</text>
+          <rect class="bx" data-hi="1,2,5" x="220" y="274" width="200" height="56" rx="6"/>
+          <text class="sm" x="232" y="292">vLLM KV cache</text><text class="sm" x="410" y="292" text-anchor="end" data-show="1-" data-hi="1">mapped</text>
+          <g class="fgpu"><rect x="232" y="302" width="26" height="18" rx="3"/><rect x="262" y="302" width="26" height="18" rx="3"/><rect x="292" y="302" width="26" height="18" rx="3"/><rect x="322" y="302" width="26" height="18" rx="3"/></g>
+          <rect class="facc" x="352" y="302" width="26" height="18" rx="3" data-show="2-"/>
+          <rect class="bx" data-hi="6" x="446" y="274" width="170" height="56" rx="6"/>
+          <text class="sm" x="458" y="294">server semaphore</text>
+          <text class="mono" x="458" y="318" data-show="1-5">slot = 3</text><text class="mono" x="458" y="318" data-show="6">slot = 4</text>
+
+          <rect class="grp" data-hi="1" x="10" y="360" width="330" height="60" rx="8"/>
+          <text class="b" x="24" y="384">Kernel driver</text><text class="sm" x="24" y="404">rendezvous for cudaIpcOpenMemHandle</text>
+          <path class="ln dash soft" d="M300 360V330"/>
+          <rect class="bx l1" data-hi="5" x="446" y="360" width="184" height="60" rx="8"/>
+          <text class="b" x="460" y="382">L1 host memory</text>
+          <g class="fl1"><rect x="460" y="394" width="24" height="16" rx="3"/><rect x="490" y="394" width="24" height="16" rx="3"/></g>
+          <rect class="facc" x="520" y="394" width="24" height="16" rx="3" data-show="5-"/>
+
+          <path id="ipc-h-rec" class="ln" data-hi="2" d="M80 194V274" marker-end="url(#ar)"/>
+          <path id="ipc-h-write" class="ln" data-hi="2" d="M180 194L250 274" marker-end="url(#ar)"/>
+          <path id="ipc-h-wait" class="ln dash" data-hi="4" d="M440 186C340 196 210 214 150 274" marker-end="url(#ar)"/>
+          <text class="sm" x="300" y="226" text-anchor="middle" data-show="4">wait until slot ≥ 7</text>
+          <path id="ipc-h-copy" class="ln" data-hi="5" d="M390 330V392H446" marker-end="url(#ar)"/>
+          <path id="ipc-h-done" class="ln" data-hi="6" d="M580 194V274" marker-end="url(#ar)"/>
+
+          <circle class="tok" r="8" data-path="ipc-h-reg" data-step="1"/>
+          <circle class="tok" r="7" data-path="ipc-h-rec" data-step="2"/>
+          <circle class="tok" r="7" data-path="ipc-h-write" data-step="2" data-delay="200"/>
+          <circle class="tok" r="8" data-path="ipc-h-store" data-step="3"/>
+          <circle class="tok" r="7" data-path="ipc-h-wait" data-step="4" data-dur="1600"/>
+          <circle class="tok" r="8" data-path="ipc-h-copy" data-step="5"/>
+          <circle class="tok l1" r="7" data-path="ipc-h-copy" data-step="5" data-delay="400"/>
+          <circle class="tok" r="7" data-path="ipc-h-done" data-step="6"/>
+          <circle class="tok" r="8" data-path="ipc-h-reply" data-step="6" data-delay="600"/>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 568" role="img" aria-label="The vLLM worker sends block IDs and an event handle over gRPC; the LMCache server waits on the event in GPU memory, copies the block from the mapped KV cache into L1 and replies with its own event handle">
+          <rect class="grp" x="4" y="4" width="124" height="292" rx="10"/>
+          <text class="b" x="14" y="26">vLLM worker</text>
+          <rect class="bx" data-hi="1,3" x="12" y="62" width="108" height="156" rx="6"/><text class="b" x="22" y="86">Connector</text><text class="sm" x="22" y="106">sends handles,</text><text class="sm" x="22" y="122">not bytes</text>
+          <rect class="bx" data-hi="2,6" x="12" y="226" width="108" height="46" rx="6"/><text class="b" x="22" y="245">Compute</text><text class="b" x="22" y="263">stream</text>
+          <text class="sm" x="14" y="288">container A</text>
+
+          <rect class="grp" x="232" y="4" width="124" height="292" rx="10"/>
+          <text class="b" x="241" y="26">LMCache server</text>
+          <rect class="bx" data-hi="1,3" x="240" y="62" width="108" height="156" rx="6"/><text class="b" x="250" y="86">Driven</text><text class="b" x="250" y="104">transfer</text><text class="sm" x="250" y="124">imports handles,</text><text class="sm" x="250" y="140">drives the copy</text>
+          <rect class="bx" data-hi="4,5,6" x="240" y="226" width="108" height="46" rx="6"/><text class="b" x="250" y="254">Copy stream</text>
+          <text class="sm" x="242" y="288">container B</text>
+
+          <text class="b" x="180" y="24" text-anchor="middle">gRPC</text>
+          <text class="sm" x="180" y="40" text-anchor="middle">requests and</text><text class="sm" x="180" y="54" text-anchor="middle">handles only</text>
+          <path id="ipc-h-reg-m" class="ln" data-hi="1" d="M120 104H240" marker-end="url(#ar)"/>
+          <text class="sm" x="180" y="80" text-anchor="middle" data-show="1">RegisterKvCache</text><text class="sm" x="180" y="94" text-anchor="middle" data-show="1">+ KV handle</text>
+          <path id="ipc-h-store-m" class="ln" data-hi="3" d="M120 156H240" marker-end="url(#ar)"/>
+          <text class="sm" x="180" y="132" text-anchor="middle" data-show="3-">Store: block IDs</text><text class="sm" x="180" y="146" text-anchor="middle" data-show="3-">+ 81 B handle</text>
+          <path id="ipc-h-reply-m" class="ln" data-hi="6" d="M240 208H120" marker-end="url(#ar)"/>
+          <text class="sm" x="180" y="184" text-anchor="middle" data-show="6">reply: done-</text><text class="sm" x="180" y="198" text-anchor="middle" data-show="6">event handle</text>
+
+          <rect class="bx gpu" x="4" y="312" width="352" height="164" rx="8"/>
+          <rect class="bx" data-hi="2,4" x="12" y="324" width="108" height="60" rx="6"/>
+          <text class="sm" x="22" y="342">worker</text><text class="sm" x="22" y="356">semaphore</text>
+          <text class="mono" x="22" y="376" data-show="1">slot = 6</text><text class="mono" x="22" y="376" data-show="2-">slot = 7</text>
+          <rect class="bx" data-hi="6" x="240" y="324" width="108" height="60" rx="6"/>
+          <text class="sm" x="250" y="342">server</text><text class="sm" x="250" y="356">semaphore</text>
+          <text class="mono" x="250" y="376" data-show="1-5">slot = 3</text><text class="mono" x="250" y="376" data-show="6">slot = 4</text>
+          <rect class="bx" data-hi="1,2,5" x="12" y="396" width="336" height="52" rx="6"/>
+          <text class="sm" x="22" y="414">vLLM KV cache</text><text class="sm" x="338" y="414" text-anchor="end" data-show="1-" data-hi="1">mapped</text>
+          <g class="fgpu"><rect x="22" y="424" width="26" height="18" rx="3"/><rect x="52" y="424" width="26" height="18" rx="3"/><rect x="82" y="424" width="26" height="18" rx="3"/><rect x="112" y="424" width="26" height="18" rx="3"/></g>
+          <rect class="facc" x="142" y="424" width="26" height="18" rx="3" data-show="2-"/>
+          <text class="b" x="14" y="468">GPU memory</text>
+
+          <rect class="grp" data-hi="1" x="4" y="492" width="172" height="70" rx="8"/>
+          <text class="b" x="14" y="514">Kernel driver</text><text class="sm" x="14" y="532">rendezvous for</text><text class="sm" x="14" y="548">cudaIpcOpenMemHandle</text>
+          <path class="ln dash soft" d="M120 492V448"/>
+          <rect class="bx l1" data-hi="5" x="184" y="500" width="172" height="62" rx="8"/>
+          <text class="b" x="196" y="522">L1 host memory</text>
+          <g class="fl1"><rect x="196" y="536" width="24" height="16" rx="3"/><rect x="222" y="536" width="24" height="16" rx="3"/></g>
+          <rect class="facc" x="248" y="536" width="24" height="16" rx="3" data-show="5-"/>
+
+          <path id="ipc-h-rec-m" class="ln" data-hi="2" d="M100 272V324" marker-end="url(#ar)"/>
+          <path id="ipc-h-write-m" class="ln" data-hi="2" d="M120 252H150V396" marker-end="url(#ar)"/>
+          <path id="ipc-h-wait-m" class="ln dash" data-hi="4" d="M240 266C190 280 150 330 122 348" marker-end="url(#ar)"/>
+          <text class="sm" x="196" y="356" text-anchor="middle" data-show="4">wait until</text><text class="sm" x="196" y="370" text-anchor="middle" data-show="4">slot ≥ 7</text>
+          <path id="ipc-h-copy-m" class="ln" data-hi="5" d="M155 448V462H270V500" marker-end="url(#ar)"/>
+          <path id="ipc-h-done-m" class="ln" data-hi="6" d="M330 272V324" marker-end="url(#ar)"/>
+
+          <circle class="tok" r="8" data-path="ipc-h-reg-m" data-step="1"/>
+          <circle class="tok" r="7" data-path="ipc-h-rec-m" data-step="2"/>
+          <circle class="tok" r="7" data-path="ipc-h-write-m" data-step="2" data-delay="200"/>
+          <circle class="tok" r="8" data-path="ipc-h-store-m" data-step="3"/>
+          <circle class="tok" r="7" data-path="ipc-h-wait-m" data-step="4" data-dur="1600"/>
+          <circle class="tok" r="8" data-path="ipc-h-copy-m" data-step="5"/>
+          <circle class="tok l1" r="7" data-path="ipc-h-copy-m" data-step="5" data-delay="400"/>
+          <circle class="tok" r="7" data-path="ipc-h-done-m" data-step="6"/>
+          <circle class="tok" r="8" data-path="ipc-h-reply-m" data-step="6" data-delay="600"/>
+        </svg>
+      </div>
+      <ol class="caps">
+        <li><span>Once, at registration: the worker exports a handle to its KV cache and sends it in <code>RegisterKvCache</code>. The server opens it through the driver and keeps its own mapping of vLLM's KV memory.</span></li>
+        <li><span>vLLM writes a new KV block on its compute stream. The connector records an event there; in isolated mode that is a GPU write of the next number (7) into the worker's semaphore slot. <span class="src">client/worker_transfer.py:720</span></span></li>
+        <li><span>The worker sends a gRPC <code>Store</code> with the block IDs and the 81-byte event handle. It does not block on the GPU. <span class="src">client/worker_transfer.py:754</span></span></li>
+        <li><span>The server imports the handle and makes its copy stream wait until the worker's slot reaches 7. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:1151</span></span></li>
+        <li><span>The copy stream copies the block from the mapped KV memory into L1. No KV byte crossed gRPC.</span></li>
+        <li><span>The server records its own completion event and replies with that handle. The worker waits on it before the block can be reused. <span class="src">transport/futures.py:296</span></span></li>
+      </ol>
+    </figure>
+  </div></div>
+  <div class="band"><div class="wrap">
+
+    <section class="sec" id="ipc-new">
+      
+      <p class="meta">Paths are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>, <code>operator/</code> (LMCache repo root) or <code>vllm/</code>.</p>
+    </section>
+
+    <section class="sec" id="ipc-channels"><h2>Requests go over gRPC; KV bytes never do</h2>
+      <p>An engine worker talks to the LMCache server over two channels. One carries requests. The other carries handles to GPU memory, packed as bytes inside those requests.</p>
+      <table>
+        <thead><tr><th>Channel</th><th>What crosses it</th><th>Mechanism</th></tr></thead>
+        <tbody>
+          <tr><td>Request transport</td><td>Lookup, store, retrieve, register, heartbeat</td><td>gRPC only</td></tr>
+          <tr><td>Device IPC</td><td>The KV cache memory and one GPU event per transfer</td><td>CUDA IPC handles, sent as bytes inside gRPC messages</td></tr>
+        </tbody>
+      </table>
+      <div class="cards">
+        <div class="card"><span class="tag">Transport</span><h3>gRPC alone</h3><p>The server's <code>--transport</code> accepts only <code>grpc</code>. <span class="src">multiprocess/config.py:439</span></p><p>Default port 5555. <span class="src">multiprocess/config.py:453</span></p></div>
+        <div class="card"><span class="tag">Addresses</span><h3>Three spellings</h3><p><code>grpc://</code>, <code>grpc+unix://</code> and a bare <code>host:port</code>. <code>tcp://</code> is quietly mapped to <code>grpc://</code> for old configs. <span class="src">client/transport/factory.py:7, :21</span></p></div>
+        <div class="card"><span class="tag">Payload</span><h3>Handles, not data</h3><p><code>StoreRequest</code> and <code>RetrieveRequest</code> carry <code>gpu_block_ids</code> plus a <code>bytes event_ipc_handle</code>. <span class="src">transport/grpc/protos/cache_server/client/lmcache_driven_service.proto:45, :56</span></p></div>
+      </div>
+      <div class="compare">
+        <div class="pick"><h3>LMCache-driven (server default)</h3><p>The server maps vLLM's KV cache and copies blocks itself. This is the mode isolated IPC is about.</p></div>
+        <div><h3>Engine-driven</h3><p>The worker copies KV to CPU and passes it through POSIX shared memory or inline in the request. <span class="src">client/transfer_context/base.py:243</span></p></div>
+      </div>
+    </section>
+
+    <section class="sec" id="ipc-legs"><h2>The server needs two things from the worker</h2>
+      <p>vLLM keeps its paged KV cache in GPU memory and copies nothing itself. The LMCache server copies blocks between that memory and L1. A process cannot hand another process a raw device pointer, so both needs go through CUDA's interprocess mechanisms.</p>
+      <div class="cards">
+        <div class="card"><span class="tag">Once, at registration</span><h3>Memory leg</h3><p>A mapping of vLLM's KV tensors into the server's address space.</p></div>
+        <div class="card"><span class="tag">Every store and retrieve</span><h3>Event leg</h3><p>The server's copy waits for vLLM's GPU writes; vLLM waits for the server's copy.</p></div>
+      </div>
+      <p>One process-global policy holds two switches, <code>isolated_ipc</code> and <code>use_vmm_api</code>, both off by default. The CUDA device spec reads them to pick a backend for each leg. <span class="src">platform/ipc_policy.py:11</span></p>
+    </section>
+
+    <section class="sec" id="ipc-isolated"><h2>Isolated means the containers share only the GPU</h2>
+      <p>The mechanism you pick decides what the two containers must share. Legacy handles meet in a shared <code>/dev/shm</code>. Isolated handles meet in the kernel driver.</p>
+      <figure class="fig">
+        <div class="stage">
+        <svg class="dk" style="min-width:640px" viewBox="0 0 900 300" role="img" aria-label="Legacy mode: both containers share the host's /dev/shm and the GPU. Isolated mode: each container has a private /dev/shm and they share only the GPU and its driver">
+          <text class="b" x="10" y="26">Legacy (default)</text>
+          <rect class="grp" x="10" y="40" width="430" height="250" rx="10"/>
+          <text class="sm" x="24" y="60">one host</text>
+          <path class="ln soft" d="M116 142V230M334 142V230"/>
+          <rect class="bx" x="26" y="72" width="180" height="70" rx="7"/><text class="b" x="40" y="98">vLLM worker</text><text class="sm" x="40" y="118">container A</text>
+          <rect class="bx" x="244" y="72" width="180" height="70" rx="7"/><text class="b" x="258" y="98">LMCache server</text><text class="sm" x="258" y="118">container B</text>
+          <rect class="bx on" x="26" y="166" width="398" height="48" rx="7"/>
+          <text class="b" x="40" y="186">/dev/shm, shared</text><text class="sm" x="40" y="204">--ipc host or hostIPC: true</text>
+          <text class="sm" x="410" y="186" text-anchor="end">PyTorch refcount file</text><text class="sm" x="410" y="204" text-anchor="end">event handles resolve here</text>
+          <rect class="bx gpu" x="26" y="230" width="398" height="44" rx="7"/><text class="b" x="40" y="257">GPU + driver</text>
+
+          <text class="b" x="460" y="26">Isolated IPC</text>
+          <rect class="grp" x="460" y="40" width="430" height="250" rx="10"/>
+          <text class="sm" x="474" y="60">one host</text>
+          <path class="ln" d="M566 182V216M784 182V216"/>
+          <rect class="bx" x="476" y="72" width="180" height="110" rx="7"/><text class="b" x="490" y="98">vLLM worker</text><text class="sm" x="490" y="116">container A</text>
+          <rect class="grp" x="488" y="128" width="156" height="40" rx="5"/><text class="sm" x="500" y="153">private /dev/shm</text>
+          <rect class="bx" x="694" y="72" width="180" height="110" rx="7"/><text class="b" x="708" y="98">LMCache server</text><text class="sm" x="708" y="116">container B</text>
+          <rect class="grp" x="706" y="128" width="156" height="40" rx="5"/><text class="sm" x="718" y="153">private /dev/shm</text>
+          <rect class="bx gpu on" x="476" y="216" width="398" height="58" rx="7"/>
+          <text class="b" x="490" y="240">GPU + driver, the only shared part</text><text class="sm" x="490" y="260">cudaIpcOpenMemHandle, semaphore buffers</text>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 538" role="img" aria-label="Legacy mode: both containers share the host's /dev/shm and the GPU. Isolated mode: each container has a private /dev/shm and they share only the GPU and its driver">
+          <text class="b" x="4" y="18">Legacy (default)</text>
+          <rect class="grp" x="4" y="28" width="352" height="234" rx="10"/>
+          <text class="sm" x="16" y="46">one host</text>
+          <path class="ln soft" d="M95 110V212M265 110V212"/>
+          <rect class="bx" x="16" y="56" width="158" height="54" rx="7"/><text class="b" x="28" y="78">vLLM worker</text><text class="sm" x="28" y="96">container A</text>
+          <rect class="bx" x="186" y="56" width="158" height="54" rx="7"/><text class="b" x="198" y="78">LMCache server</text><text class="sm" x="198" y="96">container B</text>
+          <rect class="bx on" x="16" y="124" width="328" height="78" rx="7"/>
+          <text class="b" x="28" y="144">/dev/shm, shared</text><text class="sm" x="28" y="160">--ipc host or hostIPC: true</text>
+          <text class="sm" x="28" y="176">PyTorch refcount file</text><text class="sm" x="28" y="192">event handles resolve here</text>
+          <rect class="bx gpu" x="16" y="212" width="328" height="38" rx="7"/><text class="b" x="28" y="236">GPU + driver</text>
+
+          <text class="b" x="4" y="292">Isolated IPC</text>
+          <rect class="grp" x="4" y="302" width="352" height="230" rx="10"/>
+          <text class="sm" x="16" y="320">one host</text>
+          <path class="ln" d="M95 438V460M265 438V460"/>
+          <rect class="bx" x="16" y="330" width="158" height="108" rx="7"/><text class="b" x="28" y="352">vLLM worker</text><text class="sm" x="28" y="370">container A</text>
+          <rect class="grp" x="26" y="384" width="138" height="40" rx="5"/><text class="sm" x="38" y="409">private /dev/shm</text>
+          <rect class="bx" x="186" y="330" width="158" height="108" rx="7"/><text class="b" x="198" y="352">LMCache server</text><text class="sm" x="198" y="370">container B</text>
+          <rect class="grp" x="196" y="384" width="138" height="40" rx="5"/><text class="sm" x="208" y="409">private /dev/shm</text>
+          <rect class="bx gpu on" x="16" y="460" width="328" height="58" rx="7"/>
+          <text class="b" x="28" y="484">GPU + driver, the only shared part</text><text class="sm" x="28" y="504">cudaIpcOpenMemHandle, semaphore buffers</text>
+        </svg>
+        </div>
+        <figcaption>Legacy mode needs a shared <code>/dev/shm</code>: PyTorch keeps an IPC refcount file there, and CUDA interprocess event handles only resolve when both containers share that tmpfs. The isolated mechanisms rendezvous in the kernel driver instead.</figcaption>
+      </figure>
+      <table>
+        <thead><tr><th></th><th>Legacy (default)</th><th>Isolated IPC</th></tr></thead>
+        <tbody>
+          <tr><td>Memory leg</td><td><code>CudaIPCWrapper</code> (PyTorch storage IPC)</td><td><code>RawCudaIPCWrapper</code> (driver IPC handle + offset)</td></tr>
+          <tr><td>Event leg</td><td><code>DefaultEventIPCBackend</code>, 64-byte handles</td><td><code>TimelineSemaphoreEventIPCBackend</code>, 81-byte handles</td></tr>
+          <tr><td>Needs from the host</td><td>Shared <code>/dev/shm</code> (<code>--ipc host</code> or <code>hostIPC: true</code>)</td><td>Same GPUs only</td></tr>
+          <tr><td>Selected at</td><td colspan="2"><span class="src">platform/devices/cuda/__init__.py:28</span> (events), <span class="src">:59</span> (memory)</td></tr>
+        </tbody>
+      </table>
+
+      <h3>Three memory wrappers, one wire tag each</h3>
+      <figure class="fig">
+        <div class="stage">
+        <svg class="dk" style="min-width:640px" viewBox="0 0 900 314" role="img" aria-label="Three KV memory wrappers: how the worker exports, the wire tag, how the server imports, and what each needs">
+          <rect class="bx" x="10" y="10" width="280" height="50" rx="7"/><text class="b mono" x="24" y="32">CudaIPCWrapper</text><text class="sm" x="24" y="50">legacy default</text>
+          <rect class="bx" x="10" y="80" width="280" height="56" rx="7"/><text class="sm" x="24" y="100">worker exports</text><text class="mono" x="24" y="122">storage._share_cuda_()</text>
+          <path class="ln" d="M150 136V160" marker-end="url(#ar)"/>
+          <rect class="bx on" x="100" y="160" width="100" height="28" rx="14"/><text class="mono" x="150" y="179" text-anchor="middle">cuda</text>
+          <path class="ln" d="M150 188V210" marker-end="url(#ar)"/>
+          <rect class="bx" x="10" y="210" width="280" height="56" rx="7"/><text class="sm" x="24" y="230">server imports</text><text class="mono" x="24" y="252">_new_shared_cuda()</text>
+          <text class="sm" x="24" y="290">needs a shared /dev/shm</text>
+
+          <rect class="bx" x="310" y="10" width="280" height="50" rx="7"/><text class="b mono" x="324" y="32">RawCudaIPCWrapper</text><text class="sm" x="324" y="50">isolated IPC</text>
+          <rect class="bx" x="310" y="80" width="280" height="56" rx="7"/><text class="sm" x="324" y="100">worker exports</text><text class="mono" x="324" y="122">cudaIpcGetMemHandle + offset</text>
+          <path class="ln" d="M450 136V160" marker-end="url(#ar)"/>
+          <rect class="bx on" x="400" y="160" width="100" height="28" rx="14"/><text class="mono" x="450" y="179" text-anchor="middle">cuda_raw</text>
+          <path class="ln" d="M450 188V210" marker-end="url(#ar)"/>
+          <rect class="bx" x="310" y="210" width="280" height="56" rx="7"/><text class="sm" x="324" y="230">server imports</text><text class="mono" x="324" y="252">cudaIpcOpenMemHandle</text>
+          <text class="sm" x="324" y="290">needs the same GPUs only</text>
+
+          <rect class="bx" x="610" y="10" width="280" height="50" rx="7"/><text class="b mono" x="624" y="32">VmmCudaIPCWrapper</text><text class="sm" x="624" y="50">use_vmm_api on, either mode</text>
+          <rect class="bx" x="610" y="80" width="280" height="56" rx="7"/><text class="sm" x="624" y="100">worker exports</text><text class="mono" x="624" y="122">cuMemExportToShareableHandle</text>
+          <path class="ln" d="M750 136V160" marker-end="url(#ar)"/>
+          <rect class="bx on" x="700" y="160" width="100" height="28" rx="14"/><text class="mono" x="750" y="179" text-anchor="middle">cuda_vmm</text>
+          <path class="ln" d="M750 188V210" marker-end="url(#ar)"/>
+          <rect class="bx" x="610" y="210" width="280" height="56" rx="7"/><text class="sm" x="624" y="230">server imports, then cuMemMap</text><text class="mono" x="624" y="252">cuMemImportFromShareableHandle</text>
+          <text class="sm" x="624" y="290">fabric: IMEX channel device</text><text class="sm" x="624" y="306">POSIX fd: shared /dev/shm</text>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 652" role="img" aria-label="Three KV memory wrappers: how the worker exports, the wire tag, how the server imports, and what each needs">
+          <rect class="bx" x="4" y="4" width="352" height="40" rx="7"/><text class="b mono" x="16" y="22">CudaIPCWrapper</text><text class="sm" x="16" y="37">legacy default</text>
+          <rect class="bx" x="4" y="52" width="352" height="42" rx="7"/><text class="sm" x="16" y="70">worker exports</text><text class="mono" x="16" y="87">storage._share_cuda_()</text>
+          <path class="ln" d="M180 94V106" marker-end="url(#ar)"/>
+          <rect class="bx on" x="130" y="106" width="100" height="22" rx="11"/><text class="mono" x="180" y="121" text-anchor="middle">cuda</text>
+          <path class="ln" d="M180 128V140" marker-end="url(#ar)"/>
+          <rect class="bx" x="4" y="140" width="352" height="42" rx="7"/><text class="sm" x="16" y="158">server imports</text><text class="mono" x="16" y="175">_new_shared_cuda()</text>
+          <text class="sm" x="16" y="200">needs a shared /dev/shm</text>
+          <rect class="bx" x="4" y="218" width="352" height="40" rx="7"/><text class="b mono" x="16" y="236">RawCudaIPCWrapper</text><text class="sm" x="16" y="251">isolated IPC</text>
+          <rect class="bx" x="4" y="266" width="352" height="42" rx="7"/><text class="sm" x="16" y="284">worker exports</text><text class="mono" x="16" y="301">cudaIpcGetMemHandle + offset</text>
+          <path class="ln" d="M180 308V320" marker-end="url(#ar)"/>
+          <rect class="bx on" x="130" y="320" width="100" height="22" rx="11"/><text class="mono" x="180" y="335" text-anchor="middle">cuda_raw</text>
+          <path class="ln" d="M180 342V354" marker-end="url(#ar)"/>
+          <rect class="bx" x="4" y="354" width="352" height="42" rx="7"/><text class="sm" x="16" y="372">server imports</text><text class="mono" x="16" y="389">cudaIpcOpenMemHandle</text>
+          <text class="sm" x="16" y="414">needs the same GPUs only</text>
+          <rect class="bx" x="4" y="432" width="352" height="40" rx="7"/><text class="b mono" x="16" y="450">VmmCudaIPCWrapper</text><text class="sm" x="16" y="465">use_vmm_api on, either mode</text>
+          <rect class="bx" x="4" y="480" width="352" height="42" rx="7"/><text class="sm" x="16" y="498">worker exports</text><text class="mono" x="16" y="515">cuMemExportToShareableHandle</text>
+          <path class="ln" d="M180 522V534" marker-end="url(#ar)"/>
+          <rect class="bx on" x="130" y="534" width="100" height="22" rx="11"/><text class="mono" x="180" y="549" text-anchor="middle">cuda_vmm</text>
+          <path class="ln" d="M180 556V568" marker-end="url(#ar)"/>
+          <rect class="bx" x="4" y="568" width="352" height="42" rx="7"/><text class="sm" x="16" y="586">server imports, then cuMemMap</text><text class="mono" x="16" y="603">cuMemImportFromShareableHandle</text>
+          <text class="sm" x="16" y="628">fabric: IMEX channel device</text><text class="sm" x="16" y="644">POSIX fd: shared /dev/shm</text>
+        </svg>
+        </div>
+        <figcaption>The raw wrapper exports the allocation base and ships the tensor's offset into it. The VMM wrapper wins whenever <code>use_vmm_api</code> is on. The server decodes all three tags whatever its own policy, so the memory leg tolerates a mismatch. <span class="src">platform/devices/cuda/ipc_wrapper.py:160, :207, :303, :380, :441, :808</span> <span class="src">platform/devices/cuda/ipc_wire.py:14, :33, :45</span> <span class="src">platform/devices/cuda/__init__.py:146</span></figcaption>
+      </figure>
+    </section>
+
+    <section class="sec" id="ipc-semaphore"><h2>An isolated event is a counter in GPU memory</h2>
+      <p>CUDA has no interprocess event that rendezvous in the driver. It does have stream operations that write, and wait on, a 64-bit value in GPU memory. LMCache builds its isolated events on those.</p>
+      <figure class="scene" id="ipc-sem" data-pace="3800" aria-label="How a timeline-semaphore event is recorded, exported, imported and waited on">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 370" role="img" aria-label="The worker writes a sequence number into its slot of a GPU semaphore buffer; the handle packs the buffer's IPC handle, the slot offset and the sequence; the server maps the buffer once and waits until the slot reaches the sequence">
+            <rect class="bx" x="20" y="40" width="200" height="120" rx="8"/><text class="b" x="36" y="66">vLLM worker</text>
+            <rect class="bx" data-hi="2" x="36" y="84" width="168" height="56" rx="6"/><text class="sm" x="48" y="106">compute stream</text>
+            <text class="mono" x="48" y="128" data-show="1">seq = 6</text><text class="mono" x="48" y="128" data-show="2-">seq = 7</text>
+
+            <rect class="bx gpu" data-hi="1" x="250" y="40" width="400" height="120" rx="8"/>
+            <text class="b" x="266" y="64">Worker semaphore buffer</text><text class="sm" x="266" y="82">4096 slots × 8 B, one buffer per GPU</text>
+            <rect class="fmute" x="266" y="96" width="40" height="40" rx="4"/><text class="sm" x="286" y="121" text-anchor="middle">probe</text>
+            <rect class="bx" data-hi="2,5" x="313" y="96" width="40" height="40" rx="4"/>
+            <text class="mono" x="333" y="121" text-anchor="middle" data-show="1">6</text><text class="mono" x="333" y="121" text-anchor="middle" data-show="2-">7</text>
+            <rect class="bx" x="360" y="96" width="40" height="40" rx="4"/><text class="mono" x="380" y="121" text-anchor="middle">12</text>
+            <rect class="fmute" x="407" y="96" width="40" height="40" rx="4"/><rect class="fmute" x="454" y="96" width="40" height="40" rx="4"/><rect class="fmute" x="501" y="96" width="40" height="40" rx="4"/><rect class="fmute" x="548" y="96" width="40" height="40" rx="4"/>
+            <text class="sm" x="571" y="121" text-anchor="middle">…</text>
+            <rect class="fmute" x="595" y="96" width="40" height="40" rx="4"/>
+            <text class="sm" x="286" y="152" text-anchor="middle">0</text><text class="sm" x="333" y="152" text-anchor="middle">1</text><text class="sm" x="380" y="152" text-anchor="middle">2</text><text class="sm" x="615" y="152" text-anchor="middle">4095</text>
+
+            <rect class="bx" x="680" y="40" width="200" height="120" rx="8"/><text class="b" x="696" y="66">LMCache server</text>
+            <rect class="bx" data-hi="5" x="696" y="84" width="168" height="56" rx="6"/><text class="sm" x="708" y="106">copy stream</text>
+            <text class="mono" x="708" y="128" data-show="1-4">idle</text><text class="mono" x="708" y="128" data-show="5">blocked until ≥ 7</text>
+
+            <text class="mono" x="266" y="190" data-show="1">cudaIpcGetMemHandle, once</text>
+            <text class="mono" x="20" y="190" data-show="2">cuStreamWriteValue64(slot, 7)</text>
+            <text class="mono" x="880" y="196" text-anchor="end" data-show="5">cuStreamWaitValue64(slot, 7, GEQ)</text>
+
+            <text class="b" x="250" y="242" data-show="3-">Exported handle</text>
+            <g data-show="3-">
+              <rect class="bx" data-hi="3" x="250" y="252" width="26" height="36" rx="3"/><text class="sm" x="263" y="275" text-anchor="middle">v</text>
+              <rect class="bx" data-hi="3,4" x="276" y="252" width="264" height="36" rx="3"/><text class="mono" x="408" y="275" text-anchor="middle">64 B cudaIpcMemHandle</text>
+              <rect class="bx" data-hi="3" x="540" y="252" width="55" height="36" rx="3"/><text class="mono" x="567" y="275" text-anchor="middle">slot</text>
+              <rect class="bx" data-hi="3,5" x="595" y="252" width="55" height="36" rx="3"/><text class="mono" x="622" y="275" text-anchor="middle">seq 7</text>
+              <text class="sm" x="250" y="308">struct !B64sQQ = 1 + 64 + 8 + 8 = 81 bytes</text>
+            </g>
+
+            <rect class="bx" data-show="4-" data-hi="4" x="680" y="300" width="200" height="56" rx="7"/>
+            <text class="sm" x="694" y="322" data-show="4-">peer buffer mapped once,</text><text class="sm" x="694" y="342" data-show="4-">then reused for every handle</text>
+
+            <path id="ipc-s-rec" class="ln" data-hi="2" data-show="2-" d="M204 112C260 112 290 76 333 94" marker-end="url(#ar)"/>
+            <path id="ipc-s-exp" class="ln" data-hi="3" data-show="3-" d="M120 160V270H250" marker-end="url(#ar)"/>
+            <path id="ipc-s-imp" class="ln" data-hi="4" data-show="4-" d="M650 270H780V300" marker-end="url(#ar)"/>
+            <path id="ipc-s-wait" class="ln dash" data-hi="5" data-show="5" d="M696 150C600 185 400 185 340 140" marker-end="url(#ar)"/>
+            <circle class="tok" r="7" data-path="ipc-s-rec" data-step="2"/>
+            <circle class="tok" r="7" data-path="ipc-s-exp" data-step="3"/>
+            <circle class="tok" r="7" data-path="ipc-s-imp" data-step="4"/>
+            <circle class="tok" r="7" data-path="ipc-s-wait" data-step="5" data-dur="1800"/>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 446" role="img" aria-label="The worker writes a sequence number into its slot of a GPU semaphore buffer; the handle packs the buffer's IPC handle, the slot offset and the sequence; the server maps the buffer once and waits until the slot reaches the sequence">
+            <rect class="bx" x="4" y="4" width="172" height="100" rx="8"/><text class="b" x="16" y="26">vLLM worker</text>
+            <rect class="bx" data-hi="2" x="14" y="38" width="152" height="56" rx="6"/><text class="sm" x="26" y="60">compute stream</text>
+            <text class="mono" x="26" y="82" data-show="1">seq = 6</text><text class="mono" x="26" y="82" data-show="2-">seq = 7</text>
+            <rect class="bx" x="184" y="4" width="172" height="100" rx="8"/><text class="b" x="196" y="26">LMCache server</text>
+            <rect class="bx" data-hi="5" x="194" y="38" width="152" height="56" rx="6"/><text class="sm" x="206" y="60">copy stream</text>
+            <text class="mono" x="206" y="82" data-show="1-4">idle</text><text class="mono" x="206" y="82" data-show="5">blocked until ≥ 7</text>
+
+            <rect class="bx gpu" data-hi="1" x="20" y="130" width="336" height="116" rx="8"/>
+            <rect class="fmute" x="30" y="142" width="36" height="36" rx="4"/><text class="sm" x="48" y="165" text-anchor="middle">probe</text>
+            <rect class="bx" data-hi="2,5" x="72" y="142" width="36" height="36" rx="4"/>
+            <text class="mono" x="90" y="165" text-anchor="middle" data-show="1">6</text><text class="mono" x="90" y="165" text-anchor="middle" data-show="2-">7</text>
+            <rect class="bx" x="114" y="142" width="36" height="36" rx="4"/><text class="mono" x="132" y="165" text-anchor="middle">12</text>
+            <rect class="fmute" x="156" y="142" width="36" height="36" rx="4"/><rect class="fmute" x="198" y="142" width="36" height="36" rx="4"/><rect class="fmute" x="240" y="142" width="36" height="36" rx="4"/>
+            <text class="sm" x="295" y="165" text-anchor="middle">…</text>
+            <rect class="fmute" x="314" y="142" width="36" height="36" rx="4"/>
+            <text class="sm" x="48" y="194" text-anchor="middle">0</text><text class="sm" x="90" y="194" text-anchor="middle">1</text><text class="sm" x="132" y="194" text-anchor="middle">2</text><text class="sm" x="332" y="194" text-anchor="middle">4095</text>
+            <text class="b" x="30" y="218">Worker semaphore buffer</text><text class="sm" x="30" y="236">4096 slots × 8 B, one buffer per GPU</text>
+
+            <text class="mono" x="20" y="266" data-show="1">cudaIpcGetMemHandle, once</text>
+            <text class="mono" x="20" y="266" data-show="2">cuStreamWriteValue64(slot, 7)</text>
+            <text class="mono" x="20" y="266" data-show="5">cuStreamWaitValue64(slot, 7, GEQ)</text>
+
+            <text class="b" x="20" y="296" data-show="3-">Exported handle</text>
+            <g data-show="3-">
+              <rect class="bx" data-hi="3" x="20" y="306" width="24" height="36" rx="3"/><text class="sm" x="32" y="329" text-anchor="middle">v</text>
+              <rect class="bx" data-hi="3,4" x="44" y="306" width="192" height="36" rx="3"/><text class="mono" x="140" y="329" text-anchor="middle">64 B cudaIpcMemHandle</text>
+              <rect class="bx" data-hi="3" x="236" y="306" width="60" height="36" rx="3"/><text class="mono" x="266" y="329" text-anchor="middle">slot</text>
+              <rect class="bx" data-hi="3,5" x="296" y="306" width="60" height="36" rx="3"/><text class="mono" x="326" y="329" text-anchor="middle">seq 7</text>
+              <text class="sm" x="20" y="362">struct !B64sQQ = 1 + 64 + 8 + 8 = 81 bytes</text>
+            </g>
+
+            <rect class="bx" data-show="4-" data-hi="4" x="170" y="390" width="186" height="52" rx="7"/>
+            <text class="sm" x="180" y="411" data-show="4-">peer buffer mapped once,</text><text class="sm" x="180" y="429" data-show="4-">then reused for every handle</text>
+
+            <path id="ipc-s-rec-m" class="ln" data-hi="2" data-show="2-" d="M84 94V142" marker-end="url(#ar)"/>
+            <path id="ipc-s-exp-m" class="ln" data-hi="3" data-show="3-" d="M10 104V324H20" marker-end="url(#ar)"/>
+            <path id="ipc-s-imp-m" class="ln" data-hi="4" data-show="4-" d="M320 342V390" marker-end="url(#ar)"/>
+            <path id="ipc-s-wait-m" class="ln dash" data-hi="5" data-show="5" d="M220 94C210 124 120 116 100 140" marker-end="url(#ar)"/>
+            <circle class="tok" r="7" data-path="ipc-s-rec-m" data-step="2"/>
+            <circle class="tok" r="7" data-path="ipc-s-exp-m" data-step="3"/>
+            <circle class="tok" r="7" data-path="ipc-s-imp-m" data-step="4"/>
+            <circle class="tok" r="7" data-path="ipc-s-wait-m" data-step="5" data-dur="1800"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li><span>Setup: each process allocates one buffer per GPU, 4096 slots of 8 bytes, and exports it once with <code>cudaIpcGetMemHandle</code>. Slot 0 is kept for <code>check_event_support</code>, which probes with a real write and wait rather than a device attribute. <span class="src">platform/devices/cuda/timeline_semaphore_event_ipc.py:70, :245</span></span></li>
+          <li><span>Record: the stream takes its own slot, bumps its sequence and enqueues <code>cuStreamWriteValue64(slot, seq)</code>. The value lands when the GPU reaches that point in the stream. <span class="src">:301</span></span></li>
+          <li><span>Export: pack version, the buffer's 64-byte memory handle, the slot offset and the sequence as <code>!B64sQQ</code>: 81 bytes. <span class="src">:77, :352</span></span></li>
+          <li><span>Import: the server opens the peer's buffer once and caches the mapping. Later handles for the same buffer reuse it. <span class="src">:381</span></span></li>
+          <li><span>Wait: the server enqueues <code>cuStreamWaitValue64(slot, seq, GEQ)</code> on its copy stream. Each stream owns its slot, so a slot's value only grows and "wait until at least 7" cannot race. <span class="src">:194</span></span></li>
+        </ol>
+      </figure>
+      <div class="bars">
+        <div><span>CUDA event</span><i style="width:50%"></i></div>
+        <div><span>Timeline semaphore</span><i class="a" style="width:100%"></i></div>
+      </div>
+      <p>Wake latency on an H200, paid once per transfer: about 10 us for a CUDA event, about 20 us for a timeline semaphore.</p>
+      <div class="callout warn"><b>Not confirmed</b><p>The 10 us and 20 us figures come from the design doc, not from code, and were not measured here.</p></div>
+    </section>
+
+    <section class="sec" id="ipc-match"><h2>Both sides must flip the switch</h2>
+      <p>Legacy and isolated runs go through the same store steps. Only export, import and wait change. That is why a half-enabled pair fails: the two event handles cannot parse each other.</p>
+      <figure class="fig">
+        <div class="stage">
+        <svg class="dk" style="min-width:640px" viewBox="0 0 900 170" role="img" aria-label="A legacy event handle is 64 bytes; a timeline-semaphore handle is 81 bytes made of version, memory handle, slot offset and sequence">
+          <text class="b" x="10" y="44">Legacy event</text><text class="sm" x="10" y="62">Event(interprocess=True)</text>
+          <rect class="bx" x="220" y="28" width="506" height="40" rx="4"/><text class="mono" x="473" y="53" text-anchor="middle">64 B CUDA event handle</text>
+          <text class="b" x="10" y="118">Timeline semaphore</text><text class="sm" x="10" y="136">isolated IPC</text>
+          <rect class="bx" x="220" y="102" width="24" height="40" rx="4"/><text class="sm" x="232" y="127" text-anchor="middle">v</text>
+          <rect class="bx" x="244" y="102" width="506" height="40" rx="4"/><text class="mono" x="497" y="127" text-anchor="middle">64 B buffer memory handle</text>
+          <rect class="bx" x="750" y="102" width="55" height="40" rx="4"/><text class="mono" x="777" y="127" text-anchor="middle">slot</text>
+          <rect class="bx" x="805" y="102" width="55" height="40" rx="4"/><text class="mono" x="832" y="127" text-anchor="middle">seq</text>
+          <text class="sm" x="726" y="88" text-anchor="end">64 bytes</text><text class="sm" x="860" y="162" text-anchor="end">81 bytes</text>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 230" role="img" aria-label="A legacy event handle is 64 bytes; a timeline-semaphore handle is 81 bytes made of version, memory handle, slot offset and sequence">
+          <text class="b" x="4" y="20">Legacy event</text><text class="sm" x="4" y="38">Event(interprocess=True)</text>
+          <rect class="bx" x="4" y="48" width="240" height="38" rx="4"/><text class="mono" x="124" y="72" text-anchor="middle">64 B CUDA event handle</text>
+          <text class="sm" x="244" y="102" text-anchor="end">64 bytes</text>
+          <text class="b" x="4" y="136">Timeline semaphore</text><text class="sm" x="4" y="154">isolated IPC</text>
+          <rect class="bx" x="4" y="164" width="18" height="38" rx="4"/><text class="sm" x="13" y="188" text-anchor="middle">v</text>
+          <rect class="bx" x="22" y="164" width="240" height="38" rx="4"/><text class="mono" x="142" y="188" text-anchor="middle">64 B buffer memory handle</text>
+          <rect class="bx" x="262" y="164" width="46" height="38" rx="4"/><text class="mono" x="285" y="188" text-anchor="middle">slot</text>
+          <rect class="bx" x="308" y="164" width="46" height="38" rx="4"/><text class="mono" x="331" y="188" text-anchor="middle">seq</text>
+          <text class="sm" x="354" y="220" text-anchor="end">81 bytes</text>
+        </svg>
+        </div>
+        <figcaption>Same field in the request, different sizes. The failure shows up at the first event import.</figcaption>
+      </figure>
+      <div class="compare">
+        <div><h3>The worker gets the foreign handle</h3><p>It raises at once.</p></div>
+        <div><h3>The server gets the foreign handle</h3><p>It logs the error. The worker waits out <code>lmcache.mp.mq_timeout</code>, 300 s by default. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:133</span></p></div>
+      </div>
+
+      <h3>Turn it on, on both sides, with the same port</h3>
+<pre><code># LMCache server
+lmcache server --isolated-ipc --port 5555 --l1-size-gb 60 --eviction-policy LRU
+
+# vLLM
+vllm serve Qwen/Qwen3-14B --kv-transfer-config \
+  '{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both",
+    "kv_connector_extra_config":{"lmcache.mp.port":5555,
+                                 "lmcache.mp.isolated_ipc":true}}'</code></pre>
+      <table>
+        <thead><tr><th>Side</th><th>What reads the switch</th><th>Where</th></tr></thead>
+        <tbody>
+          <tr><td>Server</td><td><code>--isolated-ipc</code>; the policy is set before any backend is resolved</td><td><span class="src">multiprocess/config.py:539</span> <span class="src">multiprocess/server.py:366</span></td></tr>
+          <tr><td>vLLM adapter</td><td><code>lmcache.mp.isolated_ipc</code>, default <code>False</code></td><td><span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:153, :1438</span></td></tr>
+        </tbody>
+      </table>
+      <p>The backend choice is cached on first use, so the switch cannot change later in a process.</p>
+    </section>
+
+    <section class="sec" id="ipc-vmm"><h2>VMM memory now works with isolated IPC</h2>
+      <p>Plain CUDA IPC handles only cover <code>cudaMalloc</code>-style memory. VMM allocations (<code>cuMemCreate</code>) are exported with <code>cuMemExportToShareableHandle</code>, as a POSIX fd or a fabric handle. This now matters by default: current vLLM can allocate its KV cache through VMM (the "extensible KV cache").</p>
+      <figure class="scene" id="ipc-vmmsc" data-pace="4000" aria-label="How the connector's answer decides vLLM's allocator and LMCache's wrapper">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 350" role="img" aria-label="Four boxes in a row: connector config, connector answer, vLLM's choice, LMCache wrapper; below, two lanes for how the memory handle travels">
+            <rect class="bx" x="20" y="50" width="190" height="96" rx="8"/><text class="sm" x="34" y="72">connector config</text>
+            <rect class="bx" x="245" y="50" width="190" height="96" rx="8"/><text class="sm" x="259" y="72">connector answers</text>
+            <rect class="bx gpu" x="470" y="50" width="190" height="96" rx="8"/><text class="sm" x="484" y="72">vLLM decides</text>
+            <rect class="bx" data-hi="1-5" x="695" y="50" width="190" height="96" rx="8"/><text class="sm" x="709" y="72">LMCache wrapper</text>
+            <path class="ln" d="M210 98H245" marker-end="url(#ar)"/><path class="ln" d="M435 98H470" marker-end="url(#ar)"/><path class="ln" d="M660 98H695" marker-end="url(#ar)"/>
+            <text class="sm" x="20" y="30">kv_cache_access: vLLM asks, the connector answers</text>
+
+            <g data-show="1"><text class="mono" x="34" y="104">use_vmm_api: false</text><text class="sm" x="34" y="126">set by the user</text>
+              <text class="mono b" x="259" y="104">LEGACY_IPC</text>
+              <text class="b" x="484" y="104">extensible KV</text><text class="b" x="484" y="124">cache off</text>
+              <text class="mono" x="709" y="104">CudaIPCWrapper or</text><text class="mono" x="709" y="124">RawCudaIPCWrapper</text></g>
+            <g data-show="2"><text class="mono" x="34" y="104">default</text><text class="sm" x="34" y="126">not isolated</text>
+              <text class="mono b" x="259" y="104">EXPORTS_FD</text>
+              <text class="b" x="484" y="104">extensible on</text><text class="sm" x="484" y="124">where supported</text>
+              <text class="mono" x="709" y="104">VmmCudaIPCWrapper</text><text class="sm" x="709" y="124">POSIX fd</text></g>
+            <g data-show="3"><text class="mono" x="34" y="104">default</text><text class="sm" x="34" y="126">isolated</text>
+              <text class="mono b" x="259" y="104">EXPORTS_FABRIC</text>
+              <text class="b" x="484" y="104">extensible on</text><text class="sm" x="484" y="124">IMEX channel opened</text>
+              <text class="mono" x="709" y="104">VmmCudaIPCWrapper</text><text class="sm" x="709" y="124">fabric, 64 B blob</text></g>
+            <g data-show="4"><text class="mono" x="34" y="104">default</text><text class="sm" x="34" y="126">isolated</text>
+              <text class="mono b" x="259" y="104">EXPORTS_FABRIC</text>
+              <text class="b" x="484" y="104">extensible off</text><text class="sm" x="484" y="124">no IMEX channel</text>
+              <text class="mono" x="709" y="104">RawCudaIPCWrapper</text><text class="sm" x="709" y="124">plain driver IPC</text></g>
+            <g data-show="5"><text class="mono" x="34" y="104">use_vmm_api on</text><text class="sm" x="34" y="126">isolated</text>
+              <text class="sm" x="259" y="104">allocator decides</text>
+              <text class="b" x="484" y="104">VMM, fd only</text><text class="sm" x="484" y="124">no IMEX channel</text>
+              <text class="mono on" x="709" y="104">rejected</text><text class="sm" x="709" y="124">at registration</text></g>
+
+            <text class="b" x="20" y="214">Handle travels</text>
+            <rect class="bx" data-hi="1,3,4" data-dim="2,5" x="245" y="192" width="500" height="44" rx="7"/>
+            <text class="b" x="259" y="214">inline in gRPC</text><text class="sm" x="259" y="230">RegisterKvCache message</text>
+            <rect class="bx" data-hi="2" data-dim="1,3,4,5" x="245" y="252" width="500" height="44" rx="7"/>
+            <text class="b" x="259" y="274">AF_UNIX socket, SCM_RIGHTS</text><text class="mono" x="259" y="290">/dev/shm/lmcache_fd_&lt;port&gt;.sock</text>
+            <path id="ipc-v-a" class="ln" data-hi="1,3,4" d="M760 146V214H745" marker-end="url(#ar)"/>
+            <path id="ipc-v-b" class="ln" data-hi="2" d="M840 146V274H745" marker-end="url(#ar)"/>
+            <text class="sm on" x="245" y="330" data-show="5">an fd needs a shared path, which isolated IPC rules out</text>
+            <text class="sm" x="245" y="330" data-show="2">needs a shared /dev/shm</text>
+            <circle class="tok" r="7" data-path="ipc-v-a" data-step="1,3,4"/>
+            <circle class="tok" r="7" data-path="ipc-v-b" data-step="2"/>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 462" role="img" aria-label="Four boxes in a column: connector config, connector answer, vLLM's choice, LMCache wrapper; below, two lanes for how the memory handle travels">
+            <text class="sm" x="4" y="16">kv_cache_access: vLLM asks, the connector answers</text>
+            <rect class="bx" x="4" y="30" width="352" height="48" rx="8"/><text class="sm" x="14" y="59">connector config</text>
+            <rect class="bx" x="4" y="96" width="352" height="48" rx="8"/><text class="sm" x="14" y="125">connector answers</text>
+            <rect class="bx gpu" x="4" y="162" width="352" height="48" rx="8"/><text class="sm" x="14" y="191">vLLM decides</text>
+            <rect class="bx" data-hi="1-5" x="4" y="228" width="352" height="48" rx="8"/><text class="sm" x="14" y="257">LMCache wrapper</text>
+            <path class="ln" d="M70 78V96" marker-end="url(#ar)"/><path class="ln" d="M70 144V162" marker-end="url(#ar)"/><path class="ln" d="M70 210V228" marker-end="url(#ar)"/>
+
+            <g data-show="1"><text class="mono" x="138" y="51">use_vmm_api: false</text><text class="sm" x="138" y="69">set by the user</text>
+              <text class="mono b" x="138" y="125">LEGACY_IPC</text>
+              <text class="b" x="138" y="183">extensible KV</text><text class="b" x="138" y="201">cache off</text>
+              <text class="mono" x="138" y="249">CudaIPCWrapper or</text><text class="mono" x="138" y="267">RawCudaIPCWrapper</text></g>
+            <g data-show="2"><text class="mono" x="138" y="51">default</text><text class="sm" x="138" y="69">not isolated</text>
+              <text class="mono b" x="138" y="125">EXPORTS_FD</text>
+              <text class="b" x="138" y="183">extensible on</text><text class="sm" x="138" y="201">where supported</text>
+              <text class="mono" x="138" y="249">VmmCudaIPCWrapper</text><text class="sm" x="138" y="267">POSIX fd</text></g>
+            <g data-show="3"><text class="mono" x="138" y="51">default</text><text class="sm" x="138" y="69">isolated</text>
+              <text class="mono b" x="138" y="125">EXPORTS_FABRIC</text>
+              <text class="b" x="138" y="183">extensible on</text><text class="sm" x="138" y="201">IMEX channel opened</text>
+              <text class="mono" x="138" y="249">VmmCudaIPCWrapper</text><text class="sm" x="138" y="267">fabric, 64 B blob</text></g>
+            <g data-show="4"><text class="mono" x="138" y="51">default</text><text class="sm" x="138" y="69">isolated</text>
+              <text class="mono b" x="138" y="125">EXPORTS_FABRIC</text>
+              <text class="b" x="138" y="183">extensible off</text><text class="sm" x="138" y="201">no IMEX channel</text>
+              <text class="mono" x="138" y="249">RawCudaIPCWrapper</text><text class="sm" x="138" y="267">plain driver IPC</text></g>
+            <g data-show="5"><text class="mono" x="138" y="51">use_vmm_api on</text><text class="sm" x="138" y="69">isolated</text>
+              <text class="sm" x="138" y="125">allocator decides</text>
+              <text class="b" x="138" y="183">VMM, fd only</text><text class="sm" x="138" y="201">no IMEX channel</text>
+              <text class="mono on" x="138" y="249">rejected</text><text class="sm" x="138" y="267">at registration</text></g>
+
+            <text class="b" x="40" y="302">Handle travels</text>
+            <rect class="bx" data-hi="1,3,4" data-dim="2,5" x="40" y="314" width="316" height="44" rx="7"/>
+            <text class="b" x="52" y="334">inline in gRPC</text><text class="sm" x="52" y="350">RegisterKvCache message</text>
+            <rect class="bx" data-hi="2" data-dim="1,3,4,5" x="40" y="370" width="316" height="44" rx="7"/>
+            <text class="b" x="52" y="390">AF_UNIX socket, SCM_RIGHTS</text><text class="mono" x="52" y="406">/dev/shm/lmcache_fd_&lt;port&gt;.sock</text>
+            <path id="ipc-v-a-m" class="ln" data-hi="1,3,4" d="M28 276V336H40" marker-end="url(#ar)"/>
+            <path id="ipc-v-b-m" class="ln" data-hi="2" d="M16 276V392H40" marker-end="url(#ar)"/>
+            <text class="sm on" x="40" y="438" data-show="5">an fd needs a shared path,</text><text class="sm on" x="40" y="454" data-show="5">which isolated IPC rules out</text>
+            <text class="sm" x="40" y="438" data-show="2">needs a shared /dev/shm</text>
+            <circle class="tok" r="7" data-path="ipc-v-a-m" data-step="1,3,4"/>
+            <circle class="tok" r="7" data-path="ipc-v-b-m" data-step="2"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li><span>The user set <code>use_vmm_api: false</code>. The connector answers <code>LEGACY_IPC</code>, vLLM keeps the extensible KV cache off, and LMCache uses the plain wrapper for its mode.</span></li>
+          <li><span>Default, not isolated: the answer is <code>EXPORTS_FD</code>. vLLM turns VMM on where supported. The fd cannot ride a gRPC message, so it goes over an <code>AF_UNIX</code> socket in <code>/dev/shm</code>. <span class="src">platform/fd_channel.py:337</span></span></li>
+          <li><span>Default, isolated: the answer is <code>EXPORTS_FABRIC</code>. vLLM turns VMM on only if an IMEX channel opens. The fabric handle travels inline. <span class="src">vllm/utils/vmm_driver.py:74</span></span></li>
+          <li><span>Same, but no IMEX channel: vLLM keeps the extensible KV cache off and LMCache falls back to <code>RawCudaIPCWrapper</code>.</span></li>
+          <li><span>Under isolated IPC, a VMM pool that can only export a POSIX fd is refused at registration. The error says to provision an IMEX channel or turn isolated IPC off. <span class="src">platform/devices/cuda/ipc_wrapper.py:538</span></span></li>
+        </ol>
+      </figure>
+      <p>vLLM asks each connector how the KV cache will be accessed, and decides from the answer. The worker then sets <code>use_vmm_api</code> from vLLM's resolved mode, unless the user set it. <span class="src">vllm/config/kv_transfer.py:50</span> <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:2120, :196</span> <span class="src">vllm/config/vllm.py:3629</span></p>
+      <div class="callout warn"><b>Not confirmed</b><p>Read from code, not run. <code>docs/source/mp/deployment.rst</code> and the <code>ipc_wrapper</code> design doc still say VMM is incompatible with isolated IPC; the code and <code>docs/source/mp/configuration.rst</code> say fabric VMM composes. This page follows the code. vLLM's in-tree <code>LMCacheMPConnector</code> (<span class="src">vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py:1908</span>) carries the same logic; which copy users load by default was not checked.</p></div>
+    </section>
+
+    <section class="sec" id="ipc-support"><h2>Only the vLLM connector turns it on today</h2>
+      <table>
+        <thead><tr><th>Client</th><th>Status</th><th>Detail</th></tr></thead>
+        <tbody>
+          <tr><td>vLLM MP connector</td><td>Supported</td><td>Reads <code>lmcache.mp.isolated_ipc</code>, sets both legs</td></tr>
+          <tr><td>SGLang connector</td><td>Off</td><td>Events go through the platform backend, but nothing reads the switch</td></tr>
+          <tr><td>TensorRT-LLM</td><td>Off</td><td>Always uses <code>RawCudaIPCWrapper</code> for memory; the switch is never set <span class="src">lmcache/integration/tensorrt_llm/tensorrt_mp_adapter.py:389</span></td></tr>
+          <tr><td>CacheBlend, qstore</td><td>Off</td><td>Event handles go through the backend; docs still list them as requiring isolated IPC off</td></tr>
+          <tr><td>ROCm</td><td>Not in practice</td><td>Inherits the CUDA selection and warns that <code>LMCACHE_ROCM_HOST_EVENT_WAIT</code> is ignored <span class="src">platform/devices/rocm/__init__.py:59</span></td></tr>
+          <tr><td>XPU</td><td>Refused</td><td>Raises if isolated IPC is on <span class="src">platform/devices/xpu/ipc_wrapper.py:280</span></td></tr>
+        </tbody>
+      </table>
+      <div class="callout warn"><b>Not confirmed</b><p>Read from code, not run. ROCm: the spec inherits the timeline-semaphore and raw-wrapper selection, but the CUDA design docs and the operator call these backends NVIDIA-only. CacheBlend and qstore: whether their KV-wrapper paths would work under isolated IPC was not checked; the table follows <code>docs/source/mp/deployment.rst</code>.</p></div>
+      <h3>The Kubernetes operator defaults it on for NVIDIA</h3>
+      <ol class="flow">
+        <li><div>Unset means on for NVIDIA. <span class="src">operator/api/v1alpha1/lmcacheengine_defaults.go:54</span></div></li>
+        <li><div>Adds <code>--isolated-ipc</code> to the server and <code>lmcache.mp.isolated_ipc</code> to the connection ConfigMap. <span class="src">operator/internal/resources/compute.go:65</span> <span class="src">operator/internal/resources/configmap.go:50</span></div></li>
+        <li><div>The webhook gives opted-in vLLM pods a private memory-backed <code>/dev/shm</code>, not the host's. <span class="src">operator/internal/webhook/pod_inject_common.go:215</span></div></li>
+        <li><div><code>CacheBlendEngine</code> is pinned to legacy. <span class="src">operator/internal/resources/cacheblend_engine.go:70</span></div></li>
+      </ol>
+      <p>The operator is deprecated and expected to be removed in 2027Q1.</p>
+    </section>
+
+    <section class="sec" id="ipc-limits"><h2>Five things that can still bite</h2>
+      <div class="cards">
+        <div class="card"><span class="tag">PIDs</span><h3>Distinct PID values</h3><p>Exporter and importer must not have the same PID number, or <code>cudaIpcOpenMemHandle</code> fails with error 201. Separate containers normally satisfy this.</p></div>
+        <div class="card"><span class="tag">Threads</span><h3>A context on every thread</h3><p>Driver calls need a bound CUDA context. <code>_bind_primary_context</code> binds one on threads that lack it; <code>RawCudaIPCWrapper</code> calls it before <code>cuMemGetAddressRange</code>. This fixes re-registration from the heartbeat thread after a server restart. <span class="src">platform/devices/cuda/utils.py:133</span> <span class="src">platform/devices/cuda/ipc_wrapper.py:292</span></p></div>
+        <div class="card"><span class="tag">Memory</span><h3>Mappings must be closed</h3><p>An open mapping pins the exporter's GPU memory even after it dies. <code>GPUCacheContext.close()</code> unmaps on unregister and on reap. A silent worker is reaped after <code>worker_reap_timeout_seconds</code>, 120 s by default; until then its pool stays pinned. <span class="src">platform/devices/cuda/cache_context.py:535</span> <span class="src">multiprocess/config.py:152</span></p></div>
+        <div class="card"><span class="tag">Events</span><h3>No timeout on the event leg</h3><p>A dead peer means an unbounded GPU wait, as with CUDA events. Request timeouts and heartbeats detect peer death.</p></div>
+        <div class="card"><span class="tag">Install</span><h3>cuda-python on both sides</h3><p>Both isolated legs use <code>cuda.bindings</code>.</p></div>
+      </div>
+      <div class="callout warn"><b>Not confirmed</b><p>Which LMCache release first carries the context-binding fix: the checkout's history is shallow.</p></div>
+      <p>Next, <a href="scheduler.html">Chapter 2</a> shows when vLLM's scheduler asks for these stores and retrieves; <a href="l1.html">Chapter 6</a> follows the copied block inside L1.</p>
+    </section>
+
+  </div></div>
+
+<footer class="band"><div class="wrap"><p>Written from the source of LMCache (<code>dev</code>, <code>0eb1f77</code>) and vLLM (<code>main</code>, <code>0e2881a</code>). Notes marked “Not confirmed” were read from code but not run.</p></div></footer>
+</main>
+</div>
+<div id="scrim"></div>
+<script src="../assets/nav.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

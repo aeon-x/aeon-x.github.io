@@ -1,0 +1,719 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Design patterns in LMCache MP · LMCache explained</title>
+<meta name="description" content="Each thing that varies sits behind one interface: to add a backend, a policy or a feature, you usually write one class and register it.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="has-sb" data-guide="lmcache">
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk-a" d="M0 0L10 5L0 10z"/></marker>
+</defs></svg>
+<header id="top"></header>
+<div class="shell">
+<aside id="sb" aria-label="Guide pages"></aside>
+<main id="main">
+<div class="ch-hero band"><div class="wrap">
+    <div>
+      <div class="kicker">Chapter 8</div>
+      <h1>Design patterns in LMCache MP</h1>
+      <p class="lede">To add a storage backend, a policy or a server feature, you usually write one class and register it. Each thing that varies sits behind one interface, and nine classic patterns do most of the work. This chapter maps each kind of change to its pattern, its interface and its file.</p>
+      <nav class="onpage" aria-label="On this page"></nav>
+    </div>
+    <figure class="scene" id="patterns-hero" data-pace="3600" aria-label="One store request crossing the parts of LMCache MP">
+      <div class="stage">
+      <svg class="dk" viewBox="0 0 640 420" role="img" aria-label="A store request goes from vLLM's worker adapter through the gRPC server, a server module, the StorageManager, an L1 manager, the store controller and an L2 adapter, with the coordinator at the side">
+        <!-- vLLM -->
+        <rect class="grp" x="10" y="10" width="160" height="262" rx="10"/>
+        <text class="b" x="24" y="34">vLLM</text>
+        <text class="mono" x="24" y="52">LMCacheMPConnector</text>
+        <rect class="bx" x="24" y="64" width="132" height="46" rx="7"/>
+        <text class="b" x="36" y="84">Scheduler</text><text class="sm" x="36" y="101">adapter · lookup</text>
+        <rect class="bx" data-hi="1" x="24" y="124" width="132" height="46" rx="7"/>
+        <text class="b" x="36" y="144">Worker</text><text class="sm" x="36" y="161">adapter · GPU KV</text>
+        <rect class="bx gpu" x="24" y="184" width="132" height="72" rx="7"/>
+        <text class="b" x="36" y="204">GPU KV cache</text>
+        <g class="fgpu"><rect x="36" y="218" width="26" height="22" rx="3"/><rect x="68" y="218" width="26" height="22" rx="3"/><rect x="100" y="218" width="26" height="22" rx="3"/></g>
+
+        <!-- coordinator -->
+        <rect class="bx" data-hi="7" x="10" y="300" width="160" height="104" rx="10"/>
+        <text class="b" x="24" y="324">Coordinator</text>
+        <text class="sm" x="24" y="343">optional process</text>
+        <text class="sm" x="24" y="360">fleet: quotas, keys</text>
+        <text class="mono" x="24" y="388">DurableComponent</text>
+
+        <!-- server -->
+        <rect class="grp" x="190" y="10" width="440" height="400" rx="10"/>
+        <text class="b" x="204" y="32">LMCache server</text>
+        <rect class="bx" data-hi="1" x="206" y="44" width="176" height="50" rx="7"/>
+        <text class="b" x="218" y="65">gRPC server</text><text class="sm" x="218" y="84">SERIALIZED / BLOCKING</text>
+        <rect class="bx" data-hi="2" x="408" y="44" width="206" height="50" rx="7"/>
+        <text class="b" x="420" y="65">Server modules</text><text class="mono" x="420" y="84">DiscoverableModule</text>
+        <rect class="bx" data-hi="3" x="206" y="118" width="408" height="50" rx="7"/>
+        <text class="b" x="220" y="139">StorageManager (facade)</text><text class="sm" x="220" y="158">WritePolicy picks the L1 manager</text>
+        <rect class="bx l1" data-hi="3,4" x="206" y="192" width="176" height="90" rx="7"/>
+        <text class="b" x="218" y="213">L1 managers</text><text class="mono" x="218" y="231">BaseL1Manager</text>
+        <g class="fl1"><rect x="218" y="246" width="30" height="22" rx="3"/><rect x="254" y="246" width="30" height="22" rx="3"/><rect x="290" y="246" width="30" height="22" rx="3" data-show="4-"/></g>
+        <rect class="ln dash" data-show="3" x="290" y="246" width="30" height="22" rx="3"/>
+        <text class="sm" data-show="3" x="326" y="262">staged</text>
+        <rect class="bx" x="408" y="192" width="206" height="40" rx="7"/>
+        <text class="b" x="420" y="209">Prefetch controller</text><text class="mono" x="420" y="225">PrefetchPolicy</text>
+        <rect class="bx" data-hi="4,6" x="408" y="242" width="206" height="40" rx="7"/>
+        <text class="b" x="420" y="259">Store controller</text><text class="mono" x="420" y="275">StorePolicy</text>
+        <rect class="bx l2" data-hi="5" x="206" y="312" width="408" height="84" rx="7"/>
+        <text class="b" x="218" y="333">L2 adapters</text><text class="mono" x="218" y="351">L2AdapterInterface</text>
+        <g class="fl2"><rect x="218" y="364" width="26" height="20" rx="3"/><rect x="250" y="364" width="26" height="20" rx="3"/><rect x="282" y="364" width="26" height="20" rx="3"/><rect x="314" y="364" width="26" height="20" rx="3" data-show="5-"/></g>
+        <rect class="ln dash" x="380" y="322" width="222" height="66" rx="6"/>
+        <text class="sm" x="390" y="340">SerdeL2AdapterWrapper</text>
+        <rect class="bx" x="392" y="348" width="198" height="30" rx="5"/>
+        <text class="sm" x="402" y="368">inner: fs, s3, valkey, p2p…</text>
+
+        <!-- lines -->
+        <path class="ln soft" d="M156 87H206" marker-end="url(#ar)"/>
+        <path id="patterns-h-store" class="ln" data-hi="1" d="M156 147H184V78H206" marker-end="url(#ar)"/>
+        <path id="patterns-h-disp" class="ln" data-hi="2" d="M382 69H408" marker-end="url(#ar)"/>
+        <path id="patterns-h-res" class="ln" data-hi="3" d="M511 94V118" marker-end="url(#ar)"/>
+        <path id="patterns-h-place" class="ln" data-hi="3" d="M294 168V192" marker-end="url(#ar)"/>
+        <path id="patterns-h-listen" class="ln" data-hi="4" d="M382 262H408" marker-end="url(#ar)"/>
+        <path id="patterns-h-l2" class="ln" data-hi="5" d="M490 282V322" marker-end="url(#ar)"/>
+        <path id="patterns-h-done" class="ln dash" data-hi="6" d="M570 322V282" marker-end="url(#ar)"/>
+        <text class="sm" data-show="6" x="526" y="306">fd</text>
+        <path id="patterns-h-coord" class="ln dash" data-hi="7" d="M190 352H170" marker-end="url(#ar)"/>
+
+        <circle class="tok" r="8" data-path="patterns-h-store" data-step="1"/>
+        <circle class="tok" r="8" data-path="patterns-h-disp" data-step="2" data-dur="900"/>
+        <circle class="tok" r="8" data-path="patterns-h-res" data-step="3" data-dur="800"/>
+        <circle class="tok l1" r="8" data-path="patterns-h-place" data-step="3" data-dur="800" data-delay="900"/>
+        <circle class="tok l1" r="8" data-path="patterns-h-listen" data-step="4" data-dur="900"/>
+        <circle class="tok l2" r="8" data-path="patterns-h-l2" data-step="5" data-dur="1000"/>
+        <circle class="tok" r="7" data-path="patterns-h-done" data-step="6" data-dur="1000"/>
+        <circle class="tok" r="7" data-path="patterns-h-coord" data-step="7" data-dur="900"/>
+      </svg>
+      <svg class="ph" viewBox="0 0 360 674" role="img" aria-label="A store request goes from vLLM's worker adapter through the gRPC server, a server module, the StorageManager, an L1 manager, the store controller and an L2 adapter, with the coordinator at the side">
+        <rect class="grp" x="8" y="8" width="344" height="104" rx="10"/>
+        <text class="b" x="20" y="30">vLLM</text>
+        <text class="mono" x="66" y="30">LMCacheMPConnector</text>
+        <rect class="bx" x="20" y="42" width="96" height="56" rx="7"/>
+        <text class="b" x="30" y="64">Scheduler</text><text class="sm" x="30" y="84">lookup</text>
+        <rect class="bx" data-hi="1" x="124" y="42" width="96" height="56" rx="7"/>
+        <text class="b" x="134" y="64">Worker</text><text class="sm" x="134" y="84">store, load</text>
+        <rect class="bx gpu" x="228" y="42" width="112" height="56" rx="7"/>
+        <text class="b" x="238" y="62">GPU KV cache</text>
+        <g class="fgpu"><rect x="238" y="72" width="22" height="16" rx="3"/><rect x="266" y="72" width="22" height="16" rx="3"/><rect x="294" y="72" width="22" height="16" rx="3"/></g>
+
+        <rect class="grp" x="8" y="128" width="344" height="458" rx="10"/>
+        <text class="b" x="200" y="150">LMCache server</text>
+        <rect class="bx" data-hi="1" x="20" y="162" width="150" height="62" rx="7"/>
+        <text class="b" x="30" y="184">gRPC server</text><text class="sm" x="30" y="202">SERIALIZED /</text><text class="sm" x="30" y="217">BLOCKING</text>
+        <rect class="bx" data-hi="2" x="190" y="162" width="150" height="62" rx="7"/>
+        <text class="b" x="200" y="184">Server modules</text><text class="mono" x="200" y="202">Discoverable</text><text class="mono" x="200" y="217">Module</text>
+        <rect class="bx" data-hi="3" x="20" y="244" width="320" height="50" rx="7"/>
+        <text class="b" x="30" y="265">StorageManager (facade)</text><text class="sm" x="30" y="284">WritePolicy picks the L1 manager</text>
+        <rect class="bx l1" data-hi="3,4" x="20" y="314" width="136" height="96" rx="7"/>
+        <text class="b" x="30" y="336">L1 managers</text><text class="mono" x="30" y="354">BaseL1Manager</text>
+        <g class="fl1"><rect x="30" y="370" width="22" height="22" rx="3"/><rect x="56" y="370" width="22" height="22" rx="3"/><rect x="82" y="370" width="22" height="22" rx="3" data-show="4-"/></g>
+        <rect class="ln dash" data-show="3" x="82" y="370" width="22" height="22" rx="3"/>
+        <text class="sm" data-show="3" x="110" y="386">staged</text>
+        <rect class="bx" x="172" y="314" width="168" height="44" rx="7"/>
+        <text class="b" x="182" y="332">Prefetch controller</text><text class="mono" x="182" y="350">PrefetchPolicy</text>
+        <rect class="bx" data-hi="4,6" x="172" y="366" width="168" height="44" rx="7"/>
+        <text class="b" x="182" y="384">Store controller</text><text class="mono" x="182" y="402">StorePolicy</text>
+        <rect class="bx l2" data-hi="5" x="20" y="440" width="320" height="134" rx="7"/>
+        <text class="b" x="30" y="462">L2 adapters</text><text class="mono" x="124" y="462">L2AdapterInterface</text>
+        <g class="fl2"><rect x="30" y="474" width="26" height="20" rx="3"/><rect x="62" y="474" width="26" height="20" rx="3"/><rect x="94" y="474" width="26" height="20" rx="3"/><rect x="126" y="474" width="26" height="20" rx="3" data-show="5-"/></g>
+        <rect class="ln dash" x="30" y="504" width="300" height="60" rx="6"/>
+        <text class="sm" x="40" y="522">SerdeL2AdapterWrapper</text>
+        <rect class="bx" x="40" y="530" width="280" height="26" rx="5"/>
+        <text class="sm" x="50" y="548">inner: fs, s3, valkey, p2p…</text>
+
+        <rect class="bx" data-hi="7" x="8" y="612" width="344" height="54" rx="10"/>
+        <text class="b" x="20" y="634">Coordinator</text><text class="mono" x="124" y="634">DurableComponent</text>
+        <text class="sm" x="20" y="654">optional process · fleet: quotas, keys</text>
+
+        <path class="ln soft" d="M68 98V162" marker-end="url(#ar)"/>
+        <path id="patterns-h-store-m" class="ln" data-hi="1" d="M150 98V162" marker-end="url(#ar)"/>
+        <path id="patterns-h-disp-m" class="ln" data-hi="2" d="M170 193H190" marker-end="url(#ar)"/>
+        <path id="patterns-h-res-m" class="ln" data-hi="3" d="M265 224V244" marker-end="url(#ar)"/>
+        <path id="patterns-h-place-m" class="ln" data-hi="3" d="M88 294V314" marker-end="url(#ar)"/>
+        <path id="patterns-h-listen-m" class="ln" data-hi="4" d="M156 388H172" marker-end="url(#ar)"/>
+        <path id="patterns-h-l2-m" class="ln" data-hi="5" d="M220 410V440" marker-end="url(#ar)"/>
+        <path id="patterns-h-done-m" class="ln dash" data-hi="6" d="M300 440V410" marker-end="url(#ar)"/>
+        <text class="sm" data-show="6" x="312" y="430">fd</text>
+        <path id="patterns-h-coord-m" class="ln dash" data-hi="7" d="M180 586V612" marker-end="url(#ar)"/>
+
+        <circle class="tok" r="8" data-path="patterns-h-store-m" data-step="1"/>
+        <circle class="tok" r="8" data-path="patterns-h-disp-m" data-step="2" data-dur="900"/>
+        <circle class="tok" r="8" data-path="patterns-h-res-m" data-step="3" data-dur="800"/>
+        <circle class="tok l1" r="8" data-path="patterns-h-place-m" data-step="3" data-dur="800" data-delay="900"/>
+        <circle class="tok l1" r="8" data-path="patterns-h-listen-m" data-step="4" data-dur="900"/>
+        <circle class="tok l2" r="8" data-path="patterns-h-l2-m" data-step="5" data-dur="1000"/>
+        <circle class="tok" r="7" data-path="patterns-h-done-m" data-step="6" data-dur="1000"/>
+        <circle class="tok" r="7" data-path="patterns-h-coord-m" data-step="7" data-dur="900"/>
+      </svg>
+      </div>
+      <ol class="caps">
+        <li><span>The worker adapter in vLLM sends a store over gRPC. The gRPC server runs it as a SERIALIZED or BLOCKING handler.</span></li>
+        <li><span>The handler belongs to a server module, a <code>DiscoverableModule</code> found at startup. <b>Plugin.</b></span></li>
+        <li><span>The module calls <code>reserve_write</code> on the <code>StorageManager</code>. Its <code>WritePolicy</code> picks an L1 manager, which stages the object. <b>Facade, Strategy.</b></span></li>
+        <li><span><code>finish_write</code> makes the object ready. A listener records the key and signals the store controller's event fd. <b>Template Method, Observer.</b></span></li>
+        <li><span>The <code>StorePolicy</code> picks L2 adapters, and the controller submits a store task, here through the serde wrapper. <b>Strategy, Decorator, Adapter.</b></span></li>
+        <li><span>The adapter signals its completion event fd. The controller's poll loop wakes and collects the result.</span></li>
+        <li><span>If a coordinator is configured, the server registers, sends heartbeats and posts cache events. The coordinator restores its state after a restart. <b>Memento.</b></span></li>
+      </ol>
+    </figure>
+  </div></div>
+
+  <div class="band"><div class="wrap">
+
+    <section class="sec" id="patterns-parts"><h2>Each part has one place to plug in</h2>
+      <p>LMCache MP splits KV caching across processes. Inside vLLM, the connector <code>LMCacheMPConnector</code> drives two adapters: the scheduler adapter asks what is cached, the worker adapter moves KV between GPU and server. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:630 · vllm_multi_process_adapter.py:607, :1346</span></p>
+      <p>vLLM ships its own copy of the connector but prefers the one in the installed <code>lmcache</code> package. <span class="src">vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py:2343</span></p>
+      <div class="cards">
+        <div class="card"><span class="tag">Server process</span><h3>Server modules</h3><p>Answer gRPC requests. Each is a plugin found at startup.</p></div>
+        <div class="card"><span class="tag">Facade</span><h3>StorageManager</h3><p>Owns one or more L1 managers and a set of L2 adapters. <span class="src">distributed/storage_manager.py:127</span></p></div>
+        <div class="card"><span class="tag">L1</span><h3>L1 managers</h3><p>Hold objects in CPU-side memory: DRAM, Device-DAX or GDS. <a href="l1.html">Chapter 6</a></p></div>
+        <div class="card"><span class="tag">L2</span><h3>L2 adapters</h3><p>Persist objects to disk, object stores, key-value stores or peers. <a href="l2-storage.html">Chapter 7</a></p></div>
+        <div class="card"><span class="tag">Background</span><h3>Controllers</h3><p>Store, prefetch and eviction controllers move data between tiers. <a href="prefetch.html">Chapter 3</a></p></div>
+        <div class="card"><span class="tag">Optional</span><h3>Coordinator</h3><p>A FastAPI process that tracks a fleet of servers: registration, heartbeats, quotas, fleet-wide eviction, a key directory and warm prefetch. <span class="src">lmcache/v1/mp_coordinator/</span></p></div>
+      </div>
+      <div class="callout warn"><b>Not confirmed</b>The coordinator's description comes from its design doc (<code>docs/design/v1/mp_coordinator/README.md</code>), not from reading its code.</div>
+      
+      <p><span class="src">Paths on this page are relative to lmcache/v1/ unless they start with lmcache/ or vllm/. Checked at LMCache dev 0eb1f77.</span></p>
+    </section>
+
+    <section class="sec" id="patterns-map"><h2>Pick the pattern by the change you want</h2>
+      <p>Indexed by what you want to change, the way the Gang of Four index their catalogue (<i>Design Patterns</i>, Table 1.2). The pattern names are an interpretation; the code does not use them.</p>
+      <div class="cards">
+        <div class="card"><span class="tag">Plugin + factory method</span><h3>Add a server feature, or switch one off</h3><p>Subclass <code>DiscoverableModule</code>; its <code>create()</code> returns <code>None</code> when the feature is off. Out-of-tree modules load with <code>--server-module</code>.</p><p><span class="src">multiprocess/engine_module.py:257, :271 · multiprocess/config.py:673</span></p></div>
+        <div class="card"><span class="tag">Adapter</span><h3>Add an L2 backend</h3><p>Implement <code>L2AdapterInterface</code>. 22 type names are registered, such as <code>fs</code>, <code>s3</code>, <code>raw_block</code>, <code>valkey</code>, <code>p2p</code>, <code>bigtable</code>, <code>sagemaker-hyperpod</code>.</p><p><span class="src">distributed/l2_adapters/base.py:85</span></p></div>
+        <div class="card"><span class="tag">Decorator</span><h3>Add behaviour to any backend</h3><p><code>SerdeL2AdapterWrapper</code>, <code>FaultInjectL2Adapter</code>.</p><p><span class="src">distributed/l2_adapters/serde_wrapper.py:108 · fault_inject_l2_adapter.py:192</span></p></div>
+        <div class="card"><span class="tag">Strategy</span><h3>Change a decision</h3><p>Nine interfaces; see <a href="#patterns-strategy" data-jump="patterns-strategy">the Strategy family</a>.</p></div>
+        <div class="card"><span class="tag">Observer</span><h3>React to a cache event</h3><p><code>L1ManagerListener</code> and <code>L2AdapterListener</code> drive store and eviction. <code>EventBus</code> feeds metrics, logs and traces.</p><p><span class="src">distributed/internal_api.py:68, :150 · mp_observability/event_bus.py:101</span></p></div>
+        <div class="card"><span class="tag">Template Method</span><h3>Add an L1 memory medium</h3><p><code>BaseL1Manager</code> owns keys, locks and staging. <code>DramL1Manager</code>, <code>DevDaxL1Manager</code>, <code>GdsL1Manager</code> and <code>ShadowL1Manager</code> supply the memory.</p><p><span class="src">distributed/l1_manager/base.py:149 · shadow.py:44</span></p></div>
+        <div class="card"><span class="tag">Facade</span><h3>Call storage without knowing its tiers</h3><p><code>StorageManager</code> hides the L1 managers and the eviction, store and prefetch controllers.</p><p><span class="src">distributed/storage_manager.py:127</span></p></div>
+        <div class="card"><span class="tag">Two-phase write</span><h3>Keep a half-written object invisible</h3><p><code>reserve_write</code> stages a key under a write lock; <code>finish_write</code> makes it ready. <a href="#patterns-twophase" data-jump="patterns-twophase">Step through it</a>.</p><p><span class="src">distributed/l1_manager/base.py:506, :630</span></p></div>
+        <div class="card"><span class="tag">Memento</span><h3>Restore coordinator state after a restart</h3><p><code>DurableComponent.capture()</code> and <code>restore()</code>.</p><p><span class="src">mp_coordinator/persistence/durable_component.py:48, :64</span></p></div>
+      </div>
+
+      <h3>Server features are found, ordered, then built</h3>
+      <figure class="scene" id="patterns-modules" data-pace="3800" aria-label="How the server discovers and builds its modules">
+        <div class="stage">
+        <svg class="dk" viewBox="0 0 900 350" role="img" aria-label="Module classes are discovered, sorted by dependency, built with create(), and deferred modules are built last">
+          <rect class="grp" data-hi="1" x="20" y="20" width="250" height="314" rx="10"/>
+          <text class="b" x="36" y="46">1. Found at startup</text>
+          <text class="sm" x="36" y="64">scan of …multiprocess.modules</text>
+          <g data-hi="1">
+          <text class="mono" x="36" y="96">lookup</text>
+          <text class="mono" x="36" y="122">engine_driven_transfer</text>
+          <text class="mono" x="36" y="148">lmcache_driven_transfer</text>
+          <text class="mono" x="36" y="174">blend</text>
+          <text class="mono" x="36" y="200">kv_events</text>
+          <text class="mono" x="36" y="226">p2p_controller</text>
+          <text class="mono" x="36" y="252">management <tspan class="sm">deferred</tspan></text>
+          </g>
+          <path class="ln dash" d="M36 270H254"/>
+          <text class="mono" x="36" y="294">--server-module</text>
+          <text class="sm" x="36" y="314">your class, from your package</text>
+
+          <rect class="grp" data-hi="2,4" x="320" y="20" width="270" height="314" rx="10"/>
+          <text class="b" x="336" y="46">2. Build order</text>
+          <text class="sm" x="336" y="64">phase 1: dependencies first</text>
+          <g data-dim="1">
+          <text class="mono" x="336" y="96">engine_driven_transfer</text>
+          <text class="mono" x="336" y="122">lmcache_driven_transfer</text>
+          <text class="mono" x="336" y="148">lookup</text>
+          <text class="mono" x="336" y="174">p2p_controller</text>
+          <text class="mono" x="336" y="200">blend</text><text class="sm" x="390" y="200">after lmcache_driven</text>
+          <text class="mono" x="336" y="226">kv_events</text><text class="sm" x="414" y="226">after both transfers</text>
+          </g>
+          <path class="ln dash" d="M336 246H574"/>
+          <text class="sm" x="336" y="268">phase 2: deferred modules</text>
+          <text class="mono" data-dim="1-3" data-hi="4" x="336" y="296">management</text>
+
+          <rect class="grp" data-hi="3,4" x="640" y="20" width="240" height="314" rx="10"/>
+          <text class="b" x="656" y="46">3. create() returns</text>
+          <text class="sm" x="656" y="64">a module, or None if off</text>
+          <g data-dim="1-2">
+          <text x="656" y="96">module</text>
+          <text x="656" y="122">module</text>
+          <text x="656" y="148">module</text>
+          <text x="656" y="174">module</text>
+          <text data-hi="3" x="656" y="200">None: skipped</text>
+          <text x="656" y="226">module</text>
+          </g>
+          <text data-dim="1-3" x="656" y="296">module, built last</text>
+          <text class="sm" data-dim="1-3" x="656" y="316">sees every liveness target</text>
+
+          <path id="patterns-m-a" class="ln" data-hi="2" d="M270 160H320" marker-end="url(#ar)"/>
+          <path id="patterns-m-b" class="ln" data-hi="3" d="M590 160H640" marker-end="url(#ar)"/>
+          <path id="patterns-m-c" class="ln" data-hi="4" d="M590 290H640" marker-end="url(#ar)"/>
+          <circle class="tok" r="8" data-path="patterns-m-a" data-step="2" data-dur="900"/>
+          <circle class="tok" r="8" data-path="patterns-m-b" data-step="3" data-dur="900"/>
+          <circle class="tok" r="8" data-path="patterns-m-c" data-step="4" data-dur="900"/>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 484" role="img" aria-label="Module classes are discovered, sorted by dependency, built with create(), and deferred modules are built last">
+          <rect class="grp" data-hi="1" x="8" y="8" width="344" height="158" rx="10"/>
+          <text class="b" x="20" y="30">1. Found at startup</text>
+          <text class="sm" x="20" y="48">scan of …multiprocess.modules</text>
+          <g data-hi="1">
+          <text class="mono" x="20" y="72">lookup</text>
+          <text class="mono" x="20" y="90">engine_driven_transfer</text>
+          <text class="mono" x="20" y="108">lmcache_driven_transfer</text>
+          <text class="mono" x="20" y="126">blend</text>
+          <text class="mono" x="200" y="72">kv_events</text>
+          <text class="mono" x="200" y="90">p2p_controller</text>
+          <text class="mono" x="200" y="108">management <tspan class="sm">deferred</tspan></text>
+          </g>
+          <path class="ln dash" d="M20 136H340"/>
+          <text class="mono" x="20" y="156">--server-module</text>
+          <text class="sm" x="136" y="156">your class, from your package</text>
+
+          <rect class="grp" data-hi="2,4" x="8" y="190" width="206" height="286" rx="10"/>
+          <text class="b" x="20" y="212">2. Build order</text>
+          <text class="sm" x="20" y="230">phase 1: dependencies first</text>
+          <g data-dim="1">
+          <text class="mono" x="20" y="274">engine_driven_transfer</text>
+          <text class="mono" x="20" y="296">lmcache_driven_transfer</text>
+          <text class="mono" x="20" y="318">lookup</text>
+          <text class="mono" x="20" y="340">p2p_controller</text>
+          <text class="mono" x="20" y="362">blend</text><text class="sm" x="66" y="362">after lmcache_driven</text>
+          <text class="mono" x="20" y="384">kv_events</text><text class="sm" x="93" y="384">after both transfers</text>
+          </g>
+          <path class="ln dash" d="M20 398H202"/>
+          <text class="sm" x="20" y="418">phase 2: deferred modules</text>
+          <text class="mono" data-dim="1-3" data-hi="4" x="20" y="442">management</text>
+
+          <rect class="grp" data-hi="3,4" x="238" y="190" width="114" height="286" rx="10"/>
+          <text class="b" x="248" y="212">3. create()</text>
+          <text class="sm" x="248" y="230">returns a module</text>
+          <text class="sm" x="248" y="246">or None if off</text>
+          <g data-dim="1-2">
+          <text x="248" y="274">module</text>
+          <text x="248" y="296">module</text>
+          <text x="248" y="318">module</text>
+          <text x="248" y="340">module</text>
+          <text data-hi="3" x="248" y="362">None: skipped</text>
+          <text x="248" y="384">module</text>
+          </g>
+          <text data-dim="1-3" x="248" y="442">module,</text>
+          <text data-dim="1-3" x="248" y="460">built last</text>
+
+          <path id="patterns-m-a-m" class="ln" data-hi="2" d="M111 166V190" marker-end="url(#ar)"/>
+          <path id="patterns-m-b-m" class="ln" data-hi="3" d="M214 329H238" marker-end="url(#ar)"/>
+          <path id="patterns-m-c-m" class="ln" data-hi="4" d="M214 437H238" marker-end="url(#ar)"/>
+          <circle class="tok" r="8" data-path="patterns-m-a-m" data-step="2" data-dur="900"/>
+          <circle class="tok" r="8" data-path="patterns-m-b-m" data-step="3" data-dur="900"/>
+          <circle class="tok" r="8" data-path="patterns-m-c-m" data-step="4" data-dur="900"/>
+        </svg>
+        </div>
+        <ol class="caps">
+          <li><span>The server scans <code>lmcache.v1.multiprocess.modules</code> for <code>DiscoverableModule</code> subclasses and adds any <code>--server-module</code> classes. An external class with a built-in's name must subclass that built-in, and then replaces it. <span class="src">multiprocess/engine_module.py:355 · server.py:232, :238</span></span></li>
+          <li><span>Non-deferred classes are sorted by their <code>module_dependencies</code>: <code>blend</code> after <code>lmcache_driven_transfer</code>, <code>kv_events</code> after both transfer modules. The order shown is one valid order. <span class="src">multiprocess/engine_module.py:294 · modules/blend/module.py:83 · modules/kv_events.py:148</span></span></li>
+          <li><span>Each class's <code>create()</code> runs; <code>None</code> means "not in this configuration". <code>blend</code> returns <code>None</code> unless <code>--engine-type blend</code>; each transfer module returns <code>None</code> when the transfer mode excludes it. <span class="src">modules/blend/module.py:88 · engine_driven_transfer.py:112 · lmcache_driven_transfer.py:434</span></span></li>
+          <li><span>Deferred modules are built last, so they can use what the others contributed. <code>management</code> is deferred to see every liveness target. Close order is the reverse of build order. <span class="src">multiprocess/engine_module.py:266 · modules/management.py:58</span></span></li>
+        </ol>
+      </figure>
+    </section>
+
+    <section class="sec" id="patterns-adapter"><h2>Every backend speaks one non-blocking contract</h2>
+      <div class="two">
+        <div>
+          <p>The caller submits a task, the adapter signals an event fd when it completes, and the caller queries the result. <span class="src">distributed/l2_adapters/base.py:103</span></p>
+          <p>Each adapter returns three distinct event fds: store, lookup-and-lock, load. The controllers map fd to adapter and would misroute events otherwise. <span class="src">distributed/l2_adapters/base.py:155</span></p>
+        </div>
+        <div class="tbl"><table>
+          <tr><th>Task</th><th>Submit</th><th>Collect</th></tr>
+          <tr><td>Store</td><td><code>submit_store_task</code></td><td><code>pop_completed_store_tasks</code></td></tr>
+          <tr><td>Lookup + lock</td><td><code>submit_lookup_and_lock_task</code></td><td><code>query_lookup_and_lock_result</code></td></tr>
+          <tr><td>Load</td><td><code>submit_load_task</code></td><td><code>query_load_result</code></td></tr>
+        </table></div>
+      </div>
+      <p>A wrapper holds an inner adapter and implements the same contract, so the store and prefetch controllers cannot tell a wrapped backend from a bare one. The storage manager wraps an adapter in <code>SerdeL2AdapterWrapper</code> whenever its config has a <code>serde_config</code>. <span class="src">distributed/storage_manager.py:1666</span></p>
+      <figure class="scene" id="patterns-wrap" data-pace="3600" aria-label="A store task passing through the serde wrapper">
+        <div class="stage">
+        <svg class="dk" viewBox="0 0 900 320" role="img" aria-label="The store controller submits to SerdeL2AdapterWrapper, which serializes, calls the inner adapter, waits on the inner event fd and signals its own fd">
+          <rect class="bx" data-hi="1,5,6" x="20" y="50" width="190" height="180" rx="10"/>
+          <text class="b" x="34" y="76">Store controller</text>
+          <text class="sm" x="34" y="96">one poll() loop</text>
+          <text class="sm" x="34" y="114">over adapter event fds</text>
+          <rect class="bx" data-hi="5" x="34" y="180" width="162" height="34" rx="6"/>
+          <text class="sm" x="46" y="202">wakes on store fd</text>
+
+          <rect class="grp" x="250" y="26" width="630" height="276" rx="10"/>
+          <text class="b" x="266" y="50">SerdeL2AdapterWrapper</text>
+          <text class="sm" x="450" y="50">same interface, own thread</text>
+          <rect class="bx" data-hi="1,6" x="266" y="64" width="330" height="62" rx="7"/>
+          <text class="mono" x="280" y="88">submit_store_task()</text>
+          <text class="mono" x="280" y="110">pop_completed_store_tasks()</text>
+          <rect class="bx" data-hi="5" x="450" y="148" width="146" height="30" rx="6"/>
+          <text class="sm" x="462" y="168">wrapper store fd</text>
+          <rect class="bx" data-hi="2" x="266" y="196" width="160" height="80" rx="7"/>
+          <text class="b" x="280" y="220">Serializer</text>
+          <text class="sm" x="280" y="240">fp8, aesgcm,</text>
+          <text class="sm" x="280" y="256">turboquant</text>
+          <rect class="bx l1" data-hi="2,3" x="446" y="196" width="150" height="80" rx="7"/>
+          <text class="b" x="458" y="220">Temp buffers</text>
+          <text class="sm" x="458" y="240">in L1, encoded</text>
+          <g class="fl1" data-show="2-4"><rect x="458" y="250" width="24" height="16" rx="3"/><rect x="488" y="250" width="24" height="16" rx="3"/></g>
+          <text class="sm" x="266" y="294">lookup fd: the inner adapter's, passed straight through</text>
+
+          <rect class="bx l2" data-hi="3,4" x="630" y="64" width="232" height="212" rx="8"/>
+          <text class="b" x="644" y="88">Inner adapter</text>
+          <text class="mono" x="644" y="108">L2AdapterInterface</text>
+          <text class="sm" x="644" y="128">e.g. fs, s3, valkey</text>
+          <g class="fl2"><rect x="644" y="150" width="26" height="20" rx="3"/><rect x="676" y="150" width="26" height="20" rx="3"/><rect x="708" y="150" width="26" height="20" rx="3" data-show="4-"/><rect x="740" y="150" width="26" height="20" rx="3" data-show="4-"/></g>
+          <text class="sm" x="644" y="190">backend storage</text>
+          <rect class="bx" data-hi="4" x="644" y="226" width="134" height="32" rx="6"/>
+          <text class="sm" x="656" y="247">inner store fd</text>
+
+          <path id="patterns-w-sub" class="ln" data-hi="1,6" d="M210 96H266" marker-end="url(#ar)"/>
+          <path id="patterns-w-ser" class="ln" data-hi="2" d="M346 126V196" marker-end="url(#ar)"/>
+          <path id="patterns-w-tmp" class="ln" data-hi="2" d="M426 236H446" marker-end="url(#ar)"/>
+          <path id="patterns-w-inner" class="ln" data-hi="3" d="M596 222H630" marker-end="url(#ar)"/>
+          <path id="patterns-w-ifd" class="ln dash" data-hi="4" d="M644 242H620V163H596" marker-end="url(#ar)"/>
+          <path id="patterns-w-wfd" class="ln dash" data-hi="5" d="M450 163H210" marker-end="url(#ar)"/>
+          <path id="patterns-w-ret" class="ln dash" data-show="6" d="M266 116H210" marker-end="url(#ar)"/>
+          <text class="sm" data-show="6" x="214" y="134">result</text>
+
+          <circle class="tok" r="8" data-path="patterns-w-sub" data-step="1" data-dur="900"/>
+          <circle class="tok l1" r="8" data-path="patterns-w-ser" data-step="2" data-dur="900"/>
+          <circle class="tok l1" r="8" data-path="patterns-w-tmp" data-step="2" data-dur="600" data-delay="1000"/>
+          <circle class="tok l2" r="8" data-path="patterns-w-inner" data-step="3" data-dur="900"/>
+          <circle class="tok" r="7" data-path="patterns-w-ifd" data-step="4" data-dur="1100"/>
+          <circle class="tok" r="7" data-path="patterns-w-wfd" data-step="5" data-dur="1100"/>
+          <circle class="tok" r="7" data-path="patterns-w-sub" data-step="6" data-dur="800"/>
+          <circle class="tok l2" r="7" data-path="patterns-w-ret" data-step="6" data-dur="800" data-delay="900"/>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 498" role="img" aria-label="The store controller submits to SerdeL2AdapterWrapper, which serializes, calls the inner adapter, waits on the inner event fd and signals its own fd">
+          <rect class="bx" data-hi="1,5,6" x="8" y="8" width="344" height="70" rx="10"/>
+          <text class="b" x="20" y="32">Store controller</text>
+          <text class="sm" x="20" y="62">one poll() loop over adapter event fds</text>
+          <rect class="bx" data-hi="5" x="196" y="16" width="144" height="28" rx="6"/>
+          <text class="sm" x="208" y="35">wakes on store fd</text>
+
+          <rect class="grp" x="8" y="110" width="344" height="252" rx="10"/>
+          <text class="b" x="20" y="132">SerdeL2AdapterWrapper</text>
+          <text class="sm" x="20" y="150">same interface, own thread</text>
+          <rect class="bx" data-hi="1,6" x="20" y="160" width="234" height="56" rx="7"/>
+          <text class="mono" x="32" y="182">submit_store_task()</text>
+          <text class="mono" x="32" y="204">pop_completed_store_tasks()</text>
+          <rect class="bx" data-hi="5" x="266" y="160" width="74" height="56" rx="6"/>
+          <text class="sm" x="276" y="184">wrapper</text>
+          <text class="sm" x="276" y="202">store fd</text>
+          <rect class="bx" data-hi="2" x="20" y="244" width="140" height="70" rx="7"/>
+          <text class="b" x="32" y="266">Serializer</text>
+          <text class="sm" x="32" y="284">fp8, aesgcm,</text>
+          <text class="sm" x="32" y="300">turboquant</text>
+          <rect class="bx l1" data-hi="2,3" x="176" y="244" width="140" height="70" rx="7"/>
+          <text class="b" x="188" y="266">Temp buffers</text>
+          <text class="sm" x="188" y="284">in L1, encoded</text>
+          <g class="fl1" data-show="2-4"><rect x="188" y="292" width="24" height="14" rx="3"/><rect x="218" y="292" width="24" height="14" rx="3"/></g>
+          <text class="sm" x="20" y="334">lookup fd: the inner adapter's,</text>
+          <text class="sm" x="20" y="350">passed straight through</text>
+
+          <rect class="bx l2" data-hi="3,4" x="8" y="390" width="344" height="100" rx="8"/>
+          <text class="b" x="20" y="412">Inner adapter</text>
+          <text class="mono" x="20" y="430">L2AdapterInterface</text>
+          <text class="sm" x="20" y="448">e.g. fs, s3, valkey</text>
+          <g class="fl2"><rect x="20" y="458" width="26" height="20" rx="3"/><rect x="52" y="458" width="26" height="20" rx="3"/><rect x="84" y="458" width="26" height="20" rx="3" data-show="4-"/><rect x="116" y="458" width="26" height="20" rx="3" data-show="4-"/></g>
+          <text class="sm" x="150" y="473">backend storage</text>
+          <rect class="bx" data-hi="4" x="236" y="404" width="104" height="32" rx="6"/>
+          <text class="sm" x="246" y="425">inner store fd</text>
+
+          <path id="patterns-w-sub-m" class="ln" data-hi="1,6" d="M206 78V160" marker-end="url(#ar)"/>
+          <path id="patterns-w-ser-m" class="ln" data-hi="2" d="M90 216V244" marker-end="url(#ar)"/>
+          <path id="patterns-w-tmp-m" class="ln" data-hi="2" d="M160 279H176" marker-end="url(#ar)"/>
+          <path id="patterns-w-inner-m" class="ln" data-hi="3" d="M204 314V390" marker-end="url(#ar)"/>
+          <path id="patterns-w-ifd-m" class="ln dash" data-hi="4" d="M330 404V216" marker-end="url(#ar)"/>
+          <path id="patterns-w-wfd-m" class="ln dash" data-hi="5" d="M300 160V78" marker-end="url(#ar)"/>
+          <path id="patterns-w-ret-m" class="ln dash" data-show="6" d="M238 160V78" marker-end="url(#ar)"/>
+          <text class="sm" data-show="6" x="244" y="100">result</text>
+
+          <circle class="tok" r="8" data-path="patterns-w-sub-m" data-step="1" data-dur="900"/>
+          <circle class="tok l1" r="8" data-path="patterns-w-ser-m" data-step="2" data-dur="900"/>
+          <circle class="tok l1" r="8" data-path="patterns-w-tmp-m" data-step="2" data-dur="600" data-delay="1000"/>
+          <circle class="tok l2" r="8" data-path="patterns-w-inner-m" data-step="3" data-dur="900"/>
+          <circle class="tok" r="7" data-path="patterns-w-ifd-m" data-step="4" data-dur="1100"/>
+          <circle class="tok" r="7" data-path="patterns-w-wfd-m" data-step="5" data-dur="1100"/>
+          <circle class="tok" r="7" data-path="patterns-w-sub-m" data-step="6" data-dur="800"/>
+          <circle class="tok l2" r="7" data-path="patterns-w-ret-m" data-step="6" data-dur="800" data-delay="900"/>
+        </svg>
+        </div>
+        <ol class="caps">
+          <li><span>The store controller calls <code>submit_store_task</code> on the adapter its store policy picked, and gets a task id back at once. Here that adapter is the wrapper. <span class="src">distributed/l2_adapters/serde_wrapper.py:176</span></span></li>
+          <li><span>The wrapper allocates temporary L1 buffers and submits a serialize task. Its own thread polls the serializer's event fd. <span class="src">serde_wrapper.py:423</span></span></li>
+          <li><span>When encoding is done, the wrapper calls the inner adapter's <code>submit_store_task</code> with the encoded buffers. <span class="src">serde_wrapper.py:456</span></span></li>
+          <li><span>The inner adapter writes to its backend and signals its store fd. The wrapper's thread is waiting on that fd, not the controller. <span class="src">serde_wrapper.py:504</span></span></li>
+          <li><span>The wrapper releases the temp buffers, records the result and signals its own store fd. The controller's poll loop wakes. <span class="src">serde_wrapper.py:667</span></span></li>
+          <li><span>The controller calls <code>pop_completed_store_tasks</code> and gets the result, exactly as from a bare adapter.</span></li>
+        </ol>
+      </figure>
+      <div class="cards">
+        <div class="card"><span class="tag">Decorator</span><h3>Fault injection</h3><p><code>FaultInjectL2Adapter</code> is configured as its own type, <code>fault_inject</code>, with the real adapter spec in its <code>inner</code> field. It clears bits in load results to simulate L2 read errors.</p><p><span class="src">distributed/l2_adapters/fault_inject_l2_adapter.py:62</span></p></div>
+        <div class="card"><span class="tag">One adapter, many configs</span><h3>Native connectors</h3><p>Several backends are thin configs over <code>NativeConnectorL2Adapter</code> for C++ connectors: <code>resp</code>, <code>aerospike</code>, <code>hf3fs</code>, <code>s3</code>, <code>mooncake_store</code>, <code>nixl_native</code>, <code>fs_native</code>, <code>native_plugin</code>.</p><p><span class="src">distributed/l2_adapters/native_connector_l2_adapter.py:114</span></p></div>
+      </div>
+      <div class="callout warn"><b>Not confirmed</b>The list of native-connector backends comes from the files that mention <code>NativeConnectorL2Adapter</code>, not from reading each config. Read from code, not run.</div>
+    </section>
+
+    <section class="sec" id="patterns-strategy"><h2>Each decision is a swappable strategy</h2>
+      <p>One decision, one interface, a few built-in choices. Most are selected by name in config. The figure shows where in the server each decision is made.</p>
+      <figure class="fig">
+        <div class="stage">
+        <svg class="dk" viewBox="0 0 1080 380" role="img" aria-label="Nine strategy interfaces placed under the component that consults each one">
+          <rect class="grp" x="12" y="16" width="144" height="48" rx="8"/><text class="b" x="24" y="38">Worker ↔ server</text><text class="sm" x="24" y="55">KV transfer</text>
+          <rect class="grp" x="164" y="16" width="144" height="48" rx="8"/><text class="b" x="176" y="38">Lookup module</text><text class="sm" x="176" y="55">load or recompute</text>
+          <rect class="grp" x="316" y="16" width="144" height="48" rx="8"/><text class="b" x="328" y="38">StorageManager</text><text class="sm" x="328" y="55">once per batch</text>
+          <rect class="bx l1" x="468" y="16" width="144" height="48" rx="8"/><text class="b" x="480" y="38">Eviction</text><text class="sm" x="480" y="55">per L1 and L2</text>
+          <rect class="grp" x="620" y="16" width="144" height="48" rx="8"/><text class="b" x="632" y="38">Store controller</text><text class="sm" x="632" y="55">L1 → L2</text>
+          <rect class="grp" x="772" y="16" width="144" height="48" rx="8"/><text class="b" x="784" y="38">Prefetch ctrl</text><text class="sm" x="784" y="55">L2 → L1</text>
+          <rect class="bx l2" x="924" y="16" width="144" height="48" rx="8"/><text class="b" x="936" y="38">L2 adapter</text><text class="sm" x="936" y="55">bytes on media</text>
+
+          <g class="ln dash"><path d="M84 64V100"/><path d="M236 64V100"/><path d="M388 64V100"/><path d="M540 64V100"/><path d="M692 64V100"/><path d="M844 64V100"/><path d="M996 64V100"/></g>
+
+          <rect class="bx" x="12" y="100" width="144" height="82" rx="8"/><text class="mono b" x="22" y="122">TransferStrategy</text><text class="sm" x="22" y="144">inline,</text><text class="sm" x="22" y="160">shared memory</text>
+          <rect class="bx" x="164" y="100" width="144" height="82" rx="8"/><text class="mono b" x="174" y="122">KVLoadPolicy</text><text class="sm" x="174" y="144">DEFAULT, or any</text><text class="sm" x="174" y="160">module:ClassName</text>
+          <rect class="bx" x="316" y="100" width="144" height="82" rx="8"/><text class="mono b" x="326" y="122">WritePolicy</text><text class="sm" x="326" y="144">default</text><text class="sm" x="326" y="160">picks the L1</text>
+          <rect class="bx" x="468" y="100" width="144" height="82" rx="8"/><text class="mono b" x="478" y="122">EvictionPolicy</text><text class="sm" x="478" y="144">LRU, ARC, IsolatedLRU,</text><text class="sm" x="478" y="160">noop; FIFO internal only</text>
+          <rect class="bx" x="620" y="100" width="144" height="82" rx="8"/><text class="mono b" x="630" y="122">StorePolicy</text><text class="sm" x="630" y="144">default, skip_l1,</text><text class="sm" x="630" y="160">p2p</text>
+          <rect class="bx" x="772" y="100" width="144" height="82" rx="8"/><text class="mono b" x="782" y="122">PrefetchPolicy</text><text class="sm" x="782" y="144">default, skip_l1,</text><text class="sm" x="782" y="160">retain</text>
+          <rect class="bx" x="924" y="100" width="144" height="82" rx="8"/><text class="mono b" x="934" y="122">Serializer</text><text class="sm" x="934" y="144">fp8, aesgcm,</text><text class="sm" x="934" y="160">turboquant</text>
+          <path class="ln dash" d="M996 182V196"/>
+          <rect class="bx" x="924" y="196" width="144" height="70" rx="8"/><text class="mono b" x="934" y="218">RawBlockIO</text><text class="sm" x="934" y="240">posix, io_uring,</text><text class="sm" x="934" y="256">spdk</text>
+          <path class="ln dash" d="M996 266V280"/>
+          <rect class="bx" x="924" y="280" width="144" height="84" rx="8"/><text class="mono b" x="934" y="302">TransferChannel</text><text class="mono b" x="934" y="318">Context</text><text class="sm" x="934" y="340">nixl, mooncake_te</text><text class="sm" x="934" y="356">(peers)</text>
+
+          <text class="sm" x="12" y="214">Selected by:</text>
+          <text class="mono" x="12" y="236">transfer mode</text>
+          <text class="mono" x="164" y="236">--kv-load-policy</text>
+          <text class="mono" x="316" y="236">write_policy</text>
+          <text class="mono" x="468" y="236">--eviction-policy</text>
+          <text class="mono" x="620" y="236">--l2-store-policy</text>
+          <text class="mono" x="772" y="236">--l2-prefetch-</text><text class="mono" x="772" y="252">policy</text>
+          <text class="sm" x="316" y="254">config field only</text>
+          <text class="sm" x="12" y="300">Serializer: serde_config on an adapter.</text>
+          <text class="sm" x="12" y="318">RawBlockIO: io_engine on a raw_block adapter.</text>
+          <text class="sm" x="12" y="336">Transfer channel: P2P config.</text>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 674" role="img" aria-label="Nine strategy interfaces placed under the component that consults each one">
+          <text class="sm" x="8" y="20">Consulted by</text><text class="sm" x="148" y="20">Interface · built-ins · selected by</text>
+
+          <rect class="grp" x="8" y="32" width="132" height="58" rx="8"/><text class="b" x="18" y="52">Worker ↔</text><text class="b" x="18" y="68">server</text><text class="sm" x="18" y="84">KV transfer</text>
+          <rect class="bx" x="148" y="32" width="204" height="58" rx="8"/><text class="mono b" x="158" y="49">TransferStrategy</text><text class="sm" x="158" y="66">inline, shared memory</text><text class="mono" x="158" y="82">transfer mode</text>
+
+          <rect class="grp" x="8" y="98" width="132" height="74" rx="8"/><text class="b" x="18" y="118">Lookup module</text><text class="sm" x="18" y="136">load or recompute</text>
+          <rect class="bx" x="148" y="98" width="204" height="74" rx="8"/><text class="mono b" x="158" y="115">KVLoadPolicy</text><text class="sm" x="158" y="132">DEFAULT, or any</text><text class="sm" x="158" y="148">module:ClassName</text><text class="mono" x="158" y="164">--kv-load-policy</text>
+
+          <rect class="grp" x="8" y="180" width="132" height="74" rx="8"/><text class="b" x="18" y="200">StorageManager</text><text class="sm" x="18" y="218">once per batch</text>
+          <rect class="bx" x="148" y="180" width="204" height="74" rx="8"/><text class="mono b" x="158" y="197">WritePolicy</text><text class="sm" x="158" y="214">default, picks the L1</text><text class="mono" x="158" y="230">write_policy</text><text class="sm" x="158" y="246">config field only</text>
+
+          <rect class="bx l1" x="8" y="262" width="132" height="74" rx="8"/><text class="b" x="18" y="282">Eviction</text><text class="sm" x="18" y="300">per L1 and L2</text>
+          <rect class="bx" x="148" y="262" width="204" height="74" rx="8"/><text class="mono b" x="158" y="279">EvictionPolicy</text><text class="sm" x="158" y="296">LRU, ARC, IsolatedLRU, noop;</text><text class="sm" x="158" y="312">FIFO internal only</text><text class="mono" x="158" y="328">--eviction-policy</text>
+
+          <rect class="grp" x="8" y="344" width="132" height="58" rx="8"/><text class="b" x="18" y="364">Store</text><text class="b" x="18" y="380">controller</text><text class="sm" x="18" y="396">L1 → L2</text>
+          <rect class="bx" x="148" y="344" width="204" height="58" rx="8"/><text class="mono b" x="158" y="361">StorePolicy</text><text class="sm" x="158" y="378">default, skip_l1, p2p</text><text class="mono" x="158" y="394">--l2-store-policy</text>
+
+          <rect class="grp" x="8" y="410" width="132" height="58" rx="8"/><text class="b" x="18" y="430">Prefetch ctrl</text><text class="sm" x="18" y="448">L2 → L1</text>
+          <rect class="bx" x="148" y="410" width="204" height="58" rx="8"/><text class="mono b" x="158" y="427">PrefetchPolicy</text><text class="sm" x="158" y="444">default, skip_l1, retain</text><text class="mono" x="158" y="460">--l2-prefetch-policy</text>
+
+          <rect class="bx l2" x="8" y="476" width="132" height="190" rx="8"/><text class="b" x="18" y="496">L2 adapter</text><text class="sm" x="18" y="514">bytes on media</text>
+          <rect class="bx" x="148" y="476" width="204" height="58" rx="8"/><text class="mono b" x="158" y="493">Serializer</text><text class="sm" x="158" y="510">fp8, aesgcm, turboquant</text><text class="sm" x="158" y="526">serde_config on an adapter</text>
+          <rect class="bx" x="148" y="542" width="204" height="58" rx="8"/><text class="mono b" x="158" y="559">RawBlockIO</text><text class="sm" x="158" y="576">posix, io_uring, spdk</text><text class="sm" x="158" y="592">io_engine on a raw_block adapter</text>
+          <rect class="bx" x="148" y="608" width="204" height="58" rx="8"/><text class="mono b" x="158" y="625">TransferChannelContext</text><text class="sm" x="158" y="642">nixl, mooncake_te (peers)</text><text class="sm" x="158" y="658">P2P config</text>
+
+          <g class="ln dash"><path d="M140 61H148"/><path d="M140 135H148"/><path d="M140 217H148"/><path d="M140 299H148"/><path d="M140 373H148"/><path d="M140 439H148"/><path d="M140 505H148"/><path d="M140 571H148"/><path d="M140 637H148"/></g>
+        </svg>
+        </div>
+        <figcaption>Each strategy sits under the component that consults it. The L2 adapter has three: how KV is encoded, how raw blocks reach the drive, and which library carries KV between peers.</figcaption>
+      </figure>
+      <table>
+        <tr><th>What is decided</th><th>Interface</th><th>Selected by</th></tr>
+        <tr><td>Which L1 manager reserves each new key</td><td><code>WritePolicy</code> <span class="src">distributed/storage_controllers/write_policy.py:22</span></td><td><code>write_policy</code> field <span class="src">distributed/config.py:868</span></td></tr>
+        <tr><td>Which keys to evict</td><td><code>EvictionPolicy</code> <span class="src">distributed/eviction.py:21</span></td><td><code>--eviction-policy</code> <span class="src">distributed/config.py:1213</span></td></tr>
+        <tr><td>Which L2 adapters get a key, and whether L1 keeps it</td><td><code>StorePolicy</code> <span class="src">distributed/storage_controllers/store_policy.py:19</span></td><td><code>--l2-store-policy</code> <span class="src">distributed/config.py:1255</span></td></tr>
+        <tr><td>Serve from L1 or load from L2</td><td><code>PrefetchPolicy</code> <span class="src">distributed/storage_controllers/prefetch_policy.py:118</span></td><td><code>--l2-prefetch-policy</code> <span class="src">distributed/config.py:1264</span></td></tr>
+        <tr><td>Load cached KV or let the engine recompute</td><td><code>KVLoadPolicy</code> <span class="src">multiprocess/kv_load_policy.py:54</span></td><td><code>--kv-load-policy</code> <span class="src">multiprocess/config.py:617</span></td></tr>
+        <tr><td>How KV is encoded in L2</td><td><code>Serializer</code> <span class="src">distributed/serde/base.py:48</span></td><td><code>serde_config</code> on an adapter</td></tr>
+        <tr><td>How raw blocks reach the drive</td><td><code>RawBlockIO</code> <span class="src">distributed/l2_adapters/raw_block/io_engine.py:256</span></td><td><code>io_engine</code> on a <code>raw_block</code> adapter</td></tr>
+        <tr><td>Which transfer library carries KV between peers</td><td><code>TransferChannelContext</code> <span class="src">distributed/transfer_channel/abstract.py:149</span></td><td>P2P config</td></tr>
+        <tr><td>How KV crosses from worker to server without GPU transfer</td><td><code>TransferStrategy</code> <span class="src">multiprocess/modules/server_transfer.py:94</span></td><td>Transfer mode</td></tr>
+      </table>
+      
+      <div class="callout warn"><b>Not confirmed</b>
+        <p>"P2P config" and "transfer mode" are summaries; the exact config fields were not traced. No way to set <code>write_policy</code> was found other than building <code>StorageManagerConfig</code> directly. Read from code, not run.</p>
+      </div>
+    </section>
+
+    <section class="sec" id="patterns-twophase"><h2>Readers never see a half-written object</h2>
+      <p>A write creates a staging object owned by the writer's tag. Readers never see it, and writers with different tags may stage the same key at once. <span class="src">distributed/l1_manager/base.py:158; state diagram at :163</span> <a href="l1.html">Chapter 6</a> covers the L1 manager in full.</p>
+      <figure class="scene" id="patterns-2pw" data-pace="3800" aria-label="Two-phase write in an L1 manager">
+        <div class="stage">
+        <svg class="dk" viewBox="0 0 900 330" role="img" aria-label="Two writers stage the same key under different tags; one is admitted as the resident object, the other is discarded; a reader only sees the resident object">
+          <rect class="bx" data-hi="2,4" x="20" y="80" width="150" height="50" rx="8"/>
+          <text class="b" x="34" y="101">Writer A</text><text class="mono" x="34" y="120">tag A</text>
+          <rect class="bx" data-hi="3,5" x="20" y="150" width="150" height="50" rx="8"/>
+          <text class="b" x="34" y="171">Writer B</text><text class="mono" x="34" y="190">tag B</text>
+          <rect class="bx" data-hi="1,6" x="20" y="256" width="150" height="50" rx="8"/>
+          <text class="b" x="34" y="277">Reader</text><text class="mono" x="34" y="296">reserve_read(K)</text>
+
+          <rect class="grp" x="220" y="30" width="320" height="210" rx="10"/>
+          <text class="b" x="236" y="54">Staging, per writer tag</text>
+          <text class="sm" x="236" y="72">invisible to readers</text>
+          <rect class="bx" data-hi="2,4,7" x="236" y="82" width="288" height="58" rx="7"/>
+          <text class="mono" x="250" y="104">K · tag A</text>
+          <text class="sm" data-show="2-3" x="250" y="126">write_locked</text>
+          <text class="sm" data-show="4-6" x="250" y="126">admitted, now resident</text>
+          <text data-show="7" data-hi="7" x="250" y="126">stalled writer: lock expired</text>
+          <rect class="fl1" data-show="2-3,7" x="474" y="94" width="36" height="32" rx="4"/>
+          <rect class="bx" data-hi="3,5" x="236" y="160" width="288" height="58" rx="7"/>
+          <text class="mono" x="250" y="182">K · tag B</text>
+          <text class="sm" data-show="3-4" x="250" y="204">write_locked</text>
+          <text data-show="5-" data-hi="5" x="250" y="204">discarded, memory freed</text>
+          <rect class="fl1" data-show="3-4" x="474" y="172" width="36" height="32" rx="4"/>
+
+          <rect class="grp" x="590" y="30" width="290" height="210" rx="10"/>
+          <text class="b" x="606" y="54">Resident objects</text>
+          <text class="sm" x="606" y="72">what readers see</text>
+          <rect class="bx l1" data-hi="4,6" x="606" y="96" width="258" height="96" rx="8"/>
+          <text class="mono" x="620" y="120">K</text>
+          <text class="b" data-show="1-3" x="620" y="150">None (absent)</text>
+          <text class="b" data-show="4-5,7" x="620" y="150">ready</text>
+          <text class="b" data-show="6" x="620" y="150">read_locked, count 1</text>
+                    <text class="sm" data-show="4" x="620" y="174">listeners: write finished</text>
+          <rect class="fl1" data-show="4-" x="806" y="120" width="40" height="44" rx="4"/>
+
+          <path id="patterns-t-a" class="ln" data-hi="2,4" d="M170 105H236" marker-end="url(#ar)"/>
+          <path id="patterns-t-b" class="ln" data-hi="3,5" d="M170 175H236" marker-end="url(#ar)"/>
+          <path id="patterns-t-adm" class="ln" data-hi="4" d="M524 111H560V144H606" marker-end="url(#ar)"/>
+          <path id="patterns-t-rd" class="ln" data-hi="1,6" d="M170 281H735V192" marker-end="url(#ar)"/>
+          <text class="sm" data-show="1-3" data-hi="1" x="200" y="272">finds nothing</text>
+          <text class="sm" data-show="6" x="200" y="272">read lock taken</text>
+
+          <circle class="tok" r="8" data-path="patterns-t-rd" data-step="1"/>
+          <circle class="tok l1" r="8" data-path="patterns-t-a" data-step="2" data-dur="900"/>
+          <circle class="tok l1" r="8" data-path="patterns-t-b" data-step="3" data-dur="900"/>
+          <circle class="tok l1" r="8" data-path="patterns-t-adm" data-step="4"/>
+          <circle class="tok" r="8" data-path="patterns-t-b" data-step="5" data-dur="900"/>
+          <circle class="tok" r="8" data-path="patterns-t-rd" data-step="6"/>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 484" role="img" aria-label="Two writers stage the same key under different tags; one is admitted as the resident object, the other is discarded; a reader only sees the resident object">
+          <rect class="bx" data-hi="2,4" x="8" y="58" width="100" height="64" rx="8"/>
+          <text class="b" x="18" y="84">Writer A</text><text class="mono" x="18" y="104">tag A</text>
+          <rect class="bx" data-hi="3,5" x="8" y="132" width="100" height="64" rx="8"/>
+          <text class="b" x="18" y="158">Writer B</text><text class="mono" x="18" y="178">tag B</text>
+
+          <rect class="grp" x="120" y="8" width="220" height="198" rx="10"/>
+          <text class="b" x="132" y="30">Staging, per writer tag</text>
+          <text class="sm" x="132" y="48">invisible to readers</text>
+          <rect class="bx" data-hi="2,4,7" x="130" y="58" width="196" height="64" rx="7"/>
+          <text class="mono" x="142" y="78">K · tag A</text>
+          <text class="sm" data-show="2-3" x="142" y="102">write_locked</text>
+          <text class="sm" data-show="4-6" x="142" y="102">admitted, now resident</text>
+          <text data-show="7" data-hi="7" x="142" y="100">stalled writer:</text>
+          <text data-show="7" data-hi="7" x="142" y="116">lock expired</text>
+          <rect class="fl1" data-show="2-3,7" x="286" y="72" width="30" height="36" rx="4"/>
+          <rect class="bx" data-hi="3,5" x="130" y="132" width="196" height="64" rx="7"/>
+          <text class="mono" x="142" y="152">K · tag B</text>
+          <text class="sm" data-show="3-4" x="142" y="176">write_locked</text>
+          <text data-show="5-" data-hi="5" x="142" y="176">discarded, memory freed</text>
+          <rect class="fl1" data-show="3-4" x="286" y="146" width="30" height="36" rx="4"/>
+
+          <rect class="grp" x="120" y="236" width="220" height="160" rx="10"/>
+          <text class="b" x="132" y="258">Resident objects</text>
+          <text class="sm" x="132" y="276">what readers see</text>
+          <rect class="bx l1" data-hi="4,6" x="130" y="288" width="196" height="96" rx="8"/>
+          <text class="mono" x="142" y="310">K</text>
+          <text class="b" data-show="1-3" x="142" y="350">None (absent)</text>
+          <text class="b" data-show="4-5,7" x="142" y="350">ready</text>
+          <text class="b" data-show="6" x="142" y="350">read_locked, count 1</text>
+          <text class="sm" data-show="4" x="142" y="372">listeners: write finished</text>
+          <rect class="fl1" data-show="4-" x="284" y="298" width="32" height="30" rx="4"/>
+
+          <rect class="bx" data-hi="1,6" x="8" y="420" width="150" height="56" rx="8"/>
+          <text class="b" x="18" y="442">Reader</text><text class="mono" x="18" y="462">reserve_read(K)</text>
+
+          <path id="patterns-t-a-m" class="ln" data-hi="2,4" d="M108 90H130" marker-end="url(#ar)"/>
+          <path id="patterns-t-b-m" class="ln" data-hi="3,5" d="M108 164H130" marker-end="url(#ar)"/>
+          <path id="patterns-t-adm-m" class="ln" data-hi="4" d="M326 90H346V336H326" marker-end="url(#ar)"/>
+          <path id="patterns-t-rd-m" class="ln" data-hi="1,6" d="M158 448H228V384" marker-end="url(#ar)"/>
+          <text class="sm" data-show="1-3" data-hi="1" x="238" y="440">finds nothing</text>
+          <text class="sm" data-show="6" x="238" y="440">read lock taken</text>
+
+          <circle class="tok" r="8" data-path="patterns-t-rd-m" data-step="1"/>
+          <circle class="tok l1" r="8" data-path="patterns-t-a-m" data-step="2" data-dur="900"/>
+          <circle class="tok l1" r="8" data-path="patterns-t-b-m" data-step="3" data-dur="900"/>
+          <circle class="tok l1" r="8" data-path="patterns-t-adm-m" data-step="4"/>
+          <circle class="tok" r="8" data-path="patterns-t-b-m" data-step="5" data-dur="900"/>
+          <circle class="tok" r="8" data-path="patterns-t-rd-m" data-step="6"/>
+        </svg>
+        </div>
+        <ol class="caps">
+          <li><span>Key K is not in L1. A reader's <code>reserve_read</code> finds nothing.</span></li>
+          <li><span>Writer A calls <code>reserve_write(K, tag A)</code>. L1 allocates a staging object and write-locks it. Readers still find nothing. <span class="src">distributed/l1_manager/base.py:506</span></span></li>
+          <li><span>Writer B stages the same key under tag B at the same time. Staging is per tag, so the two do not collide.</span></li>
+          <li><span>A calls <code>finish_write(K, tag A)</code>. Its staging object becomes the resident object, ready. Listeners hear "write finished", so the store controller will copy it to L2. <span class="src">base.py:630</span></span></li>
+          <li><span>B calls <code>finish_write(K, tag B)</code>. K is already resident, so B's staging object is discarded and freed. B still gets <code>SUCCESS</code>: the data is in L1 either way. <span class="src">base.py:658</span></span></li>
+          <li><span>A reader's <code>reserve_read</code> now takes a read lock (count 1). <code>finish_read</code> drops it back to ready; only then can it be evicted.</span></li>
+          <li><span>A different case: a writer that never finishes loses its write lock when the lock expires. The staging object becomes evictable, and a late <code>finish_write</code> reports <code>KEY_IN_WRONG_STATE</code>. <span class="src">base.py:653</span></span></li>
+        </ol>
+      </figure>
+    </section>
+
+    <section class="sec" id="patterns-threads"><h2>A new class inherits these threading rules</h2>
+      <p>A new class runs inside threads it did not create. These rules tell you what it may assume.</p>
+      <table>
+        <tr><th>Rule</th><th>What it buys</th><th>Where</th></tr>
+        <tr><td>A handler marked <code>requires_client_affinity=True</code> runs on the worker thread bound to its client</td><td>One client's store and retrieve calls never race each other</td><td><span class="src">multiprocess/affinity_pool.py:73 · request_handler.py:53</span></td></tr>
+        <tr><td><code>SERIALIZED</code> handlers run one at a time; other <code>BLOCKING</code> handlers run on bounded worker threads</td><td>Control calls need no locks of their own</td><td><span class="src">multiprocess/transport/grpc_impl/server.py:112</span></td></tr>
+        <tr><td>An adapter signals completion on an event fd</td><td>One thread waits on every adapter with <code>select.poll()</code></td><td><span class="src">distributed/storage_controllers/store_controller.py:484 · prefetch_controller.py:1039</span></td></tr>
+        <tr><td>Adapters are added and removed by queued ops, <code>AddAdapterOp</code> and <code>RemoveAdapterOp</code></td><td>Only the loop thread changes its own adapter set</td><td><span class="src">distributed/storage_controllers/adapter_lifecycle.py:22, :36</span></td></tr>
+        <tr><td>Listener callbacks run inside the L1 manager's lock</td><td>Callbacks must not block; <code>StoreListener</code> appends and signals an event fd</td><td><span class="src">distributed/storage_controllers/store_controller.py:72</span></td></tr>
+        <tr><td>Publishing an event only appends to a deque</td><td>Subscribers run on a background thread, off the request path. A full queue drops events</td><td><span class="src">mp_observability/event_bus.py:215</span></td></tr>
+      </table>
+      <div class="big">
+        <div><b>1 per L1</b>store controller</div>
+        <div><b>1</b>prefetch controller for all L1s</div>
+        <div><b>≥ 2</b>threads call each L2 adapter, so it must be thread-safe</div>
+      </div>
+      <p><span class="src">distributed/storage_manager.py:238, :256 · distributed/l2_adapters/base.py:121</span></p>
+      
+      <p>The gRPC side is the subject of <a href="ipc.html">Chapter 4</a>; the controllers' poll loops return in <a href="l2-storage.html">Chapter 7</a> and <a href="prefetch.html">Chapter 3</a>.</p>
+    </section>
+
+    <section class="sec" id="patterns-uneven"><h2>Where the patterns are uneven</h2>
+      <div class="cards">
+        <div class="card"><span class="tag">Registration</span><h3>No single form</h3><p>L2 adapters use two registries (configs and factories) with lazy imports. Write, store and prefetch policies each use one registry filled at import. Serde has its own. Eviction policies are an <code>if/elif</code> chain, so a new one means editing the factory. <code>KVLoadPolicy</code> uses a dict of one built-in plus import paths.</p><p><span class="src">distributed/l2_adapters/config.py:64 · l2_adapters/factory.py:50 · storage_controllers/store_policy.py:79 · serde/factory.py:29 · eviction_policy/factory.py:25 · multiprocess/kv_load_policy.py:106</span></p></div>
+        <div class="card"><span class="tag">Config</span><h3>Not every strategy has a flag</h3><p><code>write_policy</code> is a config field, but no command-line flag sets it.</p><p><span class="src">distributed/config.py:868</span></p></div>
+        <div class="card"><span class="tag">Interface</span><h3>One interface is not really abstract</h3><p><code>EvictionPolicy</code> uses <code>@abstractmethod</code> without <code>ABC</code>, so Python lets you instantiate it.</p><p><span class="src">distributed/eviction.py:21, :82</span></p></div>
+        <div class="card"><span class="tag">Inheritance</span><h3>A base class is skipped</h3><p><code>L2EvictionController</code> starts its own thread and does not inherit <code>EvictionController</code>, which exists to provide one. It guards runtime adapter changes with a lock, not the queued ops the store and prefetch loops use.</p><p><span class="src">distributed/storage_controllers/eviction_controller.py:218, :36</span></p></div>
+        <div class="card"><span class="tag">Dispatch</span><h3>A later module overrides an earlier handler</h3><p>When two modules define the same RPC, the later one wins. <code>BlendModule</code> relies on this to wrap <code>STORE</code>, and declares <code>LMCacheDrivenTransferModule</code> as a dependency so it is built after it.</p><p><span class="src">multiprocess/transport/grpc_impl/server_handlers.py:59 · modules/blend/module.py:83</span></p></div>
+        <div class="card"><span class="tag">Unimplemented</span><h3>A declared option does nothing</h3><p><code>HandlerType.NON_BLOCKING</code> is in the enum, but all three gRPC servers reject it: sync, aio and native.</p><p><span class="src">multiprocess/request_handler.py:25 · grpc_impl/server.py:132 · aio_server.py:161 · native_server.py:77</span></p></div>
+      </div>
+    </section>
+
+    <section class="sec" id="patterns-start"><h2>Four ways in, shortest first</h2>
+      <ol class="flow">
+        <li><div><b>Read the mock adapter.</b> <code>distributed/l2_adapters/mock_l2_adapter.py</code> is a full Adapter that needs no external service. Config class at line 63, adapter at 109, registrations at 519 and 530.</div></li>
+        <li><div><b>Write a store policy.</b> Subclass <code>StorePolicy</code>, call <code>register_store_policy</code>, and select it with <code>--l2-store-policy</code>. The import that registers it must run before the storage manager is built. The shortest way to see Strategy and a registry together. <span class="src">distributed/storage_controllers/store_policy.py:82</span></div></li>
+        <li><div><b>Trace one store.</b> Follow a key from <code>StorageManager.reserve_write</code> and <code>finish_write</code> through <code>StoreListener</code>, the store controller loop and the serde wrapper into a backend: Facade, Strategy, Observer, Decorator and Adapter, as in the scene at the top. <span class="src">distributed/storage_manager.py:285, :349</span></div></li>
+        <li><div><b>Add a server feature out of tree.</b> Put a <code>DiscoverableModule</code> subclass in your own package and pass it on the command line. Mark raw-bytes handlers with <code>server_module_handler</code>. <span class="src">multiprocess/ext_server_module.py:107</span></div></li>
+      </ol>
+      <pre><code>--server-module '{"module_path": "...", "config": {...}}'</code></pre>
+    </section>
+
+  </div></div>
+
+<footer class="band"><div class="wrap"><p>Written from the source of LMCache (<code>dev</code>, <code>0eb1f77</code>) and vLLM (<code>main</code>, <code>0e2881a</code>). Notes marked “Not confirmed” were read from code but not run.</p></div></footer>
+</main>
+</div>
+<div id="scrim"></div>
+<script src="../assets/nav.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

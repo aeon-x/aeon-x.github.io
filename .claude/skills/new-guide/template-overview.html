@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TOPIC explained</title>
+<meta name="description" content="DESCRIPTION: one or two sentences on what this page explains.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="has-sb" data-guide="SLUG">
+<!--
+  aeon-x guide overview template: copy to <slug>/index.html. A div.toc with data-part="N" is
+  filled with chapter cards for part N of this guide in assets/nav.js (counting from 0).
+-->
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk-a" d="M0 0L10 5L0 10z"/></marker>
+</defs></svg>
+<header id="top"></header>
+<div class="shell">
+<aside id="sb" aria-label="Guide pages"></aside>
+<main id="main">
+<div class="band"><div class="wrap hero">
+<div>
+<h1>HEADLINE: what the system does, in one sentence</h1>
+<p class="lede">LEDE: which part of the system this guide covers, the setup it assumes, and how the chapters are ordered. Every chapter is built around diagrams you can step through.</p>
+<div class="chips">
+<span class="chip"><b style="background:var(--c1)"></b>COLOUR 1 MEANS</span>
+<span class="chip"><b style="background:var(--c2)"></b>COLOUR 2 MEANS</span>
+<span class="chip"><b style="background:var(--c3)"></b>COLOUR 3 MEANS</span>
+</div>
+<p class="meta">Checked against PROJECT <code>BRANCH</code> at <code>SHORT_SHA</code>, DAY MONTH YEAR. File references point at that commit.</p>
+</div>
+<figure class="scene" id="home-flow" aria-label="SCENE LABEL" data-pace="3600">
+<div class="stage">
+<svg class="dk" viewBox="0 0 640 300" role="img" aria-label="DESCRIBE THE WHOLE DIAGRAM FOR A SCREEN READER">
+<rect class="grp" x="10" y="10" width="190" height="280" rx="10"/>
+<text class="b" x="26" y="36">PROCESS A</text>
+<rect class="bx c1" data-hi="1" x="26" y="56" width="158" height="70" rx="7"/><text class="b" x="40" y="80">Part 1</text><text class="sm" x="40" y="100">colour 1 box</text>
+<g class="fc1"><rect x="40" y="140" width="30" height="20" rx="3"/><rect x="76" y="140" width="30" height="20" rx="3" data-show="3-"/></g>
+<text class="sm" x="40" y="180">appears from step 3</text>
+
+<rect class="grp" x="260" y="10" width="370" height="280" rx="10"/>
+<text class="b" x="276" y="36">PROCESS B</text>
+<rect class="bx c2" data-hi="2,3" x="276" y="56" width="338" height="70" rx="7"/><text class="b" x="290" y="80">Part 2</text><text class="sm" x="290" y="100">lit on steps 2 and 3</text>
+<rect class="bx c3" data-hi="3" x="276" y="196" width="338" height="70" rx="7"/><text class="b" x="290" y="220">Part 3</text><text class="sm" x="290" y="240">lit on step 3</text>
+
+<path id="hf-a" class="ln" data-hi="1" d="M184 90H276" marker-end="url(#ar)"/>
+<text x="230" y="82" text-anchor="middle" class="sm">ask</text>
+<path id="hf-b" class="ln" data-hi="2" d="M445 126V196" marker-end="url(#ar)"/>
+<path id="hf-c" class="ln" data-hi="3" d="M276 230H120V160" marker-end="url(#ar)"/>
+<circle class="tok" r="8" data-path="hf-a" data-step="1"/>
+<circle class="tok c2" r="8" data-path="hf-b" data-step="2"/>
+<circle class="tok c3" r="8" data-path="hf-c" data-step="3"/>
+</svg>
+<svg class="ph" viewBox="0 0 360 520" role="img" aria-label="DESCRIBE THE WHOLE DIAGRAM FOR A SCREEN READER">
+<rect class="grp" x="10" y="10" width="340" height="150" rx="10"/>
+<text class="b" x="24" y="34">PROCESS A</text>
+<rect class="bx c1" data-hi="1" x="24" y="50" width="312" height="94" rx="7"/><text class="b" x="38" y="74">Part 1</text>
+<g class="fc1"><rect x="38" y="100" width="30" height="20" rx="3"/><rect x="74" y="100" width="30" height="20" rx="3" data-show="3-"/></g>
+
+<rect class="grp" x="10" y="220" width="340" height="290" rx="10"/>
+<text class="b" x="24" y="244">PROCESS B</text>
+<rect class="bx c2" data-hi="2,3" x="24" y="260" width="312" height="80" rx="7"/><text class="b" x="38" y="284">Part 2</text>
+<rect class="bx c3" data-hi="3" x="24" y="416" width="312" height="80" rx="7"/><text class="b" x="38" y="440">Part 3</text>
+
+<path id="hf-a-m" class="ln" data-hi="1" d="M90 144V260" marker-end="url(#ar)"/>
+<text x="98" y="200" class="sm">ask</text>
+<path id="hf-b-m" class="ln" data-hi="2" d="M180 340V416" marker-end="url(#ar)"/>
+<path id="hf-c-m" class="ln" data-hi="3" d="M300 416V144" marker-end="url(#ar)"/>
+<circle class="tok" r="8" data-path="hf-a-m" data-step="1"/>
+<circle class="tok c2" r="8" data-path="hf-b-m" data-step="2"/>
+<circle class="tok c3" r="8" data-path="hf-c-m" data-step="3"/>
+</svg>
+</div>
+<ol class="caps">
+<li>STEP 1: one or two sentences. Part 1 asks Part 2. Chapter 1.</li>
+<li>STEP 2: Part 2 hands the work to Part 3. Chapter 2.</li>
+<li>STEP 3: Part 3 sends the result back to Part 1, and a new block appears. Chapter 2.</li>
+</ol>
+</figure>
+</div></div>
+
+<div class="band" style="background:var(--panel)"><div class="wrap">
+<h2>N chapters, in the order a request travels</h2>
+<p>SAY WHY THE CHAPTERS ARE IN THIS ORDER. Chapter 1 follows one example end to end; the middle chapters zoom into each hop; the last chapter steps back to the design.</p>
+<div class="toc" data-part="0"></div>
+</div></div>
+
+<div class="band"><div class="wrap">
+<h2>Words you'll meet</h2>
+<dl class="gloss">
+<div><dt>TERM</dt><dd>One-sentence definition, with the default value if it has one.</dd></div>
+<div><dt>TERM</dt><dd>One-sentence definition. Use <code>code</code> for class and option names.</dd></div>
+</dl>
+</div></div>
+
+<footer class="band"><div class="wrap"><p>Written from the source of PROJECT (<code>BRANCH</code>, <code>COMMIT</code>). Notes marked “Not confirmed” were read from code but not run.</p></div></footer>
+</main>
+</div>
+<div id="scrim"></div>
+<script src="../assets/nav.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>
