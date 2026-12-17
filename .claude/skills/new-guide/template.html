@@ -7,7 +7,7 @@
 <meta name="description" content="DESCRIPTION: one or two sentences on what this page explains.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="SLUG">
@@ -32,7 +32,13 @@
     <div>
       <div class="kicker">Chapter 1</div>
       <h1>One request, every hop</h1>
-      <p class="lede">LEDE: what this chapter follows, and the one idea to remember from it.</p>
+      <p class="lede">LEDE: the question this chapter answers, and what the reader can work out after reading it.</p>
+      <div class="tldr"><b>TL;DR</b>
+        <ul>
+          <li>Four or five bullets: the answers, each one sentence, in the order the chapter teaches them.</li>
+          <li>Bold the one term each bullet introduces, such as <b>parking</b>.</li>
+        </ul>
+      </div>
       <nav class="onpage" aria-label="On this page"></nav>
     </div>
     <figure class="scene" id="journey-hero" aria-label="SCENE LABEL" data-pace="4000">
@@ -53,6 +59,7 @@
         <li>Server forwards it to the store.</li>
         <li>The store answers. This diagram has no <code>svg.ph</code>, so on a phone it scrolls sideways and a hint appears. Draw an <code>svg.ph</code> for anything wider than about 500 units.</li>
       </ol>
+      <figcaption>One sentence on what the figure shows. JS prefixes "Figure N.", and a link written <code>&lt;a class="fref" href="#journey-hero"&gt;Figure 1&lt;/a&gt;</code> gets the right number.</figcaption>
     </figure>
   </div></div>
 
@@ -130,6 +137,19 @@
     <section class="sec" id="chapter2-first"><h2>SECTION HEADLINE</h2>
       <p>Body.</p>
     </section>
+
+<!-- Every chapter ends with these two unnumbered sections (class "sec end"). -->
+<section class="sec end" id="chapter-summary"><h2>Summary</h2>
+<ul>
+<li>TAKEAWAY 1: a finding, in one or two sentences, with <code>identifiers</code> as the chapter writes them.</li>
+<li>TAKEAWAY 2.</li>
+</ul>
+</section>
+
+<section class="sec end" id="chapter-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>QUESTION: why is it designed so, or what happens if the example changes?</summary><p>ANSWER in one to three sentences. <a href="#main">The section that explains it</a></p></details>
+</section>
   </div></div>
 
 <footer class="band"><div class="wrap"><p>Written from the source of PROJECT (<code>BRANCH</code>, <code>COMMIT</code>). Notes marked “Not confirmed” were read from code but not run.</p></div></footer>

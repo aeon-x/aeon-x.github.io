@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>The vLLM scheduler and LMCache · LMCache explained</title>
-<meta name="description" content="vLLM&#x27;s scheduler asks LMCache a few fixed questions per step; a hit parks the request until the worker has copied its KV in.">
+<title>How vLLM’s scheduler works with LMCache · LMCache explained</title>
+<meta name="description" content="How the vLLM scheduler asks LMCache for KV without ever waiting: a token budget and running slots per step, a lookup that starts where the GPU prefix cache stops, a hit that parks the request while the worker loads its KV, and which chunks are stored afterwards, worked through with one 1,400-token request.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -23,210 +23,241 @@
 <div class="ch-hero band"><div class="wrap">
     <div>
       <div class="kicker">Chapter 2</div>
-      <h1>The vLLM scheduler and LMCache</h1>
-      <p class="lede">LMCache has no clock of its own. vLLM's scheduler asks it a few fixed questions while admitting requests, and the worker moves KV around each forward pass. The one idea to keep: a lookup never blocks the scheduler, and a hit parks the request until its load is done.</p>
+      <h1>How vLLM’s scheduler works with LMCache</h1>
+      <p class="lede">Chapter 1 followed request R from vLLM to L2 and kept saying “the scheduler asks LMCache”. This chapter opens up that conversation. By the end you should be able to take a request and a step’s token budget and work out when LMCache is asked, how long the request waits and where, what its hit costs the batch, and which of its chunks are stored afterwards.</p>
+      <div class="tldr"><b>TL;DR</b>
+        <ul>
+          <li>Each step, vLLM’s scheduler fills a <b>token budget</b> (<code>max_num_batched_tokens</code>) and a number of <b>running slots</b> (<code>max_num_seqs</code>): running requests first, then waiting ones in order. Tokens that are already cached cost no budget.</li>
+          <li>LMCache is asked only past vLLM’s own GPU prefix cache, <b>APC</b>, and only when a waiting request reaches admission. For R, that means from token 256.</li>
+          <li>The lookup <b>never blocks</b>. LOOKUP is sent without waiting, and the hit count comes back in a later status reply, once the server has every hit chunk in L1. Until then the request is skipped and asked again next step.</li>
+          <li>A hit <b>parks</b> the request as <code>WAITING_FOR_REMOTE_KVS</code>. It holds GPU blocks but uses no budget and no slot while the worker copies its KV in, after launching the forward pass for everyone else.</li>
+          <li>At the end of each step, newly complete <b>prompt chunks</b> are stored. By default the partial tail and the generated tokens are not.</li>
+        </ul>
+      </div>
       <nav class="onpage" aria-label="On this page"></nav>
     </div>
-    <figure class="scene" id="scheduler-hero" data-pace="3800" aria-label="One request with an LMCache hit, from the waiting queue to running">
-      <div class="stage">
-        <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="A request moves from waiting, through admission and an LMCache lookup, is parked in kv_holding_waiting while the worker loads its KV, then runs">
-          <text class="sm" x="122" y="32">new request</text>
-          <path id="scheduler-h-arr" class="ln" data-hi="1" d="M110 14V50" marker-end="url(#ar)"/>
-
-          <rect class="bx" data-hi="1,3" x="20" y="50" width="180" height="90" rx="8"/>
-          <text class="mono b" x="32" y="72">waiting</text>
-          <rect class="facc" x="32" y="84" width="40" height="22" rx="4" data-show="1-3"/><text class="w b" x="46" y="100" data-show="1-3">R</text>
-          <rect class="fmute" x="78" y="84" width="40" height="22" rx="4"/><rect class="fmute" x="124" y="84" width="40" height="22" rx="4"/>
-          <text class="sm" x="32" y="128" data-show="1-3">R is WAITING</text>
-
-          <rect class="bx" data-hi="2,4,7" x="240" y="50" width="170" height="110" rx="8"/>
-          <text class="b" x="254" y="74">Admission</text>
-          <text class="sm" x="254" y="98">GPU prefix cache (APC)</text>
-          <text class="sm" data-hi="2" x="254" y="118">then LMCache lookup</text>
-          <text class="sm" data-hi="4" x="254" y="138">then allocate blocks</text>
-
-          <rect class="bx l1" data-hi="2,3" x="450" y="50" width="170" height="110" rx="8"/>
-          <text class="b" x="464" y="74">LMCache server</text>
-          <text class="sm" x="464" y="94">LOOKUP locks chunks</text>
-          <rect class="bx l2" x="464" y="106" width="40" height="26" rx="4"/><text class="sm" x="476" y="124">L2</text>
-          <path id="scheduler-h-pf" class="ln" data-hi="3" d="M506 119H530" marker-end="url(#ar)"/>
-          <g class="fl1" data-show="3-"><rect x="534" y="108" width="20" height="22" rx="3"/><rect x="558" y="108" width="20" height="22" rx="3"/><rect x="582" y="108" width="20" height="22" rx="3"/></g>
-          <text class="sm" x="464" y="152">L2 → L1 prefetch</text>
-
-          <path id="scheduler-h-peek" class="ln" data-hi="2" d="M200 78H240" marker-end="url(#ar)"/>
-          <path id="scheduler-h-look" class="ln" data-hi="2" d="M410 78H450" marker-end="url(#ar)"/>
-          <text class="sm" x="430" y="70" text-anchor="middle">lookup</text>
-          <path id="scheduler-h-none" class="ln" data-hi="3" d="M240 128H200" marker-end="url(#ar)"/>
-          <text class="sm" x="220" y="154" text-anchor="middle" data-hi="3">not yet</text>
-          <path id="scheduler-h-park" class="ln" data-hi="4" d="M300 160V180H110V200" marker-end="url(#ar)"/>
-          <text class="sm" x="120" y="195" data-hi="4">hit: park</text>
-          <path id="scheduler-h-data" class="ln" data-hi="5" d="M568 160V182H380V200" marker-end="url(#ar)"/>
-          <text class="sm" x="418" y="196" data-hi="5">copy L1 → GPU</text>
-
-          <rect class="bx" data-hi="4,5,7" x="20" y="200" width="180" height="90" rx="8"/>
-          <text class="mono b" x="32" y="222">kv_holding_waiting</text>
-          <rect class="facc" x="32" y="234" width="40" height="22" rx="4" data-show="4-6"/><text class="w b" x="46" y="250" data-show="4-6">R</text>
-          <text class="sm" x="80" y="250" data-show="4-6">holds GPU blocks</text>
-          <text class="mono" x="32" y="278" data-show="4-6">WAITING_FOR_REMOTE_KVS</text>
-
-          <path id="scheduler-h-ret" class="ln" data-hi="5" d="M200 245H240" marker-end="url(#ar)"/>
-          <rect class="bx gpu" data-hi="5" x="240" y="200" width="170" height="90" rx="8"/>
-          <text class="b" x="254" y="222">Worker</text>
-          <text class="mono" data-hi="5" x="254" y="242">start_load_kv</text>
-          <g class="fgpu" data-show="5-"><rect x="254" y="256" width="22" height="20" rx="3"/><rect x="280" y="256" width="22" height="20" rx="3"/><rect x="306" y="256" width="22" height="20" rx="3"/><rect x="332" y="256" width="22" height="20" rx="3"/></g>
-
-          <path id="scheduler-h-done" class="ln" data-hi="6" d="M410 245H450" marker-end="url(#ar)"/>
-          <rect class="bx" data-hi="6,7" x="450" y="200" width="170" height="90" rx="8"/>
-          <text class="mono" x="464" y="222">finished_recving</text>
-          <text class="mono" x="464" y="238">_kv_req_ids</text>
-          <rect class="facc" x="464" y="252" width="40" height="22" rx="4" data-show="6"/><text class="w b" x="478" y="268" data-show="6">R</text>
-          <text class="sm" x="512" y="268">a set of IDs</text>
-
-          <path id="scheduler-h-run" class="ln" data-hi="7" d="M110 290V375H240" marker-end="url(#ar)"/>
-          <text class="sm" x="120" y="366" data-hi="7">load done</text>
-          <rect class="bx" data-hi="7" x="240" y="340" width="380" height="70" rx="8"/>
-          <text class="mono b" x="254" y="364">running</text>
-          <text class="sm" x="254" y="390">prefill only the tail, then decode</text>
-          <rect class="facc" x="500" y="356" width="40" height="22" rx="4" data-show="7"/><text class="w b" x="514" y="372" data-show="7">R</text>
-          <text class="sm" x="548" y="372" data-show="7">RUNNING</text>
-
-          <circle class="tok" r="8" data-path="scheduler-h-arr" data-step="1"/>
-          <circle class="tok" r="8" data-path="scheduler-h-peek" data-step="2" data-dur="700"/>
-          <circle class="tok" r="8" data-path="scheduler-h-look" data-step="2" data-dur="700" data-delay="800"/>
-          <circle class="tok" r="8" data-path="scheduler-h-none" data-step="3"/>
-          <circle class="tok l2" r="7" data-path="scheduler-h-pf" data-step="3" data-delay="600"/>
-          <circle class="tok" r="8" data-path="scheduler-h-park" data-step="4"/>
-          <circle class="tok" r="7" data-path="scheduler-h-ret" data-step="5" data-dur="700"/>
-          <circle class="tok l1" r="8" data-path="scheduler-h-data" data-step="5" data-delay="700"/>
-          <circle class="tok l1" r="8" data-path="scheduler-h-data" data-step="5" data-delay="1100"/>
-          <circle class="tok" r="8" data-path="scheduler-h-done" data-step="6"/>
-          <circle class="tok" r="8" data-path="scheduler-h-run" data-step="7"/>
-        </svg>
-        <svg class="ph" viewBox="0 0 360 560" role="img" aria-label="A request moves from waiting, through admission and an LMCache lookup, is parked in kv_holding_waiting while the worker loads its KV, then runs">
-          <text class="sm" x="93" y="20">new request</text>
-          <path id="scheduler-h-arr-m" class="ln" data-hi="1" d="M85 4V40" marker-end="url(#ar)"/>
-
-          <rect class="bx" data-hi="1,3" x="10" y="40" width="140" height="90" rx="8"/>
-          <text class="mono b" x="22" y="62">waiting</text>
-          <rect class="facc" x="22" y="74" width="36" height="22" rx="4" data-show="1-3"/><text class="w b" x="34" y="90" data-show="1-3">R</text>
-          <rect class="fmute" x="62" y="74" width="36" height="22" rx="4"/><rect class="fmute" x="102" y="74" width="36" height="22" rx="4"/>
-          <text class="sm" x="22" y="118" data-show="1-3">R is WAITING</text>
-
-          <rect class="bx" data-hi="2,4,7" x="204" y="40" width="146" height="100" rx="8"/>
-          <text class="b" x="214" y="62">Admission</text>
-          <text class="sm" x="214" y="84">GPU prefix cache (APC)</text>
-          <text class="sm" data-hi="2" x="214" y="104">then LMCache lookup</text>
-          <text class="sm" data-hi="4" x="214" y="124">then allocate blocks</text>
-
-          <path id="scheduler-h-peek-m" class="ln" data-hi="2" d="M150 62H204" marker-end="url(#ar)"/>
-          <path id="scheduler-h-none-m" class="ln" data-hi="3" d="M204 120H150" marker-end="url(#ar)"/>
-          <text class="sm" x="177" y="96" text-anchor="middle" data-hi="3">not yet</text>
-          <path id="scheduler-h-look-m" class="ln" data-hi="2" d="M290 140V190" marker-end="url(#ar)"/>
-          <text class="sm" x="298" y="170">lookup</text>
-          <path id="scheduler-h-park-m" class="ln" data-hi="4" d="M220 140V166H85V190" marker-end="url(#ar)"/>
-          <text class="sm" x="97" y="184" data-hi="4">hit: park</text>
-
-          <rect class="bx" data-hi="4,5,7" x="10" y="190" width="150" height="116" rx="8"/>
-          <text class="mono b" x="22" y="212">kv_holding_waiting</text>
-          <rect class="facc" x="22" y="222" width="40" height="22" rx="4" data-show="4-6"/><text class="w b" x="36" y="238" data-show="4-6">R</text>
-          <text class="sm" x="22" y="262" data-show="4-6">holds GPU blocks</text>
-          <text class="mono" x="22" y="282" data-show="4-6">WAITING_FOR_</text>
-          <text class="mono" x="22" y="298" data-show="4-6">REMOTE_KVS</text>
-
-          <rect class="bx l1" data-hi="2,3" x="200" y="190" width="150" height="110" rx="8"/>
-          <text class="b" x="212" y="212">LMCache server</text>
-          <text class="sm" x="212" y="232">LOOKUP locks chunks</text>
-          <rect class="bx l2" x="212" y="244" width="36" height="26" rx="4"/><text class="sm" x="221" y="262">L2</text>
-          <path id="scheduler-h-pf-m" class="ln" data-hi="3" d="M250 257H268" marker-end="url(#ar)"/>
-          <g class="fl1" data-show="3-"><rect x="272" y="246" width="20" height="22" rx="3"/><rect x="296" y="246" width="20" height="22" rx="3"/><rect x="320" y="246" width="20" height="22" rx="3"/></g>
-          <text class="sm" x="212" y="290">L2 → L1 prefetch</text>
-
-          <path id="scheduler-h-data-m" class="ln" data-hi="5" d="M330 300V356" marker-end="url(#ar)"/>
-          <text class="sm" x="322" y="326" text-anchor="end" data-hi="5">copy L1 → GPU</text>
-          <path id="scheduler-h-ret-m" class="ln" data-hi="5" d="M140 306V340H230V356" marker-end="url(#ar)"/>
-
-          <rect class="bx gpu" data-hi="5" x="200" y="356" width="150" height="90" rx="8"/>
-          <text class="b" x="212" y="378">Worker</text>
-          <text class="mono" data-hi="5" x="212" y="398">start_load_kv</text>
-          <g class="fgpu" data-show="5-"><rect x="212" y="410" width="22" height="20" rx="3"/><rect x="238" y="410" width="22" height="20" rx="3"/><rect x="264" y="410" width="22" height="20" rx="3"/><rect x="290" y="410" width="22" height="20" rx="3"/></g>
-
-          <path id="scheduler-h-done-m" class="ln" data-hi="6" d="M200 401H160" marker-end="url(#ar)"/>
-          <rect class="bx" data-hi="6,7" x="10" y="356" width="150" height="90" rx="8"/>
-          <text class="mono" x="22" y="378">finished_recving</text>
-          <text class="mono" x="22" y="394">_kv_req_ids</text>
-          <rect class="facc" x="22" y="406" width="40" height="22" rx="4" data-show="6"/><text class="w b" x="36" y="422" data-show="6">R</text>
-          <text class="sm" x="68" y="422">a set of IDs</text>
-
-          <path id="scheduler-h-run-m" class="ln" data-hi="7" d="M85 446V486" marker-end="url(#ar)"/>
-          <text class="sm" x="97" y="470" data-hi="7">load done</text>
-          <rect class="bx" data-hi="7" x="10" y="486" width="340" height="64" rx="8"/>
-          <text class="mono b" x="22" y="508">running</text>
-          <text class="sm" x="22" y="534">prefill only the tail, then decode</text>
-          <rect class="facc" x="236" y="498" width="40" height="22" rx="4" data-show="7"/><text class="w b" x="250" y="514" data-show="7">R</text>
-          <text class="sm" x="284" y="514" data-show="7">RUNNING</text>
-
-          <circle class="tok" r="8" data-path="scheduler-h-arr-m" data-step="1"/>
-          <circle class="tok" r="8" data-path="scheduler-h-peek-m" data-step="2" data-dur="700"/>
-          <circle class="tok" r="8" data-path="scheduler-h-look-m" data-step="2" data-dur="700" data-delay="800"/>
-          <circle class="tok" r="8" data-path="scheduler-h-none-m" data-step="3"/>
-          <circle class="tok l2" r="7" data-path="scheduler-h-pf-m" data-step="3" data-delay="600"/>
-          <circle class="tok" r="8" data-path="scheduler-h-park-m" data-step="4"/>
-          <circle class="tok" r="7" data-path="scheduler-h-ret-m" data-step="5" data-dur="700"/>
-          <circle class="tok l1" r="8" data-path="scheduler-h-data-m" data-step="5" data-delay="700"/>
-          <circle class="tok l1" r="8" data-path="scheduler-h-data-m" data-step="5" data-delay="1100"/>
-          <circle class="tok" r="8" data-path="scheduler-h-done-m" data-step="6"/>
-          <circle class="tok" r="8" data-path="scheduler-h-run-m" data-step="7"/>
-        </svg>
-      </div>
-      <ol class="caps">
-        <li><span>A new request R joins the <code>waiting</code> queue with status <code>WAITING</code>.</span></li>
-        <li><span>At the head of the queue, admission checks vLLM's own GPU prefix cache (APC), then asks LMCache about the rest. The LOOKUP is sent without waiting for the reply.</span></li>
-        <li><span>The answer is not ready yet. R is skipped and keeps its place at the front. Meanwhile the server locks the chunks and prefetches the ones found only in L2 into L1.</span></li>
-        <li><span>On a later step LMCache reports a hit. vLLM allocates GPU blocks, sets <code>WAITING_FOR_REMOTE_KVS</code> and parks R in <code>kv_holding_waiting</code>. Admission moves on to the next request.</span></li>
-        <li><span>The plan carries a RETRIEVE op for R. On the worker, after the forward pass for other requests is launched, <code>start_load_kv</code> copies the chunks from L1 into R's GPU blocks.</span></li>
-        <li><span>The worker reports the load finished. R's ID lands in <code>finished_recving_kv_req_ids</code>.</span></li>
-        <li><span>On the next pass the loaded blocks join vLLM's prefix cache, R returns to <code>WAITING</code> and is admitted to <code>running</code> to prefill only the tail.</span></li>
-      </ol>
-    </figure>
   </div></div>
 
   <div class="band"><div class="wrap">
 
-    <section class="sec" id="scheduler-step"><h2>Two limits decide how many requests get in: the token budget and the running slots</h2>
-      <p>Each call to <code>Scheduler.schedule()</code> builds one batch. Each token the batch will compute uses up one unit of the step's <b>token budget</b>. Every request in <code>running</code> takes one <b>running slot</b>. New requests are admitted until one of the two runs out. <span class="src">vllm/v1/core/sched/scheduler.py:828, :1199-1206</span></p>
-      <p class="meta">All paths on this page start at the repository root: <code>lmcache/…</code> is LMCache <code>dev</code>, <code>vllm/…</code> is vLLM <code>main</code>.</p>
-      <div class="two">
-        <div class="card"><span class="tag">Token budget</span><h3><code>max_num_batched_tokens</code></h3><p>How many tokens all requests together may compute in one step; cached tokens are free. <span class="src">vllm/config/scheduler.py:48</span></p></div>
-        <div class="card"><span class="tag">Running slots</span><h3><code>max_num_seqs</code></h3><p>How many requests may be in <code>running</code> at once. <span class="src">vllm/config/scheduler.py:62</span></p></div>
-      </div>
+    <section class="sec" id="scheduler-why"><h2>The problem: KV that arrives on its own schedule</h2>
+      <p>vLLM runs in <b>steps</b>. In each step the scheduler picks which requests run and how many tokens each one computes, the worker runs one forward pass for all of them on the GPU, and the loop starts again. A decoding request computes one token per step, so every request in the batch moves forward only as fast as steps go by. Anything the scheduler stops to wait for, every running request waits for too.</p>
+      <p>LMCache adds KV that is not on the GPU: chunks held by the LMCache server in host memory (L1) or in storage (L2). Getting them takes time the scheduler does not control. A lookup may first have to read chunks from L2, and the KV then has to be copied into GPU memory. The naive design asks LMCache about a request, waits for the answer, waits for the copy, and then runs the request. Every one of those waits would stall the whole batch.</p>
+      <p>vLLM and LMCache split the work so that the scheduler never waits:</p>
+      <ol>
+        <li>The scheduler <b>asks without waiting</b>, and reads the answer on a later step (<a href="#scheduler-poll">Why the lookup never blocks</a>).</li>
+        <li>On a hit, the request gets GPU blocks for the KV and is <b>parked</b> outside the running batch (<a href="#scheduler-states">A hit parks the request</a>).</li>
+        <li>The worker <b>copies the KV in</b> next to the forward pass for the other requests (<a href="#scheduler-hooks">Where LMCache runs inside one step</a>).</li>
+        <li>Once the copy is reported done, the request is admitted and computes <b>only what is left</b>.</li>
+      </ol>
+      <p><b>The running example.</b> As in <a href="journey.html#journey-scenario">Chapter 1</a>, R is a 1,400-token prompt cut into 256-token chunks: five full chunks, c0 to c4, and a 120-token tail. c0 (tokens 0 to 255) is a system prompt still in vLLM’s GPU prefix cache. c1 is in LMCache’s L1, c2 and c3 only in L2, and c4 and the tail are new. So R’s 1,400 tokens split into 256 already on the GPU, 768 loaded by LMCache (c1 to c3) and 376 computed (c4 and the tail): 256 + 768 + 376 = 1,400. <a class="fref" href="#scheduler-hero">Figure 1</a> shows R’s path; the rest of the chapter takes it one stop at a time.</p>
+      <figure class="scene" id="scheduler-hero" data-pace="3800" aria-label="One request with an LMCache hit, from the waiting queue to running">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="A request moves from waiting, through admission and an LMCache lookup, is parked in kv_holding_waiting while the worker loads its KV, then runs">
+            <text class="sm" x="122" y="32">new request</text>
+            <path id="scheduler-h-arr" class="ln" data-hi="1" d="M110 14V50" marker-end="url(#ar)"/>
+
+            <rect class="bx" data-hi="1,3" x="20" y="50" width="180" height="90" rx="8"/>
+            <text class="mono b" x="32" y="72">waiting</text>
+            <rect class="facc" x="32" y="84" width="40" height="22" rx="4" data-show="1-3"/><text class="w b" x="46" y="100" data-show="1-3">R</text>
+            <rect class="fmute" x="78" y="84" width="40" height="22" rx="4"/><rect class="fmute" x="124" y="84" width="40" height="22" rx="4"/>
+            <text class="sm" x="32" y="128" data-show="1-3">R is WAITING</text>
+
+            <rect class="bx" data-hi="2,4,7" x="240" y="50" width="170" height="110" rx="8"/>
+            <text class="b" x="254" y="74">Admission</text>
+            <text class="sm" x="254" y="98">GPU prefix cache (APC)</text>
+            <text class="sm" data-hi="2" x="254" y="118">then LMCache lookup</text>
+            <text class="sm" data-hi="4" x="254" y="138">then allocate blocks</text>
+
+            <rect class="bx l1" data-hi="2,3" x="450" y="50" width="170" height="110" rx="8"/>
+            <text class="b" x="464" y="74">LMCache server</text>
+            <text class="sm" x="464" y="94">LOOKUP locks chunks</text>
+            <rect class="bx l2" x="464" y="106" width="40" height="26" rx="4"/><text class="sm" x="476" y="124">L2</text>
+            <path id="scheduler-h-pf" class="ln" data-hi="3" d="M506 119H530" marker-end="url(#ar)"/>
+            <g class="fl1" data-show="3-"><rect x="534" y="108" width="20" height="22" rx="3"/><rect x="558" y="108" width="20" height="22" rx="3"/><rect x="582" y="108" width="20" height="22" rx="3"/></g>
+            <text class="sm" x="464" y="152">L2 → L1 prefetch</text>
+
+            <path id="scheduler-h-peek" class="ln" data-hi="2" d="M200 78H240" marker-end="url(#ar)"/>
+            <path id="scheduler-h-look" class="ln" data-hi="2" d="M410 78H450" marker-end="url(#ar)"/>
+            <text class="sm" x="430" y="70" text-anchor="middle">lookup</text>
+            <path id="scheduler-h-none" class="ln" data-hi="3" d="M240 128H200" marker-end="url(#ar)"/>
+            <text class="sm" x="220" y="154" text-anchor="middle" data-hi="3">not yet</text>
+            <path id="scheduler-h-park" class="ln" data-hi="4" d="M300 160V180H110V200" marker-end="url(#ar)"/>
+            <text class="sm" x="120" y="195" data-hi="4">hit: park</text>
+            <path id="scheduler-h-data" class="ln" data-hi="5" d="M568 160V182H380V200" marker-end="url(#ar)"/>
+            <text class="sm" x="418" y="196" data-hi="5">copy L1 → GPU</text>
+
+            <rect class="bx" data-hi="4,5,7" x="20" y="200" width="180" height="90" rx="8"/>
+            <text class="mono b" x="32" y="222">kv_holding_waiting</text>
+            <rect class="facc" x="32" y="234" width="40" height="22" rx="4" data-show="4-6"/><text class="w b" x="46" y="250" data-show="4-6">R</text>
+            <text class="sm" x="80" y="250" data-show="4-6">holds GPU blocks</text>
+            <text class="mono" x="32" y="278" data-show="4-6">WAITING_FOR_REMOTE_KVS</text>
+
+            <path id="scheduler-h-ret" class="ln" data-hi="5" d="M200 245H240" marker-end="url(#ar)"/>
+            <rect class="bx gpu" data-hi="5" x="240" y="200" width="170" height="90" rx="8"/>
+            <text class="b" x="254" y="222">Worker</text>
+            <text class="mono" data-hi="5" x="254" y="242">start_load_kv</text>
+            <g class="fgpu" data-show="5-"><rect x="254" y="256" width="22" height="20" rx="3"/><rect x="280" y="256" width="22" height="20" rx="3"/><rect x="306" y="256" width="22" height="20" rx="3"/><rect x="332" y="256" width="22" height="20" rx="3"/></g>
+
+            <path id="scheduler-h-done" class="ln" data-hi="6" d="M410 245H450" marker-end="url(#ar)"/>
+            <rect class="bx" data-hi="6,7" x="450" y="200" width="170" height="90" rx="8"/>
+            <text class="mono" x="464" y="222">finished_recving</text>
+            <text class="mono" x="464" y="238">_kv_req_ids</text>
+            <rect class="facc" x="464" y="252" width="40" height="22" rx="4" data-show="6"/><text class="w b" x="478" y="268" data-show="6">R</text>
+            <text class="sm" x="512" y="268">a set of IDs</text>
+
+            <path id="scheduler-h-run" class="ln" data-hi="7" d="M110 290V375H240" marker-end="url(#ar)"/>
+            <text class="sm" x="120" y="366" data-hi="7">load done</text>
+            <rect class="bx" data-hi="7" x="240" y="340" width="380" height="70" rx="8"/>
+            <text class="mono b" x="254" y="364">running</text>
+            <text class="sm" x="254" y="390">prefill only the tail, then decode</text>
+            <rect class="facc" x="500" y="356" width="40" height="22" rx="4" data-show="7"/><text class="w b" x="514" y="372" data-show="7">R</text>
+            <text class="sm" x="548" y="372" data-show="7">RUNNING</text>
+
+            <circle class="tok" r="8" data-path="scheduler-h-arr" data-step="1"/>
+            <circle class="tok" r="8" data-path="scheduler-h-peek" data-step="2" data-dur="700"/>
+            <circle class="tok" r="8" data-path="scheduler-h-look" data-step="2" data-dur="700" data-delay="800"/>
+            <circle class="tok" r="8" data-path="scheduler-h-none" data-step="3"/>
+            <circle class="tok l2" r="7" data-path="scheduler-h-pf" data-step="3" data-delay="600"/>
+            <circle class="tok" r="8" data-path="scheduler-h-park" data-step="4"/>
+            <circle class="tok" r="7" data-path="scheduler-h-ret" data-step="5" data-dur="700"/>
+            <circle class="tok l1" r="8" data-path="scheduler-h-data" data-step="5" data-delay="700"/>
+            <circle class="tok l1" r="8" data-path="scheduler-h-data" data-step="5" data-delay="1100"/>
+            <circle class="tok" r="8" data-path="scheduler-h-done" data-step="6"/>
+            <circle class="tok" r="8" data-path="scheduler-h-run" data-step="7"/>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 560" role="img" aria-label="A request moves from waiting, through admission and an LMCache lookup, is parked in kv_holding_waiting while the worker loads its KV, then runs">
+            <text class="sm" x="93" y="20">new request</text>
+            <path id="scheduler-h-arr-m" class="ln" data-hi="1" d="M85 4V40" marker-end="url(#ar)"/>
+
+            <rect class="bx" data-hi="1,3" x="10" y="40" width="140" height="90" rx="8"/>
+            <text class="mono b" x="22" y="62">waiting</text>
+            <rect class="facc" x="22" y="74" width="36" height="22" rx="4" data-show="1-3"/><text class="w b" x="34" y="90" data-show="1-3">R</text>
+            <rect class="fmute" x="62" y="74" width="36" height="22" rx="4"/><rect class="fmute" x="102" y="74" width="36" height="22" rx="4"/>
+            <text class="sm" x="22" y="118" data-show="1-3">R is WAITING</text>
+
+            <rect class="bx" data-hi="2,4,7" x="204" y="40" width="146" height="100" rx="8"/>
+            <text class="b" x="214" y="62">Admission</text>
+            <text class="sm" x="214" y="84">GPU prefix cache (APC)</text>
+            <text class="sm" data-hi="2" x="214" y="104">then LMCache lookup</text>
+            <text class="sm" data-hi="4" x="214" y="124">then allocate blocks</text>
+
+            <path id="scheduler-h-peek-m" class="ln" data-hi="2" d="M150 62H204" marker-end="url(#ar)"/>
+            <path id="scheduler-h-none-m" class="ln" data-hi="3" d="M204 120H150" marker-end="url(#ar)"/>
+            <text class="sm" x="177" y="96" text-anchor="middle" data-hi="3">not yet</text>
+            <path id="scheduler-h-look-m" class="ln" data-hi="2" d="M290 140V190" marker-end="url(#ar)"/>
+            <text class="sm" x="298" y="170">lookup</text>
+            <path id="scheduler-h-park-m" class="ln" data-hi="4" d="M220 140V166H85V190" marker-end="url(#ar)"/>
+            <text class="sm" x="97" y="184" data-hi="4">hit: park</text>
+
+            <rect class="bx" data-hi="4,5,7" x="10" y="190" width="150" height="116" rx="8"/>
+            <text class="mono b" x="22" y="212">kv_holding_waiting</text>
+            <rect class="facc" x="22" y="222" width="40" height="22" rx="4" data-show="4-6"/><text class="w b" x="36" y="238" data-show="4-6">R</text>
+            <text class="sm" x="22" y="262" data-show="4-6">holds GPU blocks</text>
+            <text class="mono" x="22" y="282" data-show="4-6">WAITING_FOR_</text>
+            <text class="mono" x="22" y="298" data-show="4-6">REMOTE_KVS</text>
+
+            <rect class="bx l1" data-hi="2,3" x="200" y="190" width="150" height="110" rx="8"/>
+            <text class="b" x="212" y="212">LMCache server</text>
+            <text class="sm" x="212" y="232">LOOKUP locks chunks</text>
+            <rect class="bx l2" x="212" y="244" width="36" height="26" rx="4"/><text class="sm" x="221" y="262">L2</text>
+            <path id="scheduler-h-pf-m" class="ln" data-hi="3" d="M250 257H268" marker-end="url(#ar)"/>
+            <g class="fl1" data-show="3-"><rect x="272" y="246" width="20" height="22" rx="3"/><rect x="296" y="246" width="20" height="22" rx="3"/><rect x="320" y="246" width="20" height="22" rx="3"/></g>
+            <text class="sm" x="212" y="290">L2 → L1 prefetch</text>
+
+            <path id="scheduler-h-data-m" class="ln" data-hi="5" d="M330 300V356" marker-end="url(#ar)"/>
+            <text class="sm" x="322" y="326" text-anchor="end" data-hi="5">copy L1 → GPU</text>
+            <path id="scheduler-h-ret-m" class="ln" data-hi="5" d="M140 306V340H230V356" marker-end="url(#ar)"/>
+
+            <rect class="bx gpu" data-hi="5" x="200" y="356" width="150" height="90" rx="8"/>
+            <text class="b" x="212" y="378">Worker</text>
+            <text class="mono" data-hi="5" x="212" y="398">start_load_kv</text>
+            <g class="fgpu" data-show="5-"><rect x="212" y="410" width="22" height="20" rx="3"/><rect x="238" y="410" width="22" height="20" rx="3"/><rect x="264" y="410" width="22" height="20" rx="3"/><rect x="290" y="410" width="22" height="20" rx="3"/></g>
+
+            <path id="scheduler-h-done-m" class="ln" data-hi="6" d="M200 401H160" marker-end="url(#ar)"/>
+            <rect class="bx" data-hi="6,7" x="10" y="356" width="150" height="90" rx="8"/>
+            <text class="mono" x="22" y="378">finished_recving</text>
+            <text class="mono" x="22" y="394">_kv_req_ids</text>
+            <rect class="facc" x="22" y="406" width="40" height="22" rx="4" data-show="6"/><text class="w b" x="36" y="422" data-show="6">R</text>
+            <text class="sm" x="68" y="422">a set of IDs</text>
+
+            <path id="scheduler-h-run-m" class="ln" data-hi="7" d="M85 446V486" marker-end="url(#ar)"/>
+            <text class="sm" x="97" y="470" data-hi="7">load done</text>
+            <rect class="bx" data-hi="7" x="10" y="486" width="340" height="64" rx="8"/>
+            <text class="mono b" x="22" y="508">running</text>
+            <text class="sm" x="22" y="534">prefill only the tail, then decode</text>
+            <rect class="facc" x="236" y="498" width="40" height="22" rx="4" data-show="7"/><text class="w b" x="250" y="514" data-show="7">R</text>
+            <text class="sm" x="284" y="514" data-show="7">RUNNING</text>
+
+            <circle class="tok" r="8" data-path="scheduler-h-arr-m" data-step="1"/>
+            <circle class="tok" r="8" data-path="scheduler-h-peek-m" data-step="2" data-dur="700"/>
+            <circle class="tok" r="8" data-path="scheduler-h-look-m" data-step="2" data-dur="700" data-delay="800"/>
+            <circle class="tok" r="8" data-path="scheduler-h-none-m" data-step="3"/>
+            <circle class="tok l2" r="7" data-path="scheduler-h-pf-m" data-step="3" data-delay="600"/>
+            <circle class="tok" r="8" data-path="scheduler-h-park-m" data-step="4"/>
+            <circle class="tok" r="7" data-path="scheduler-h-ret-m" data-step="5" data-dur="700"/>
+            <circle class="tok l1" r="8" data-path="scheduler-h-data-m" data-step="5" data-delay="700"/>
+            <circle class="tok l1" r="8" data-path="scheduler-h-data-m" data-step="5" data-delay="1100"/>
+            <circle class="tok" r="8" data-path="scheduler-h-done-m" data-step="6"/>
+            <circle class="tok" r="8" data-path="scheduler-h-run-m" data-step="7"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li>R joins the <code>waiting</code> queue with status <code>WAITING</code>.</li>
+          <li>When R reaches admission, vLLM finds c0’s 256 tokens in its own GPU prefix cache (APC) and sends LMCache a LOOKUP for the rest. It does not wait for the reply.</li>
+          <li>The answer is not ready, so R is skipped and keeps its place at the front. Meanwhile the server locks c1 in L1 and prefetches c2 and c3 from L2 into L1.</li>
+          <li>On a later step LMCache reports the hit: 768 more tokens. vLLM allocates GPU blocks for them, sets <code>WAITING_FOR_REMOTE_KVS</code> and parks R in <code>kv_holding_waiting</code>. Admission moves on.</li>
+          <li>The step’s plan carries a RETRIEVE for R. On the worker, after the forward pass for the other requests is launched, <code>start_load_kv</code> has the server copy c1 to c3 from L1 into R’s blocks.</li>
+          <li>The worker reports the load finished, and R’s ID lands in <code>finished_recving_kv_req_ids</code>.</li>
+          <li>On the next pass the loaded blocks join vLLM’s prefix cache, R returns to <code>WAITING</code>, and it is admitted to <code>running</code> to prefill its last 376 tokens.</li>
+        </ol>
+        <figcaption>R’s path through vLLM when LMCache has part of its prompt. The scheduler never waits: R waits instead, first in <code>waiting</code>, then parked with its blocks while the worker loads its KV.</figcaption>
+      </figure>
+      <p class="meta">All paths on this page start at the repository root: <code>lmcache/…</code> is LMCache <code>dev</code>, <code>vllm/…</code> is vLLM <code>main</code>. A path that starts with neither is in the same repository as the one before it.</p>
+    </section>
+
+    <section class="sec" id="scheduler-step"><h2>What one step can take: a token budget and running slots</h2>
+      <p>Before LMCache comes in, look at the limits it has to work within. vLLM does not run requests one at a time, and it does not prefill a whole prompt in one go. Each step builds one batch from many requests, and two limits bound it. <span class="src">vllm/v1/core/sched/scheduler.py:828, :1199-1206</span></p>
+      <ul>
+        <li>The <b>token budget</b>, <code>max_num_batched_tokens</code>, is how many tokens all requests together may compute in the step. A decoding request computes 1 token, a prefill computes prompt tokens, and tokens whose KV is already cached are not computed at all, so they cost nothing. <span class="src">vllm/config/scheduler.py:48</span></li>
+        <li>The <b>running slots</b>, <code>max_num_seqs</code>, is how many requests may be in the <code>running</code> queue at once. <span class="src">vllm/config/scheduler.py:62</span></li>
+      </ul>
+      <p>If you set neither flag, the defaults depend on the GPU: <span class="src">vllm/engine/arg_utils.py:3087-3118</span></p>
       <table>
         <thead><tr><th>GPU memory</th><th>Token budget, <code>vllm serve</code></th><th>Token budget, <code>LLM</code> class</th><th>Running slots</th></tr></thead>
         <tbody>
-          <tr><td>≥ 160 GB (B200 class)</td><td>16384</td><td>16384</td><td>1024</td></tr>
-          <tr><td>≥ 70 GB, not A100 (H100 class)</td><td>8192</td><td>16384</td><td>1024</td></tr>
-          <tr><td>Anything else</td><td>2048</td><td>8192</td><td>256</td></tr>
+          <tr><td>≥ 160 GB (B200 class)</td><td>16,384</td><td>16,384</td><td>1,024</td></tr>
+          <tr><td>≥ 70 GB, not A100 (H100 class)</td><td>8,192</td><td>16,384</td><td>1,024</td></tr>
+          <tr><td>Anything else</td><td>2,048</td><td>8,192</td><td>256</td></tr>
         </tbody>
       </table>
-      <p class="meta">Defaults when you set neither flag. <span class="src">vllm/engine/arg_utils.py:3087-3118</span></p>
-
-      <figure class="scene" id="scheduler-budget-scene" aria-label="Spending one step's token budget">
+      <p>The scheduler spends the budget in a fixed order. <b>Running requests go first</b>: each takes the tokens it needs next, capped by what is left of the budget and by <code>long_prefill_token_threshold</code> if that is set. <b>Then waiting requests</b>, in queue order, until the budget or the slots run out. <b>Chunked prefill</b>, on by default, lets a long prompt take whatever budget is left and continue in the next step instead of waiting for a step with room for all of it. <span class="src">vllm/v1/core/sched/scheduler.py:877, :912-917 · vllm/config/scheduler.py:166</span></p>
+      <p><b>Work it out for one step.</b> Take a GPU from the last row: a budget of 2,048 tokens and 256 slots. Running are 40 decoding requests and P, a long prompt halfway through its prefill. Waiting, in order, are R, then B (900 tokens, nothing cached), then C and D. <a class="fref" href="#scheduler-budget-scene">Figure 2</a> steps through it:</p>
+      <ul>
+        <li>the 40 decodes take 40 × 1 = 40 tokens, leaving 2,008;</li>
+        <li>P’s next chunk takes 1,200, leaving 808;</li>
+        <li>R’s LMCache hit is ready, so R starts an async load. That costs 0 tokens, and R parks outside <code>running</code>;</li>
+        <li>B takes the 808 tokens left and joins <code>running</code>, with 92 more to compute next step;</li>
+        <li>the budget is now 0, so C and D wait. Only 42 of 256 slots are in use: in this step, tokens were the limit.</li>
+      </ul>
+      <figure class="scene" id="scheduler-budget-scene" aria-label="Spending the token budget of one step">
         <div class="stage">
-          <svg class="dk" viewBox="0 0 900 384" role="img" aria-label="A 2048-token budget bar filled by 40 decodes, a running prefill and a new request, while a request with an LMCache hit parks at no token cost">
-            <text class="b" x="40" y="28" data-show="1-5">Token budget, this step: 2048</text><text class="b" x="40" y="28" data-show="6">Token budget, next step: 2048</text>
+          <svg class="dk" viewBox="0 0 900 384" role="img" aria-label="A 2,048-token budget bar filled by 40 decodes, a running prefill and a new request, while R, which has an LMCache hit, parks at no token cost">
+            <text class="b" x="40" y="28" data-show="1-5">Token budget, this step: 2,048</text><text class="b" x="40" y="28" data-show="6">Token budget, next step: 2,048</text>
             <text class="sm" x="860" y="28" text-anchor="end" data-show="1">used 40</text>
-            <text class="sm" x="860" y="28" text-anchor="end" data-show="2-3">used 1240</text>
-            <text class="sm" x="860" y="28" text-anchor="end" data-show="4-5">used 2048: full</text>
+            <text class="sm" x="860" y="28" text-anchor="end" data-show="2-3">used 1,240</text>
+            <text class="sm" x="860" y="28" text-anchor="end" data-show="4-5">used 2,048: full</text>
             <rect class="bx" x="40" y="40" width="820" height="40" rx="5"/>
             <rect class="fink" data-show="1-5" x="40" y="40" width="16" height="40" rx="3"/>
             <rect class="fink" data-show="2-5" x="57" y="40" width="479" height="40" opacity=".55"/>
             <rect class="facc" data-show="4-5" x="537" y="40" width="323" height="40" rx="3"/>
             <text class="sm" data-show="1-5" x="40" y="98">40 decodes</text>
-            <text class="sm" data-show="2-5" x="296" y="98" text-anchor="middle">P: next prefill chunk, 1200</text>
+            <text class="sm" data-show="2-5" x="296" y="98" text-anchor="middle">P: next prefill chunk, 1,200</text>
             <text class="sm" data-show="4-5" x="698" y="98" text-anchor="middle">B: first 808 of 900</text>
             <g data-show="6">
-              <rect class="facc" x="40" y="40" width="93" height="40" rx="3"/>
-              <text class="sm" x="40" y="98">A: 232 to prefill</text>
-              <text class="sm" x="150" y="65">next step: A's load has finished; the rest of the budget goes to the other requests as usual</text>
+              <rect class="facc" x="40" y="40" width="154" height="40" rx="3"/>
+              <text class="sm" x="40" y="98">R: 376 to prefill</text>
+              <text class="sm" x="208" y="65">next step: R’s load has finished; the rest of the budget goes to the others as usual</text>
             </g>
 
             <rect class="grp" x="40" y="130" width="270" height="236" rx="8"/>
@@ -237,11 +268,11 @@
             <rect class="bx" data-hi="1" x="54" y="166" width="242" height="36" rx="6"/><text x="66" y="189">40 decoding requests</text>
             <rect class="bx" data-hi="2" x="54" y="210" width="242" height="36" rx="6"/><text x="66" y="233">P: long prompt, mid-prefill</text>
             <rect class="bx" data-show="4-" data-hi="4" x="54" y="254" width="242" height="36" rx="6"/><text data-show="4-" x="66" y="277">B: new, prefilling</text>
-            <rect class="bx" data-show="6" data-hi="6" x="54" y="298" width="242" height="36" rx="6"/><text data-show="6" x="66" y="321">A: prefill the tail</text>
+            <rect class="bx" data-show="6" data-hi="6" x="54" y="298" width="242" height="36" rx="6"/><text data-show="6" x="66" y="321">R: prefill the tail</text>
 
             <rect class="grp" x="330" y="130" width="270" height="236" rx="8"/>
             <text class="b" x="344" y="152">Waiting</text>
-            <g data-show="1-2"><rect class="bx" x="344" y="166" width="242" height="36" rx="6"/><text x="356" y="189">A: 1000 tokens, 768 in LMCache</text></g>
+            <g data-show="1-2"><rect class="bx" x="344" y="166" width="242" height="36" rx="6"/><text x="356" y="189">R: 1,400 tokens, 1,024 cached</text></g>
             <g data-show="1-3"><rect class="bx" x="344" y="210" width="242" height="36" rx="6"/><text x="356" y="233">B: 900 tokens, no hit</text></g>
             <rect class="bx" data-hi="5" x="344" y="254" width="242" height="36" rx="6"/><text x="356" y="277">C</text>
             <rect class="bx" data-hi="5" x="344" y="298" width="242" height="36" rx="6"/><text x="356" y="321">D</text>
@@ -249,9 +280,9 @@
 
             <rect class="grp l1" x="620" y="130" width="240" height="236" rx="8"/>
             <text class="b" x="634" y="152">Parked: loading from LMCache</text>
-            <g data-show="3-5"><rect class="bx l1" data-hi="3" x="634" y="166" width="212" height="58" rx="6"/><text x="646" y="189">A: 0 tokens this step</text><text class="sm" x="646" y="210">has GPU blocks, no slot</text></g>
+            <g data-show="3-5"><rect class="bx l1" data-hi="3" x="634" y="166" width="212" height="58" rx="6"/><text x="646" y="189">R: 0 tokens this step</text><text class="sm" x="646" y="210">has GPU blocks, no slot</text></g>
             <text class="sm" data-show="1-2" x="740" y="260" text-anchor="middle">empty</text>
-            <text class="sm" data-show="6" x="740" y="260" text-anchor="middle">A left: load finished</text>
+            <text class="sm" data-show="6" x="740" y="260" text-anchor="middle">R left: load finished</text>
 
             <path id="scheduler-budget-a" class="ln dash soft" data-show="3" d="M586 184H634" marker-end="url(#ar)"/>
             <path id="scheduler-budget-b" class="ln dash soft" data-show="4" d="M344 228H320V272H296" marker-end="url(#ar)"/>
@@ -260,22 +291,22 @@
             <circle class="tok" r="8" data-path="scheduler-budget-b" data-step="4"/>
             <circle class="tok l1" r="8" data-path="scheduler-budget-a2" data-step="6"/>
           </svg>
-          <svg class="ph" viewBox="0 0 360 534" role="img" aria-label="A 2048-token budget bar filled by 40 decodes, a running prefill and a new request, while a request with an LMCache hit parks at no token cost">
-            <text class="b" x="10" y="20" data-show="1-5">Token budget, this step: 2048</text><text class="b" x="10" y="20" data-show="6">Token budget, next step: 2048</text>
+          <svg class="ph" viewBox="0 0 360 534" role="img" aria-label="A 2,048-token budget bar filled by 40 decodes, a running prefill and a new request, while R, which has an LMCache hit, parks at no token cost">
+            <text class="b" x="10" y="20" data-show="1-5">Token budget, this step: 2,048</text><text class="b" x="10" y="20" data-show="6">Token budget, next step: 2,048</text>
             <text class="sm" x="350" y="20" text-anchor="end" data-show="1">used 40</text>
-            <text class="sm" x="350" y="20" text-anchor="end" data-show="2-3">used 1240</text>
-            <text class="sm" x="350" y="20" text-anchor="end" data-show="4-5">used 2048: full</text>
+            <text class="sm" x="350" y="20" text-anchor="end" data-show="2-3">used 1,240</text>
+            <text class="sm" x="350" y="20" text-anchor="end" data-show="4-5">used 2,048: full</text>
             <rect class="bx" x="10" y="30" width="340" height="32" rx="5"/>
             <rect class="fink" data-show="1-5" x="10" y="30" width="7" height="32" rx="3"/>
             <rect class="fink" data-show="2-5" x="18" y="30" width="198" height="32" opacity=".55"/>
             <rect class="facc" data-show="4-5" x="217" y="30" width="133" height="32" rx="3"/>
             <text class="sm" data-show="1-5" x="10" y="78">40 decodes</text>
             <text class="sm" data-show="4-5" x="350" y="78" text-anchor="end">B: first 808 of 900</text>
-            <text class="sm" data-show="2-5" x="117" y="96" text-anchor="middle">P: next prefill chunk, 1200</text>
+            <text class="sm" data-show="2-5" x="117" y="96" text-anchor="middle">P: next prefill chunk, 1,200</text>
             <g data-show="6">
-              <rect class="facc" x="10" y="30" width="39" height="32" rx="3"/>
-              <text class="sm" x="10" y="78">A: 232 to prefill</text>
-              <text class="sm" x="58" y="50">next step: A's load has finished</text>
+              <rect class="facc" x="10" y="30" width="64" height="32" rx="3"/>
+              <text class="sm" x="10" y="78">R: 376 to prefill</text>
+              <text class="sm" x="84" y="50">next step: R’s load has finished</text>
             </g>
 
             <rect class="grp" x="10" y="106" width="340" height="160" rx="8"/>
@@ -286,21 +317,21 @@
             <rect class="bx" data-hi="1" x="22" y="134" width="300" height="28" rx="6"/><text x="34" y="153">40 decoding requests</text>
             <rect class="bx" data-hi="2" x="22" y="166" width="300" height="28" rx="6"/><text x="34" y="185">P: long prompt, mid-prefill</text>
             <rect class="bx" data-show="4-" data-hi="4" x="22" y="198" width="300" height="28" rx="6"/><text data-show="4-" x="34" y="217">B: new, prefilling</text>
-            <rect class="bx" data-show="6" data-hi="6" x="22" y="230" width="300" height="28" rx="6"/><text data-show="6" x="34" y="249">A: prefill the tail</text>
+            <rect class="bx" data-show="6" data-hi="6" x="22" y="230" width="300" height="28" rx="6"/><text data-show="6" x="34" y="249">R: prefill the tail</text>
 
             <rect class="grp" x="10" y="276" width="340" height="160" rx="8"/>
             <text class="b" x="24" y="296">Waiting</text>
             <text class="sm" data-show="5" x="336" y="296" text-anchor="end">wait for the next step</text>
-            <g data-show="1-2"><rect class="bx" x="22" y="304" width="300" height="28" rx="6"/><text x="34" y="323">A: 1000 tokens, 768 in LMCache</text></g>
+            <g data-show="1-2"><rect class="bx" x="22" y="304" width="300" height="28" rx="6"/><text x="34" y="323">R: 1,400 tokens, 1,024 cached</text></g>
             <g data-show="1-3"><rect class="bx" x="22" y="336" width="300" height="28" rx="6"/><text x="34" y="355">B: 900 tokens, no hit</text></g>
             <rect class="bx" data-hi="5" x="22" y="368" width="300" height="28" rx="6"/><text x="34" y="387">C</text>
             <rect class="bx" data-hi="5" x="22" y="400" width="300" height="28" rx="6"/><text x="34" y="419">D</text>
 
             <rect class="grp l1" x="10" y="446" width="340" height="80" rx="8"/>
             <text class="b" x="24" y="466">Parked: loading from LMCache</text>
-            <g data-show="3-5"><rect class="bx l1" data-hi="3" x="22" y="474" width="300" height="44" rx="6"/><text x="34" y="492">A: 0 tokens this step</text><text class="sm" x="34" y="510">has GPU blocks, no slot</text></g>
+            <g data-show="3-5"><rect class="bx l1" data-hi="3" x="22" y="474" width="300" height="44" rx="6"/><text x="34" y="492">R: 0 tokens this step</text><text class="sm" x="34" y="510">has GPU blocks, no slot</text></g>
             <text class="sm" data-show="1-2" x="172" y="502" text-anchor="middle">empty</text>
-            <text class="sm" data-show="6" x="172" y="502" text-anchor="middle">A left: load finished</text>
+            <text class="sm" data-show="6" x="172" y="502" text-anchor="middle">R left: load finished</text>
 
             <path id="scheduler-budget-a-m" class="ln dash soft" data-show="3" d="M322 318H338V496H326" marker-end="url(#ar)"/>
             <path id="scheduler-budget-b-m" class="ln dash soft" data-show="4" d="M322 350H338V212H326" marker-end="url(#ar)"/>
@@ -311,35 +342,412 @@
           </svg>
         </div>
         <ol class="caps">
-          
-          <li><b>Running requests go first.</b> Each decoding request takes 1 token: 40 tokens in total. <span class="src">vllm/v1/core/sched/scheduler.py:877</span></li>
-          <li>P's next prefill chunk takes 1200 tokens: what is left of its prompt, capped by the remaining budget and by <code>long_prefill_token_threshold</code> if set. 808 tokens of budget are left. <span class="src">scheduler.py:912-917</span></li>
-          <li><b>Then waiting requests, in order.</b> A's lookup finds 768 tokens in LMCache, so A starts an async load. That costs <b>0 tokens</b> this step. A gets GPU blocks for the load and parks as <code>WAITING_FOR_REMOTE_KVS</code>, outside <code>running</code>. <span class="src">scheduler.py:1470-1473, :1729-1756</span></li>
-          <li>B has nothing cached. With chunked prefill (the default), B takes the 808 tokens left and joins <code>running</code>. It continues next step. Without chunked prefill, B would not fit and admission would stop here. <span class="src">scheduler.py:1519-1533</span></li>
-          <li>The budget is spent, so admission stops: C and D wait. Only 42 of 256 slots are used. Here <b>tokens</b> were the limit, not slots. With many short requests it is the other way round. <span class="src">scheduler.py:1203-1206</span></li>
-          <li><b>Next step:</b> A's load has finished. Requests holding blocks are admitted before any other waiting request. A only needs to prefill the 232 tokens LMCache did not have, instead of 1000. <span class="src">scheduler.py:1209-1212</span></li>
+          <li><b>Running requests go first.</b> Each of the 40 decoding requests computes 1 token: 40 tokens, leaving 2,008. <span class="src">vllm/v1/core/sched/scheduler.py:877</span></li>
+          <li>P, mid-prefill, takes its next chunk of 1,200 tokens: what is left of its prompt, capped by the remaining budget and by <code>long_prefill_token_threshold</code> if set. 2,008 − 1,200 = 808 tokens are left. <span class="src">scheduler.py:912-917</span></li>
+          <li><b>Then waiting requests, in order.</b> R has 256 tokens in APC and 768 more in LMCache, so it starts an async load. That costs <b>0 tokens</b>: R gets GPU blocks and parks as <code>WAITING_FOR_REMOTE_KVS</code>, outside <code>running</code>. <span class="src">scheduler.py:1470-1473, :1729-1756</span></li>
+          <li>B has nothing cached. With chunked prefill (the default), B takes the 808 tokens left, joins <code>running</code>, and finishes its other 92 next step. Without chunked prefill, B would not fit and admission would stop here. <span class="src">scheduler.py:1519-1533</span></li>
+          <li>The budget is spent, so admission stops: C and D wait. Only 42 of 256 slots are used, so here <b>tokens</b> were the limit, not slots. With many short requests it is the other way round. <span class="src">scheduler.py:1203-1206</span></li>
+          <li><b>Next step:</b> suppose R’s load has finished. Requests holding blocks are admitted before any other waiting request, and R computes only 1,400 − 1,024 = 376 tokens. <span class="src">scheduler.py:1209-1212</span></li>
         </ol>
+        <figcaption>One scheduler step with a 2,048-token budget. R’s hit costs the step nothing; B’s prefill fills what is left.</figcaption>
       </figure>
-
+      <p>R’s hit changes what R costs the batch, not just how long R waits. Without LMCache, R would compute 1,400 − 256 = 1,144 tokens of prefill, spread over steps by chunked prefill, and hold a running slot from its first step. With the hit, it uses no budget and no slot while it loads, then 376 tokens once it is admitted. It still holds GPU blocks during the load, for its first 1,024 tokens (APC’s 256 are shared; the 768 to load get new blocks), and admission first checks that all 1,400 tokens would fit, because <code>scheduler_reserve_full_isl</code> is on by default. It also starts computing at least one step later than it would have otherwise. <span class="src">vllm/v1/core/sched/scheduler.py:1643 · vllm/v1/core/kv_cache_manager.py:586 · vllm/config/scheduler.py:232</span></p>
       <h3>What stops admission of waiting requests</h3>
+      <p>Admission of waiting requests ends at the first of these. Two of them stop it before the next request is even looked up, which matters later, in <a href="#scheduler-practice">What this means for latency and hit rate</a>.</p>
       <ol class="flow">
-        <li><div><b>A running request was preempted this step.</b> vLLM ran out of KV blocks for <code>running</code>, so no waiting request is admitted at all. Waiting requests never preempt running ones. <span class="src">scheduler.py:1169-1170</span></div></li>
-        <li><div><b>The running slots are full</b> (<code>len(running) ≥ max_num_active_seqs</code>). Admission stops before the next request is even looked up, so LMCache is not asked. <span class="src">scheduler.py:1201-1206</span></div></li>
+        <li><div><b>A running request was preempted this step.</b> vLLM ran out of KV blocks for <code>running</code>, so no waiting request is admitted at all. Waiting requests never preempt running ones. <span class="src">vllm/v1/core/sched/scheduler.py:1169-1170</span></div></li>
+        <li><div><b>The running slots are full</b> (<code>len(running) ≥ max_num_active_seqs</code>, which defaults to <code>max_num_seqs</code>). Admission stops before the next request is looked up, so LMCache is not asked. <span class="src">scheduler.py:154, :1201-1206</span></div></li>
         <li><div><b>The token budget is spent.</b> Also checked before the lookup. <span class="src">scheduler.py:1203-1206</span></div></li>
-        <li><div><b>The request at the head cannot get KV blocks.</b> Requests behind it wait too. A request with an LMCache hit must also fit beside the blocks already reserved by other in-flight loads, so loads cannot fill the cache and deadlock. <span class="src">scheduler.py:1629-1638, :1664-1672</span></div></li>
+        <li><div><b>The request at the head cannot get KV blocks.</b> Requests behind it wait too. A request with an LMCache hit must also fit beside the blocks already reserved by other in-flight loads, so that loads cannot fill the cache and deadlock. <span class="src">scheduler.py:1629-1638, :1664-1672</span></div></li>
         <li><div><b>The <code>--max-async-kv-loads-per-step</code> limit is reached</b> (off by default). The count includes LMCache loads. A request with a hit that would exceed it waits at the head of <code>waiting</code>, and admission stops for this step. <span class="src">scheduler.py:1457-1466, :1734</span></div></li>
       </ol>
-
-      <h3>What an LMCache hit costs the batch</h3>
-      <div class="compare">
-        <div><h3>No hit</h3><p>A 1000-token prompt costs 1000 budget tokens, spread over one or more steps by chunked prefill. It takes a running slot from its first step.</p></div>
-        <div class="pick"><h3>768 tokens from LMCache</h3><p><b>0</b> budget tokens and no slot while it loads. Then <b>232</b> budget tokens once it is admitted. It does hold GPU blocks for the whole prompt during the load, and it starts computing at least one step later.</p></div>
-      </div>
-      <p>How a request's lookup result reaches the scheduler is below, in <a href="#scheduler-poll" data-jump="scheduler-poll">LOOKUP is one way</a>. The hooks the connector runs inside each step are listed in the next section.</p>
     </section>
 
-    <section class="sec" id="scheduler-hooks"><h2>LMCache answers a fixed list of hooks, in a fixed order</h2>
-      <p>vLLM registers a built-in <code>LMCacheMPConnector</code>. At import it prefers the class from the installed <code>lmcache</code> package and falls back to its own copy; <code>LMCACHE_USE_UPSTREAM_MP</code> forces the copy. So the LMCache version in the image is the code that runs. <span class="src">vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py:2317</span></p>
+    <section class="sec" id="scheduler-lookup"><h2>Asking LMCache: the lookup starts where APC stops</h2>
+      <p>R has reached the head of <code>waiting</code>, and the step has budget and slots left. Before computing anything, vLLM needs to know how much of R’s KV already exists, and where.</p>
+      <p>vLLM looks in its own cache first. <b>APC</b> (automatic prefix caching) keeps the GPU blocks of earlier requests and finds them by hashing the prompt block by block. For R it finds c0: 256 tokens, already in GPU memory. A hit that is already on the GPU is free, so vLLM only needs LMCache for what comes after it.</p>
+      <p>The naive lookup would ask LMCache about the whole prompt from token 0. That repeats work: the server would look up, lock and possibly prefetch chunks that vLLM will never read, because APC already has them. So the scheduler passes its block-aligned APC hit to the connector’s <code>get_num_new_matched_tokens</code>, and the connector starts the lookup there, floored to an LMCache chunk boundary. LMCache keeps KV in whole chunks, so a lookup can only start on a chunk boundary. <span class="src">vllm/v1/core/sched/scheduler.py:1283-1291 · lmcache/integration/vllm/lmcache_mp_connector.py:1601</span></p>
+      <p><b>Work it out for R.</b> R’s APC hit, 256, is already on a chunk boundary, so the lookup starts at 256. The end is the prompt length floored to whole chunks, because by default only full chunks are stored or looked up: 1,400 ÷ 256 = 5.47, so 5 × 256 = 1,280. R’s LOOKUP therefore covers tokens 256 to 1,280, which is c1 to c4. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:899, :902</span></p>
+      <p>The start does not always land on the end of the APC hit. Suppose APC had held 384 tokens instead. 384 floored to a chunk is 256, so the lookup would still start at 256, and tokens 256 to 383 would be both on the GPU and in the looked-up range. <a class="fref" href="#scheduler-lookup-fig">Figure 3</a> shows this case. Chunks below the start are only touched, to keep them recent in LMCache, not locked or prefetched. <span class="src">lmcache/v1/multiprocess/modules/lookup.py:508</span> Later, the retrieve skips the tokens APC already has, 384 − 256 = 128 of them, so that it never writes into blocks APC shares with other requests (see <a href="#scheduler-hooks">Where LMCache runs inside one step</a>). <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:681</span></p>
+      <figure class="fig" id="scheduler-lookup-fig">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 220" role="img" aria-label="A prompt bar: the APC hit is block-aligned, the lookup starts at the chunk boundary below it, the LMCache hit ends at H, the rest is computed">
+            <path class="ln dash soft" d="M40 74V66H186V74"/>
+            <text class="sm" x="113" y="56" text-anchor="middle">touched, not locked</text>
+            <path class="ln" d="M194 74V66H640V74"/>
+            <text class="sm" x="417" y="56" text-anchor="middle">locked, prefetched from L2 if needed</text>
+            <rect class="bx" x="40" y="80" width="820" height="34" rx="4"/>
+            <rect class="fgpu" x="40" y="80" width="225" height="34" rx="4" opacity=".85"/>
+            <rect class="fl1" x="265" y="80" width="375" height="34"/>
+            <g class="ln soft"><path d="M190 80V114M340 80V114M490 80V114M640 80V114M790 80V114"/></g>
+            <path class="ln" d="M265 140V118" marker-end="url(#ar)"/>
+            <text class="sm" x="272" y="152">APC hit h (block-aligned)</text>
+            <path class="ln" d="M190 180V118" marker-end="url(#ar)"/>
+            <text class="sm" x="198" y="182">lookup start = h floored to a chunk</text>
+            <path class="ln" d="M640 140V118" marker-end="url(#ar)"/>
+            <text class="sm" x="646" y="152">H: end of the LMCache hit</text>
+            <text class="sm" x="715" y="102" text-anchor="middle">computed by vLLM</text>
+            <rect class="fgpu" x="420" y="196" width="14" height="14" rx="3" opacity=".85"/><text class="sm" x="440" y="208">already on GPU</text>
+            <rect class="fl1" x="550" y="196" width="14" height="14" rx="3"/><text class="sm" x="570" y="208">loaded by LMCache</text>
+            <rect class="bx" x="690" y="196" width="14" height="14" rx="3"/><text class="sm" x="710" y="208">prefilled by vLLM</text>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 248" role="img" aria-label="A prompt bar: the APC hit is block-aligned, the lookup starts at the chunk boundary below it, the LMCache hit ends at H, the rest is computed">
+            <text class="sm" x="39" y="30" text-anchor="middle">touched,</text>
+            <text class="sm" x="39" y="44" text-anchor="middle">not locked</text>
+            <path class="ln dash soft" d="M10 60V54H69V60"/>
+            <text class="sm" x="167" y="30" text-anchor="middle">locked, prefetched</text>
+            <text class="sm" x="167" y="44" text-anchor="middle">from L2 if needed</text>
+            <path class="ln" d="M75 60V54H259V60"/>
+            <rect class="bx" x="10" y="66" width="340" height="36" rx="4"/>
+            <rect class="fgpu" x="10" y="66" width="93" height="36" rx="4" opacity=".85"/>
+            <rect class="fl1" x="103" y="66" width="156" height="36"/>
+            <g class="ln soft"><path d="M72 66V102M134 66V102M197 66V102M259 66V102M321 66V102"/></g>
+            <text class="sm" x="287" y="81" text-anchor="middle">computed</text>
+            <text class="sm" x="287" y="96" text-anchor="middle">by vLLM</text>
+            <path class="ln" d="M259 124V106" marker-end="url(#ar)"/>
+            <text class="sm" x="259" y="138" text-anchor="middle">H: end of the LMCache hit</text>
+            <path class="ln" d="M103 152V106" marker-end="url(#ar)"/>
+            <text class="sm" x="110" y="157">APC hit h (block-aligned)</text>
+            <path class="ln" d="M72 184V106" marker-end="url(#ar)"/>
+            <text class="sm" x="79" y="188">lookup start = h floored to a chunk</text>
+            <rect class="fgpu" x="10" y="203" width="14" height="14" rx="3" opacity=".85"/><text class="sm" x="30" y="215">already on GPU</text>
+            <rect class="fl1" x="170" y="203" width="14" height="14" rx="3"/><text class="sm" x="190" y="215">loaded by LMCache</text>
+            <rect class="bx" x="10" y="227" width="14" height="14" rx="3"/><text class="sm" x="30" y="239">prefilled by vLLM</text>
+          </svg>
+        </div>
+        <figcaption>The variant where APC holds h = 384 tokens. The lookup starts at h floored to a chunk, 256, so c1 is locked even though APC has its first 128 tokens; c0 is only touched. If the APC hit later shrinks below the start, LMCache drops the lookup and looks up again from token 0. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1601, :1646</span></figcaption>
+      </figure>
+      <p>When the answer arrives, the connector turns it into what vLLM asked for: how many tokens <i>beyond</i> the APC hit it can load. LMCache counts its hit from token 0, so for R that is 1,024 − 256 = <b>768</b>. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1692</span></p>
+      <div class="callout"><b>Every LMCache hit is an async load</b>
+        <p><code>get_num_new_matched_tokens</code> returns a pair: the tokens to load, and whether the load is asynchronous. LMCache returns <code>need_to_load &gt; 0</code> as the second value, so every hit goes through <code>WAITING_FOR_REMOTE_KVS</code> and never through vLLM’s synchronous-load path. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1730</span></p>
+      </div>
+      <h3>A full-prompt hit must leave one token to compute</h3>
+      <p>R’s hit ends at 1,024, well short of 1,400. But if LMCache held a whole prompt, vLLM would still have to run its last token: the logits of the last prompt token produce the first output token. vLLM caps its own APC hit at the prompt length minus one for this reason. For an LMCache hit, who removes the last token depends on the model. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1596, :1706-1728</span></p>
+      <table>
+        <thead><tr><th>Model</th><th>LMCache reports, for a P-token prompt</th></tr></thead>
+        <tbody>
+          <tr><td>Plain attention</td><td>All P; vLLM recomputes the last one. <span class="src">vllm/v1/core/sched/scheduler.py:4127</span></td></tr>
+          <tr><td>Sliding-window groups</td><td>P − 1, or only the full chunks if P − 1 would leave the last block unallocated.</td></tr>
+          <tr><td>Mamba, <code>align</code> or <code>all</code> cache mode</td><td>The lookup itself excludes the last token (<code>reserve_last_token</code>).</td></tr>
+          <tr><td>Bounded sliding-window replay</td><td>The hit floored to a chunk boundary.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="sec" id="scheduler-poll"><h2>Why the lookup never blocks: ask now, read the answer later</h2>
+      <p>R’s LOOKUP has gone out. The scheduler is in the middle of building a batch, and the honest answer for R depends on reading c2 and c3 from L2. When does vLLM learn the answer, and what does it do with R meanwhile?</p>
+      <p>The naive version sends LOOKUP and waits for a reply that carries the hit count. Even the reply alone is a full round trip to the server on the scheduler thread, which is why the adapter does not wait for it. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:913</span> And a hit that includes L2 chunks is worth reporting only once those chunks have actually been read, however long the storage read takes.</p>
+      <p>So the exchange has two messages, and the scheduler waits for neither:</p>
+      <ul>
+        <li><b>LOOKUP</b> starts the work. The server locks the chunks it already has in L1 (c1) and starts a <b>prefetch job</b> that brings the chunks found only in L2 (c2, c3) into L1. Its reply carries no count. <span class="src">lmcache/v1/multiprocess/modules/lookup.py:349</span></li>
+        <li><b>QUERY_PREFETCH_STATUS</b> asks how the job is going. The server answers <code>None</code> while the job runs, and the hit count once it is done, exactly once. <span class="src">lmcache/v1/multiprocess/modules/lookup.py:613</span></li>
+      </ul>
+      <p>On the vLLM side, one <code>LookupState</code> per request runs this exchange with every server: LOOKUP, then a status query as soon as that server acknowledges, re-sent while the answer is <code>None</code>, at most one new query per scheduler check. The replies are handled in callbacks, off the scheduler thread. With several servers, the result is the minimum of their hits. <span class="src">lmcache/integration/vllm/mp_lookup_state.py:69-96</span></p>
+      <p>All the scheduler sees is <code>check_lookup_result</code>: <code>None</code> while any server is still pending, a number once every server has reported. On <code>None</code>, <code>get_num_new_matched_tokens</code> returns <code>(None, True)</code>, and the scheduler calls <code>skip_request</code>. R goes back to the front of <code>waiting</code>, so it is the first request asked on the next step, and admission moves on to B. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:929 · vllm/v1/core/sched/scheduler.py:1300-1305, :1828</span></p>
+      <p><a class="fref" href="#scheduler-poll-scene">Figure 4</a> follows R across three steps. In step N the LOOKUP goes out and R is skipped. While the server reads c2 and c3, every check gets “not yet”. When the job finishes, the status reply brings 1,024, and the next check returns 1,024 − 256 = 768: R is allocated blocks and parked.</p>
+      <figure class="scene" id="scheduler-poll-scene" data-pace="3800" aria-label="How vLLM learns about an LMCache hit across scheduler steps">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 330" role="img" aria-label="Swimlanes for the scheduler thread, background reply callbacks and the LMCache server across three scheduler steps: LOOKUP goes out, status queries return None while the prefetch runs, then the hit count arrives and the request is parked">
+            <text class="sm" x="150" y="24" text-anchor="middle">step N</text>
+            <text class="sm" x="430" y="24" text-anchor="middle">step N+1</text>
+            <text class="sm" x="720" y="24" text-anchor="middle">step N+2</text>
+            <path class="ln dash soft" d="M150 32V300M430 32V300M720 32V300"/>
+            <rect class="grp" x="10" y="44" width="880" height="62" rx="8"/>
+            <rect class="grp" x="10" y="130" width="880" height="50" rx="8"/>
+            <rect class="grp" x="10" y="206" width="880" height="90" rx="8"/>
+            <text class="b" x="22" y="64">Scheduler</text><text class="sm" x="22" y="80">vLLM thread</text>
+            <text class="b" x="22" y="150">Callbacks</text><text class="sm" x="22" y="166">on gRPC replies</text>
+            <text class="b" x="22" y="226">LMCache</text><text class="sm" x="22" y="242">server</text>
+
+            <rect class="bx" data-hi="1" x="96" y="52" width="118" height="46" rx="6"/>
+            <text x="106" y="71" class="b">send LOOKUP</text><text x="106" y="89" class="sm">→ None: skip</text>
+            <rect class="bx" data-show="3-" data-hi="3" x="372" y="52" width="118" height="46" rx="6"/>
+            <text data-show="3-" x="382" y="71" class="b">check again</text><text data-show="3-" x="382" y="89" class="sm">→ None: skip</text>
+            <rect class="bx" data-show="5" data-hi="5" x="650" y="52" width="150" height="46" rx="6"/>
+            <text data-show="5" x="660" y="71" class="b">check → 768</text><text data-show="5" x="660" y="89" class="sm">allocate, park request</text>
+            <rect class="bx on" data-show="6" x="650" y="52" width="150" height="46" rx="6"/>
+            <text data-show="6" x="660" y="71" class="b">check → 0</text><text data-show="6" x="660" y="89" class="sm">runs as a plain miss</text>
+
+            <rect class="bx l1" data-show="2-" data-hi="2" x="190" y="256" width="390" height="28" rx="5"/>
+            <text data-show="2-" x="200" y="275" class="sm">lock L1 hits · prefetch L2 → L1 · job running</text>
+            <rect class="bx" data-show="4-5" data-hi="4" x="586" y="256" width="104" height="28" rx="5"/>
+            <text data-show="4-5" x="596" y="275" class="sm">job done</text>
+
+            <path id="scheduler-poll-lookup" class="ln" data-hi="1" d="M170 98L210 250" marker-end="url(#ar)"/>
+            <text x="196" y="122" class="sm" data-show="1-">LOOKUP</text>
+            <path id="scheduler-poll-ack" data-show="2-" class="ln dash" data-hi="2" d="M240 250L262 182" marker-end="url(#ar)"/>
+            <text x="222" y="214" class="sm" data-show="2-">ack</text>
+            <path id="scheduler-poll-q1" data-show="2-" class="ln" data-hi="2" d="M276 182L300 250" marker-end="url(#ar)"/>
+            <text x="290" y="200" class="sm" data-show="2-">QUERY</text>
+            <path id="scheduler-poll-none" data-show="2-" class="ln dash" data-hi="2" d="M330 250L352 182" marker-end="url(#ar)"/>
+            <text x="344" y="200" class="sm" data-show="2-">None</text>
+            <path id="scheduler-poll-q2" data-show="3-" class="ln" data-hi="3" d="M450 98L480 250" marker-end="url(#ar)"/>
+            <text x="470" y="122" class="sm" data-show="3-">QUERY again</text>
+            <path id="scheduler-poll-hit" data-show="4-5" class="ln" data-hi="4" d="M620 250L640 182" marker-end="url(#ar)"/>
+            <text x="572" y="200" class="sm" data-show="4-5">1,024 tokens</text>
+            <path id="scheduler-poll-read" data-show="5" class="ln dash" data-hi="5" d="M660 156H700V98" marker-end="url(#ar)"/>
+            <text x="612" y="160" class="sm" data-show="4-5">stored</text>
+
+            <g data-show="6">
+              <rect class="bx" x="744" y="214" width="136" height="74" rx="6" style="stroke:var(--acc)"/>
+              <text x="754" y="234" class="b">no reply in</text>
+              <text x="754" y="252" class="b">mq_timeout</text>
+              <text x="754" y="272" class="sm">server unhealthy → 0</text>
+            </g>
+            <path data-show="6" class="ln on" d="M812 212V120H780V98"/>
+
+            <circle class="tok" r="8" data-path="scheduler-poll-lookup" data-step="1"/>
+            <circle class="tok" r="7" data-path="scheduler-poll-ack" data-step="2" data-dur="700"/>
+            <circle class="tok" r="7" data-path="scheduler-poll-q1" data-step="2" data-dur="700" data-delay="800"/>
+            <circle class="tok" r="7" data-path="scheduler-poll-none" data-step="2" data-dur="700" data-delay="1600"/>
+            <circle class="tok" r="8" data-path="scheduler-poll-q2" data-step="3"/>
+            <circle class="tok l1" r="8" data-path="scheduler-poll-hit" data-step="4"/>
+            <circle class="tok l1" r="8" data-path="scheduler-poll-read" data-step="5"/>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 510" role="img" aria-label="Lanes for the scheduler thread, background reply callbacks and the LMCache server, time flowing down across three scheduler steps: LOOKUP goes out, status queries return None while the prefetch runs, then the hit count arrives and the request is parked">
+            <rect class="grp" x="6" y="8" width="112" height="496" rx="8"/>
+            <rect class="grp" x="124" y="8" width="112" height="496" rx="8"/>
+            <rect class="grp" x="242" y="8" width="112" height="496" rx="8"/>
+            <text class="b" x="14" y="30">Scheduler</text><text class="sm" x="14" y="46">vLLM thread</text>
+            <text class="b" x="132" y="30">Callbacks</text><text class="sm" x="132" y="46">on gRPC replies</text>
+            <text class="b" x="250" y="30">LMCache</text><text class="sm" x="250" y="46">server</text>
+            <path class="ln dash soft" d="M6 92H354M6 270H354M6 410H354"/>
+            <text class="sm" x="14" y="106">step N</text>
+            <text class="sm" x="14" y="284">step N+1</text>
+            <text class="sm" x="14" y="424">step N+2</text>
+
+            <rect class="bx" data-hi="1" x="8" y="112" width="108" height="46" rx="6"/>
+            <text x="14" y="131" class="b">send LOOKUP</text><text x="14" y="149" class="sm">→ None: skip</text>
+            <rect class="bx" data-show="3-" data-hi="3" x="8" y="290" width="108" height="46" rx="6"/>
+            <text data-show="3-" x="14" y="309" class="b">check again</text><text data-show="3-" x="14" y="327" class="sm">→ None: skip</text>
+            <rect class="bx" data-show="5" data-hi="5" x="8" y="430" width="108" height="62" rx="6"/>
+            <text data-show="5" x="14" y="449" class="b">check → 768</text><text data-show="5" x="14" y="467" class="sm">allocate,</text><text data-show="5" x="14" y="483" class="sm">park request</text>
+            <rect class="bx on" data-show="6" x="8" y="430" width="108" height="62" rx="6"/>
+            <text data-show="6" x="14" y="449" class="b">check → 0</text><text data-show="6" x="14" y="467" class="sm">runs as a</text><text data-show="6" x="14" y="483" class="sm">plain miss</text>
+
+            <rect class="bx l1" data-show="2-" data-hi="2" x="248" y="184" width="100" height="160" rx="5"/>
+            <text data-show="2-" x="256" y="206" class="sm">lock L1 hits</text>
+            <text data-show="2-" x="256" y="224" class="sm">prefetch</text>
+            <text data-show="2-" x="256" y="240" class="sm">L2 → L1</text>
+            <text data-show="2-" x="256" y="258" class="sm">job running</text>
+            <rect class="bx" data-show="4-5" data-hi="4" x="248" y="350" width="100" height="26" rx="5"/>
+            <text data-show="4-5" x="256" y="368" class="sm">job done</text>
+
+            <path id="scheduler-poll-lookup-m" class="ln" data-hi="1" d="M116 148L248 184" marker-end="url(#ar)"/>
+            <text x="128" y="182" class="sm" data-show="1-">LOOKUP</text>
+            <path id="scheduler-poll-ack-m" data-show="2-" class="ln dash" data-hi="2" d="M248 192L192 206" marker-end="url(#ar)"/>
+            <text x="186" y="210" class="sm" text-anchor="end" data-show="2-">ack</text>
+            <path id="scheduler-poll-q1-m" data-show="2-" class="ln" data-hi="2" d="M192 222L248 236" marker-end="url(#ar)"/>
+            <text x="186" y="226" class="sm" text-anchor="end" data-show="2-">QUERY</text>
+            <path id="scheduler-poll-none-m" data-show="2-" class="ln dash" data-hi="2" d="M248 246L192 260" marker-end="url(#ar)"/>
+            <text x="186" y="262" class="sm" text-anchor="end" data-show="2-">None</text>
+            <path id="scheduler-poll-q2-m" data-show="3-" class="ln" data-hi="3" d="M116 320L248 338" marker-end="url(#ar)"/>
+            <text x="124" y="316" class="sm" data-show="3-">QUERY again</text>
+            <path id="scheduler-poll-hit-m" data-show="4-5" class="ln" data-hi="4" d="M248 366L192 380" marker-end="url(#ar)"/>
+            <text x="186" y="378" class="sm" text-anchor="end" data-show="4-5">1,024 tokens</text>
+            <path id="scheduler-poll-read-m" data-show="5" class="ln dash" data-hi="5" d="M196 384V446H118" marker-end="url(#ar)"/>
+            <text x="186" y="394" class="sm" text-anchor="end" data-show="4-5">stored</text>
+
+            <g data-show="6">
+              <rect class="bx" x="248" y="414" width="100" height="86" rx="6" style="stroke:var(--acc)"/>
+              <text x="256" y="434" class="b">no reply in</text>
+              <text x="256" y="452" class="b">mq_timeout</text>
+              <text x="256" y="472" class="sm">server</text>
+              <text x="256" y="488" class="sm">unhealthy → 0</text>
+            </g>
+            <path data-show="6" class="ln on" d="M248 461H118"/>
+
+            <circle class="tok" r="8" data-path="scheduler-poll-lookup-m" data-step="1"/>
+            <circle class="tok" r="7" data-path="scheduler-poll-ack-m" data-step="2" data-dur="700"/>
+            <circle class="tok" r="7" data-path="scheduler-poll-q1-m" data-step="2" data-dur="700" data-delay="800"/>
+            <circle class="tok" r="7" data-path="scheduler-poll-none-m" data-step="2" data-dur="700" data-delay="1600"/>
+            <circle class="tok" r="8" data-path="scheduler-poll-q2-m" data-step="3"/>
+            <circle class="tok l1" r="8" data-path="scheduler-poll-hit-m" data-step="4"/>
+            <circle class="tok l1" r="8" data-path="scheduler-poll-read-m" data-step="5"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li><b>Step N:</b> <code>get_num_new_matched_tokens</code> sends R’s LOOKUP (tokens 256 to 1,280) and does not wait for the ack. With no result yet it returns <code>(None, True)</code>; vLLM calls <code>skip_request</code> and moves on, and R keeps its place at the front. <span class="src">lmcache_mp_connector.py:1626-1628; vllm/v1/core/sched/scheduler.py:1300-1305</span></li>
+          <li>The server locks c1, which is in L1, and starts a prefetch job for c2 and c3, which are only in L2. Its ack fires a callback off the scheduler thread, which sends QUERY_PREFETCH_STATUS. While the job runs, the server answers <code>None</code>. <span class="src">mp_lookup_state.py:73-90; lmcache/v1/multiprocess/modules/lookup.py:613</span></li>
+          <li><b>Step N+1:</b> the scheduler asks again. <code>check_lookup_result</code> re-sends the query that got <code>None</code> (at most one per check) and returns at once, so R is skipped again. <span class="src">vllm_multi_process_adapter.py:929; mp_lookup_state.py:86-89</span></li>
+          <li>The prefetch finishes: c1 to c3 are in L1 and read-locked. The next status reply carries the hit, 1,024 tokens counted from token 0. The server returns it exactly once and drops the job. <span class="src">lookup.py:613</span></li>
+          <li><b>Step N+2:</b> every server has reported, so the call returns <code>(1,024 − 256, True)</code> = <code>(768, True)</code>. vLLM allocates GPU blocks and parks R as <code>WAITING_FOR_REMOTE_KVS</code>. <span class="src">lmcache_mp_connector.py:1692, :1730</span></li>
+          <li>If a LOOKUP or status query is not answered within <code>mq_timeout</code>, that server is marked unhealthy and every check returns 0. R would run as a plain miss rather than wait forever. <span class="src">vllm_multi_process_adapter.py:929</span></li>
+        </ol>
+        <figcaption>How vLLM learns R’s hit across scheduler steps. The scheduler only ever reads a result that a callback has already stored. How many steps the wait takes depends on how long the L2 read takes.</figcaption>
+      </figure>
+      <p>Why wait for the prefetch before reporting the hit? Because then a hit means “in L1 and locked”. By the time vLLM hears about c2 and c3, they are already in host memory, so the RETRIEVE that copies them to the GPU never waits on L2. The cost falls on R alone: it waits whole scheduler steps, and its hit is seen at the first check after the reply lands, never sooner. A slow L2 read delays only R; the rest of the batch keeps running.</p>
+      <p>Two settings change this. <code>lmcache.mp.nonblocking_lookup_status</code> is on by default, so a check never waits; set to false, each check waits for the status replies already in flight. <code>lmcache.mp.mq_timeout</code> (300 s) bounds each message: a server that misses it is marked unhealthy, and from then on every check returns 0, so requests run as plain misses. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:133-138, :929</span></p>
+      <p class="meta">Paths in this section without a prefix are under <code>lmcache/integration/vllm/</code>.</p>
+    </section>
+
+    <section class="sec" id="scheduler-states"><h2>A hit parks the request; it does not hold up the batch</h2>
+      <p>LMCache has answered 768. R now needs GPU blocks for that KV and a copy from L1 into them. The copy takes at least one step. Where should R wait while it happens?</p>
+      <p>Two naive answers both fail. If R joined <code>running</code> and waited there, it would take a running slot and the scheduler would have to step over it every step. If R stayed in <code>waiting</code> with no blocks, the copy would have nowhere to go. vLLM does neither: it allocates R’s blocks now, so the copy has a destination, and keeps R out of <code>running</code>.</p>
+      <p>Each request has a status, from <code>RequestStatus</code>: <code>WAITING</code>, <code>RUNNING</code>, <code>PREEMPTED</code>, a few <code>FINISHED_*</code> values, and some blocked states. The one that matters here is <code>WAITING_FOR_REMOTE_KVS</code>. <span class="src">vllm/v1/request.py:430</span> When R’s lookup returns a hit, admission: <span class="src">vllm/v1/core/sched/scheduler.py:1729-1756</span></p>
+      <ol class="flow">
+        <li><p>schedules 0 new tokens for R and allocates blocks for its first 1,024 tokens;</p></li>
+        <li><p>sets R’s status to <code>WAITING_FOR_REMOTE_KVS</code>, and sets R’s computed-token count to 1,024 even though the KV has not arrived; nothing reads it until the load finishes;</p></li>
+        <li><p>skips R again, which puts it in a separate queue, <code>kv_holding_waiting</code>, for waiting requests that hold KV blocks. <span class="src">scheduler.py:1180-1191, :1829-1830</span></p></li>
+      </ol>
+      <p>Why a separate queue? Admission stops at the first request that cannot get blocks. A request that already holds blocks must not sit behind such a request: it would keep its memory and make no progress. So <code>kv_holding_waiting</code> is drained before <code>waiting</code> on every step. <span class="src">scheduler.py:262-266, :1209-1212</span></p>
+      <p>When the worker reports R’s load finished, the scheduler adds R’s ID to the set <code>finished_recving_kv_req_ids</code>. <span class="src">scheduler.py:4182-4201</span> On the next pass, <code>_handle_blocked_waiting_request</code> finds the ID, adds the loaded blocks to vLLM’s prefix cache, and sets R back to <code>WAITING</code> (or <code>PREEMPTED</code>, if it had been preempted before). R is then admitted like any request with 1,024 tokens cached, and computes the other 376. <span class="src">scheduler.py:4143, :4078</span> <a class="fref" href="#scheduler-life">Figure 5</a> shows the states R goes through, and where each of its tokens comes from.</p>
+      <figure class="scene" id="scheduler-life" data-pace="3600" aria-label="Request states for one request with an L2 hit, from arrival to finish">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 420" role="img" aria-label="State diagram of WAITING, WAITING_FOR_REMOTE_KVS, RUNNING, PREEMPTED and FINISHED, above a bar showing which prompt tokens come from APC, LMCache and prefill">
+            <path id="scheduler-s-adm" class="ln" data-hi="7" d="M130 60V32H780V60" marker-end="url(#ar)"/>
+            <text class="sm" x="455" y="24" text-anchor="middle" data-hi="7">admitted: a miss, or after the load</text>
+
+            <rect class="bx" data-hi="1-3,6" x="30" y="60" width="200" height="50" rx="8"/>
+            <text class="b" x="130" y="90" text-anchor="middle">WAITING</text>
+            <rect class="bx" data-hi="4,5" x="330" y="60" width="260" height="50" rx="8"/>
+            <text class="b" x="460" y="90" text-anchor="middle">WAITING_FOR_REMOTE_KVS</text>
+            <rect class="bx" data-hi="7,8" x="690" y="60" width="180" height="50" rx="8"/>
+            <text class="b" x="780" y="90" text-anchor="middle">RUNNING</text>
+            <rect class="bx" x="330" y="170" width="260" height="50" rx="8"/>
+            <text class="b" x="460" y="200" text-anchor="middle">PREEMPTED</text>
+            <rect class="bx" data-hi="9" x="690" y="170" width="180" height="50" rx="8"/>
+            <text class="b" x="780" y="200" text-anchor="middle">FINISHED_*</text>
+
+            <path id="scheduler-s-park" class="ln" data-hi="4" d="M230 75H330" marker-end="url(#ar)"/>
+            <text class="sm" x="280" y="68" text-anchor="middle" data-hi="4">hit: park</text>
+            <path id="scheduler-s-back" class="ln" data-hi="6" d="M330 97H230" marker-end="url(#ar)"/>
+            <text class="sm" x="280" y="124" text-anchor="middle" data-hi="6">load done</text>
+            <path id="scheduler-s-loop" class="ln" data-hi="2,3" d="M60 110C60 146 110 146 110 114" marker-end="url(#ar)"/>
+            <text class="sm" x="40" y="160" data-hi="2,3">not yet: ask again</text>
+            <path id="scheduler-s-pre" class="ln soft" d="M720 110L594 184" marker-end="url(#ar)"/>
+            <text class="sm" x="650" y="140" text-anchor="end">preempted</text>
+            <path id="scheduler-s-ret" class="ln soft" d="M330 195H180V114" marker-end="url(#ar)"/>
+            <text class="sm" x="190" y="214">to front of waiting,</text><text class="sm" x="190" y="230">blocks freed</text>
+            <path id="scheduler-s-fin" class="ln" data-hi="9" d="M780 110V170" marker-end="url(#ar)"/>
+            <text class="sm" x="788" y="145" data-hi="9">done</text>
+
+            <text class="sm" x="40" y="262" data-show="2-">R: lookup starts where APC stops, at 256</text>
+            <path class="ln dash" data-show="2-4" d="M190 280V272H640V280"/>
+            <path id="scheduler-s-store" class="ln" data-hi="8" data-show="8-" d="M715 298V262" marker-end="url(#ar)"/>
+            <text class="sm" x="725" y="272" data-show="8-">full chunk stored</text>
+
+            <rect class="bx" x="40" y="300" width="820" height="34" rx="4"/>
+            <rect class="fgpu" x="40" y="300" width="150" height="34" rx="4" data-show="2-"/>
+            <rect class="fl1" x="190" y="300" width="450" height="34" data-show="5" opacity=".45"/>
+            <rect class="fl1" x="190" y="300" width="450" height="34" data-show="6-"/>
+            <rect class="fgpu" x="640" y="300" width="220" height="34" rx="4" data-show="7-" opacity=".45"/>
+            <g class="ln soft"><path d="M190 300V334M340 300V334M490 300V334M640 300V334M790 300V334"/></g>
+
+            <text class="sm" x="115" y="354" text-anchor="middle" data-show="2-">APC: 256 (on GPU)</text>
+            <text class="sm" x="415" y="354" text-anchor="middle" data-show="4-">LMCache: 768 (L1 → GPU)</text>
+            <text class="sm" x="750" y="354" text-anchor="middle" data-show="7-">prefilled: 376</text>
+            <text class="sm" x="40" y="384">R: 1,400 tokens in 256-token chunks</text>
+            <text class="mono" x="860" y="384" text-anchor="end" data-show="1">arrives</text>
+            <text class="mono" x="860" y="384" text-anchor="end" data-show="2">engine step N</text>
+            <text class="mono" x="860" y="384" text-anchor="end" data-show="3">steps N+1, N+2, …</text>
+            <text class="mono" x="860" y="384" text-anchor="end" data-show="4-5">step N+k</text>
+            <text class="mono" x="860" y="384" text-anchor="end" data-show="6-7">step N+k+1</text>
+            <text class="mono" x="860" y="384" text-anchor="end" data-show="8">last prefill step</text>
+            <text class="mono" x="860" y="384" text-anchor="end" data-show="9">after the stores</text>
+
+            <circle class="tok" r="8" data-path="scheduler-s-loop" data-step="2-3"/>
+            <circle class="tok" r="8" data-path="scheduler-s-park" data-step="4"/>
+            <circle class="tok" r="8" data-path="scheduler-s-back" data-step="6"/>
+            <circle class="tok" r="8" data-path="scheduler-s-adm" data-step="7" data-dur="1800"/>
+            <circle class="tok l1" r="8" data-path="scheduler-s-store" data-step="8"/>
+            <circle class="tok" r="8" data-path="scheduler-s-fin" data-step="9"/>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 512" role="img" aria-label="State diagram of WAITING, WAITING_FOR_REMOTE_KVS, RUNNING, PREEMPTED and FINISHED, above a bar showing which prompt tokens come from APC, LMCache and prefill">
+            <rect class="bx" data-hi="1-3,6" x="10" y="50" width="140" height="50" rx="8"/>
+            <text class="b" x="80" y="80" text-anchor="middle">WAITING</text>
+            <rect class="bx" data-hi="4,5" x="210" y="50" width="140" height="50" rx="8"/>
+            <text class="b" x="280" y="71" text-anchor="middle">WAITING_FOR_</text>
+            <text class="b" x="280" y="89" text-anchor="middle">REMOTE_KVS</text>
+            <rect class="bx" x="10" y="190" width="126" height="50" rx="8"/>
+            <text class="b" x="73" y="220" text-anchor="middle">PREEMPTED</text>
+            <rect class="bx" data-hi="7,8" x="224" y="190" width="126" height="50" rx="8"/>
+            <text class="b" x="287" y="220" text-anchor="middle">RUNNING</text>
+            <rect class="bx" data-hi="9" x="224" y="300" width="126" height="50" rx="8"/>
+            <text class="b" x="287" y="330" text-anchor="middle">FINISHED_*</text>
+
+            <path id="scheduler-s-loop-m" class="ln" data-hi="2,3" d="M30 50C30 20 74 20 74 46" marker-end="url(#ar)"/>
+            <text class="sm" x="82" y="30" data-hi="2,3">not yet: ask again</text>
+            <path id="scheduler-s-park-m" class="ln" data-hi="4" d="M150 66H210" marker-end="url(#ar)"/>
+            <text class="sm" x="180" y="58" text-anchor="middle" data-hi="4">hit: park</text>
+            <path id="scheduler-s-back-m" class="ln" data-hi="6" d="M210 88H150" marker-end="url(#ar)"/>
+            <text class="sm" x="180" y="116" text-anchor="middle" data-hi="6">load done</text>
+            <path id="scheduler-s-adm-m" class="ln" data-hi="7" d="M130 100V150H300V190" marker-end="url(#ar)"/>
+            <text class="sm" x="158" y="170" data-hi="7">admitted: a miss,</text>
+            <text class="sm" x="158" y="184" data-hi="7">or after the load</text>
+            <path id="scheduler-s-pre-m" class="ln soft" d="M224 215H136" marker-end="url(#ar)"/>
+            <text class="sm" x="180" y="207" text-anchor="middle">preempted</text>
+            <path id="scheduler-s-ret-m" class="ln soft" d="M50 190V104" marker-end="url(#ar)"/>
+            <text class="sm" x="10" y="262">to front of waiting,</text><text class="sm" x="10" y="278">blocks freed</text>
+            <path id="scheduler-s-fin-m" class="ln" data-hi="9" d="M287 240V300" marker-end="url(#ar)"/>
+            <text class="sm" x="295" y="274" data-hi="9">done</text>
+
+            <text class="sm" x="10" y="370" data-show="2-">R: lookup starts where APC stops, at 256</text>
+            <path class="ln dash" data-show="2-4" d="M72 394V386H259V394"/>
+            <path id="scheduler-s-store-m" class="ln" data-hi="8" data-show="8-" d="M290 408V382" marker-end="url(#ar)"/>
+            <text class="sm" x="284" y="402" text-anchor="end" data-show="8-">full chunk stored</text>
+
+            <rect class="bx" x="10" y="410" width="340" height="32" rx="4"/>
+            <rect class="fgpu" x="10" y="410" width="62" height="32" rx="4" data-show="2-"/>
+            <rect class="fl1" x="72" y="410" width="187" height="32" data-show="5" opacity=".45"/>
+            <rect class="fl1" x="72" y="410" width="187" height="32" data-show="6-"/>
+            <rect class="fgpu" x="259" y="410" width="91" height="32" rx="4" data-show="7-" opacity=".45"/>
+            <g class="ln soft"><path d="M72 410V442M134 410V442M197 410V442M259 410V442M321 410V442"/></g>
+
+            <text class="sm" x="41" y="460" text-anchor="middle" data-show="2-">APC: 256</text>
+            <text class="sm" x="41" y="474" text-anchor="middle" data-show="2-">(on GPU)</text>
+            <text class="sm" x="165" y="460" text-anchor="middle" data-show="4-">LMCache: 768</text>
+            <text class="sm" x="165" y="474" text-anchor="middle" data-show="4-">(L1 → GPU)</text>
+            <text class="sm" x="305" y="460" text-anchor="middle" data-show="7-">prefilled:</text>
+            <text class="sm" x="305" y="474" text-anchor="middle" data-show="7-">376</text>
+            <text class="sm" x="10" y="500">R: 1,400 tokens</text>
+            <text class="mono" x="350" y="500" text-anchor="end" data-show="1">arrives</text>
+            <text class="mono" x="350" y="500" text-anchor="end" data-show="2">engine step N</text>
+            <text class="mono" x="350" y="500" text-anchor="end" data-show="3">steps N+1, N+2, …</text>
+            <text class="mono" x="350" y="500" text-anchor="end" data-show="4-5">step N+k</text>
+            <text class="mono" x="350" y="500" text-anchor="end" data-show="6-7">step N+k+1</text>
+            <text class="mono" x="350" y="500" text-anchor="end" data-show="8">last prefill step</text>
+            <text class="mono" x="350" y="500" text-anchor="end" data-show="9">after the stores</text>
+
+            <circle class="tok" r="8" data-path="scheduler-s-loop-m" data-step="2-3"/>
+            <circle class="tok" r="8" data-path="scheduler-s-park-m" data-step="4"/>
+            <circle class="tok" r="8" data-path="scheduler-s-back-m" data-step="6"/>
+            <circle class="tok" r="8" data-path="scheduler-s-adm-m" data-step="7" data-dur="1800"/>
+            <circle class="tok l1" r="8" data-path="scheduler-s-store-m" data-step="8"/>
+            <circle class="tok" r="8" data-path="scheduler-s-fin-m" data-step="9"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li><b>Arrives.</b> R enters <code>waiting</code> as <code>WAITING</code>.</li>
+          <li><b>Reaches admission (step N).</b> APC has 256 tokens, c0. LMCache is asked from token 256, and the server starts loading c2 and c3 from L2 into L1. The answer is “not yet”, so R is skipped.</li>
+          <li><b>Waits.</b> Each step asks again, first. Other requests run normally.</li>
+          <li><b>Hit ready.</b> LMCache reports 1,024 − 256 = 768 tokens. vLLM allocates blocks, schedules 0 tokens, and parks R as <code>WAITING_FOR_REMOTE_KVS</code>. A RETRIEVE is planned.</li>
+          <li><b>Load.</b> The forward pass runs for other requests while LMCache copies c1 to c3 from L1 into R’s GPU blocks.</li>
+          <li><b>Load done.</b> The worker reports it. On the next pass the blocks join vLLM’s prefix cache and R returns to <code>WAITING</code>.</li>
+          <li><b>Prefill the rest.</b> Only tokens 1,024 to 1,399 are scheduled, under the token budget. R is <code>RUNNING</code>.</li>
+          <li><b>First token.</b> The last prefill chunk samples it. c4 is now complete and is stored at the end of the step; the 120-token tail is not.</li>
+          <li><b>Finish.</b> Blocks with a pending store stay allocated until the stores finish. A request that stored nothing frees its blocks at once.</li>
+        </ol>
+        <figcaption>R’s states, and where each of its 1,400 tokens comes from. A preempted request (faint path) frees its blocks and starts again from <code>waiting</code>.</figcaption>
+      </figure>
+      <p>One path in the figure is not part of R’s story: <b>preemption</b>. When <code>running</code> runs out of KV blocks, vLLM takes a running request out, frees all its blocks, and puts it at the front of <code>waiting</code>, to start again from token 0. It then gets a fresh LMCache lookup and a fresh request tracker, so its stored prompt chunks can be loaded again. <span class="src">scheduler.py:2093 · lmcache/integration/vllm/lmcache_mp_connector.py:2350</span></p>
+      <p>For reference, the queues and the set:</p>
+      <table>
+        <thead><tr><th>Name</th><th>Holds</th><th>Source</th></tr></thead>
+        <tbody>
+          <tr><td><code>waiting</code></td><td>New, skipped and preempted requests</td><td><span class="src">vllm/v1/core/sched/scheduler.py:262</span></td></tr>
+          <tr><td><code>kv_holding_waiting</code></td><td>Waiting requests that already hold KV blocks, such as R while its load runs. Drained first.</td><td><span class="src">:266</span></td></tr>
+          <tr><td><code>async_kv_waiting</code></td><td>Requests that may load KV asynchronously, kept apart only when one of the opt-in load limits is set (see <a href="#scheduler-unused">Four scheduler options LMCache does not use</a>)</td><td><span class="src">:269, :3172</span></td></tr>
+          <tr><td><code>finished_recving_kv_req_ids</code></td><td>IDs of loads the workers reported finished (a set)</td><td><span class="src">:294</span></td></tr>
+        </tbody>
+      </table>
+      <p>A parked request holds blocks but is not in <code>running</code>, so it does not count against <code>max_num_seqs</code>.</p>
+    </section>
+
+    <section class="sec" id="scheduler-hooks"><h2>Where LMCache runs inside one step: the connector hooks</h2>
+      <p>Parking and polling happen on the scheduler. The copy itself happens on the worker, the process that owns the GPU. How does one step tie the two together, and when exactly does R’s KV move?</p>
+      <p>vLLM talks to an external KV store through a <b>KV connector</b>: a fixed set of methods, or <b>hooks</b>, that the scheduler and the worker call at fixed points in a step. LMCache implements them in <code>LMCacheMPConnector</code>, one instance on the scheduler side and one per worker. vLLM ships a built-in <code>LMCacheMPConnector</code> too: at import it prefers the class from the installed <code>lmcache</code> package and falls back to its own copy, and <code>LMCACHE_USE_UPSTREAM_MP</code> forces the copy. So the LMCache version in the image is the code that runs. <span class="src">vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py:2317</span></p>
+      <p>Follow the step after R is parked. On the scheduler, <code>build_connector_meta</code> adds a RETRIEVE for R’s tokens 256 to 1,024 to the step’s plan, and the plan goes to the worker with the batch. On the worker, <code>bind_connector_metadata</code> records a CUDA event, the forward pass for the other requests is launched, and only then does <code>start_load_kv</code> submit R’s retrieve. <code>wait_for_save</code> submits the step’s stores, and <code>get_finished</code> reports finished loads and stores back to the scheduler. <a class="fref" href="#scheduler-tl">Figure 6</a> shows the order.</p>
       <figure class="scene" id="scheduler-tl" data-pace="3800" aria-label="One engine step: the connector hooks in order on the scheduler and the worker">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 620" role="img" aria-label="Timeline of one engine step, time flowing down: scheduler hooks on the left, worker hooks on the right">
@@ -396,7 +804,7 @@
             <circle class="tok" r="8" data-path="scheduler-t-out" data-step="3" data-delay="500"/>
             <circle class="tok" r="8" data-path="scheduler-t-back" data-step="7" data-delay="800"/>
           </svg>
-          <svg class="ph" viewBox="0 0 360 676" role="img" aria-label="Timeline of one engine step, time flowing down: scheduler hooks first, then worker hooks, then the scheduler's update">
+          <svg class="ph" viewBox="0 0 360 676" role="img" aria-label="Timeline of one engine step, time flowing down: scheduler hooks first, then worker hooks, then the update on the scheduler">
             <rect class="grp" x="6" y="6" width="348" height="204" rx="10"/>
             <text class="b" x="18" y="28">Scheduler</text><text class="sm" x="96" y="28">engine core, plans the step</text>
 
@@ -464,7 +872,16 @@
           <li><span><code>wait_for_save</code> submits the step's stores and returns at once. <code>get_finished</code> reports finished loads and stores back to the scheduler.</span></li>
           <li><span>The scheduler appends sampled tokens, frees finished requests, and records finished loads for the next step's admission.</span></li>
         </ol>
+        <figcaption>One engine step, time flowing down. LMCache’s loads and stores are submitted after the forward pass is launched, and the scheduler hears about finished ones in the step’s output.</figcaption>
       </figure>
+      <p>Why start the load after the forward pass is launched, not before it? vLLM does load before the forward for <i>synchronous</i> loads, because that step’s forward needs their KV. An asynchronous load is not needed until a later step, so vLLM starts it after the forward to keep its submission off the step’s critical path. <span class="src">vllm/v1/worker/gpu/kv_connector.py:232-236, :276-284</span></p>
+      <p>Copying into GPU memory while a forward pass runs is safe here for three reasons:</p>
+      <ul>
+        <li>the retrieve waits only for GPU work recorded before the bind event, not for this step’s forward; <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1121-1143</span></li>
+        <li>it writes R’s blocks, and R is not running, so no request in the batch reads them this step;</li>
+        <li>it skips the first <code>num_vllm_hit_tokens − start</code> tokens of its range, so blocks shared through APC are never overwritten. For R that is 256 − 256 = 0; in the 384-token variant above it would be 128. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:681</span></li>
+      </ul>
+      <p>The per-layer hooks, <code>wait_for_layer_load</code> and <code>save_kv_layer</code>, do nothing: LMCache does not pipeline its loads layer by layer. The full list, for reference:</p>
       <table>
         <thead><tr><th>Hook</th><th>When vLLM calls it</th><th>What LMCache does</th></tr></thead>
         <tbody>
@@ -483,386 +900,14 @@
         </tbody>
       </table>
       <p class="meta">Bare <code>:line</code> numbers are in <code>lmcache/integration/vllm/lmcache_mp_connector.py</code>.</p>
-      <h3>Loads start after the forward is launched, and touch nothing it reads</h3>
-      <div class="cards">
-        <div class="card"><span class="tag">sync loads</span><p>vLLM's <code>pre_forward</code> starts loads before the model runs, but only synchronous ones. <span class="src">vllm/v1/worker/gpu/kv_connector.py:232</span></p></div>
-        <div class="card"><span class="tag">async loads (LMCache)</span><p>Start in <code>post_forward</code>, after the forward is submitted, followed by <code>wait_for_save</code> and <code>get_transfer_results</code>. <span class="src">vllm/v1/worker/gpu/kv_connector.py:276</span></p></div>
-        <div class="card"><span class="tag">safe to overlap</span><p>The retrieve waits only for GPU work before the bind event. It writes blocks no running request reads this step, and skips the first <code>num_vllm_hit_tokens</code> so APC-shared blocks are never overwritten. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:681</span></p></div>
-      </div>
     </section>
 
-    <section class="sec" id="scheduler-states"><h2>A hit parks the request; it does not hold up the batch</h2>
-      <p>States say what a request is doing; queues decide when the scheduler looks at it again. The states that matter here come from <code>RequestStatus</code>. <span class="src">vllm/v1/request.py:430</span></p>
-      <figure class="scene" id="scheduler-life" data-pace="3600" aria-label="Request states for one request with an L2 hit, from arrival to finish">
-        <div class="stage">
-          <svg class="dk" viewBox="0 0 900 420" role="img" aria-label="State diagram of WAITING, WAITING_FOR_REMOTE_KVS, RUNNING, PREEMPTED and FINISHED, above a bar showing which prompt tokens come from APC, LMCache and prefill">
-            <path id="scheduler-s-adm" class="ln" data-hi="7" d="M130 60V32H780V60" marker-end="url(#ar)"/>
-            <text class="sm" x="455" y="24" text-anchor="middle" data-hi="7">admitted: a miss, or after the load</text>
-
-            <rect class="bx" data-hi="1-3,6" x="30" y="60" width="200" height="50" rx="8"/>
-            <text class="b" x="130" y="90" text-anchor="middle">WAITING</text>
-            <rect class="bx" data-hi="4,5" x="330" y="60" width="260" height="50" rx="8"/>
-            <text class="b" x="460" y="90" text-anchor="middle">WAITING_FOR_REMOTE_KVS</text>
-            <rect class="bx" data-hi="7,8" x="690" y="60" width="180" height="50" rx="8"/>
-            <text class="b" x="780" y="90" text-anchor="middle">RUNNING</text>
-            <rect class="bx" x="330" y="170" width="260" height="50" rx="8"/>
-            <text class="b" x="460" y="200" text-anchor="middle">PREEMPTED</text>
-            <rect class="bx" data-hi="9" x="690" y="170" width="180" height="50" rx="8"/>
-            <text class="b" x="780" y="200" text-anchor="middle">FINISHED_*</text>
-
-            <path id="scheduler-s-park" class="ln" data-hi="4" d="M230 75H330" marker-end="url(#ar)"/>
-            <text class="sm" x="280" y="68" text-anchor="middle" data-hi="4">hit: park</text>
-            <path id="scheduler-s-back" class="ln" data-hi="6" d="M330 97H230" marker-end="url(#ar)"/>
-            <text class="sm" x="280" y="124" text-anchor="middle" data-hi="6">load done</text>
-            <path id="scheduler-s-loop" class="ln" data-hi="2,3" d="M60 110C60 146 110 146 110 114" marker-end="url(#ar)"/>
-            <text class="sm" x="40" y="160" data-hi="2,3">not yet: ask again</text>
-            <path id="scheduler-s-pre" class="ln soft" d="M720 110L594 184" marker-end="url(#ar)"/>
-            <text class="sm" x="650" y="140" text-anchor="end">preempted</text>
-            <path id="scheduler-s-ret" class="ln soft" d="M330 195H180V114" marker-end="url(#ar)"/>
-            <text class="sm" x="190" y="214">to front of waiting,</text><text class="sm" x="190" y="230">blocks freed</text>
-            <path id="scheduler-s-fin" class="ln" data-hi="9" d="M780 110V170" marker-end="url(#ar)"/>
-            <text class="sm" x="788" y="145" data-hi="9">done</text>
-
-            <text class="sm" x="40" y="262" data-show="2-">lookup starts at the chunk boundary below the APC hit</text>
-            <path class="ln dash" data-show="2-4" d="M190 280V272H640V280"/>
-            <path id="scheduler-s-store" class="ln" data-hi="8" data-show="8-" d="M715 298V262" marker-end="url(#ar)"/>
-            <text class="sm" x="725" y="272" data-show="8-">full chunk stored</text>
-
-            <rect class="bx" x="40" y="300" width="820" height="34" rx="4"/>
-            <rect class="fgpu" x="40" y="300" width="225" height="34" rx="4" data-show="2-"/>
-            <rect class="fl1" x="265" y="300" width="375" height="34" data-show="5" opacity=".45"/>
-            <rect class="fl1" x="265" y="300" width="375" height="34" data-show="6-"/>
-            <rect class="fgpu" x="640" y="300" width="220" height="34" rx="4" data-show="7-" opacity=".45"/>
-            <g class="ln soft"><path d="M190 300V334M340 300V334M490 300V334M640 300V334M790 300V334"/></g>
-
-            <text class="sm" x="152" y="354" text-anchor="middle" data-show="2-">APC hit (on GPU)</text>
-            <text class="sm" x="452" y="354" text-anchor="middle" data-show="4-">LMCache hit (L1 → GPU)</text>
-            <text class="sm" x="750" y="354" text-anchor="middle" data-show="7-">prefilled by vLLM</text>
-            <text class="sm" x="40" y="384">one prompt, divided into 256-token chunks</text>
-            <text class="mono" x="860" y="384" text-anchor="end" data-show="1">arrives</text>
-            <text class="mono" x="860" y="384" text-anchor="end" data-show="2">engine step N</text>
-            <text class="mono" x="860" y="384" text-anchor="end" data-show="3">steps N+1, N+2, …</text>
-            <text class="mono" x="860" y="384" text-anchor="end" data-show="4-5">step N+k</text>
-            <text class="mono" x="860" y="384" text-anchor="end" data-show="6-7">step N+k+1</text>
-            <text class="mono" x="860" y="384" text-anchor="end" data-show="8">last prefill step</text>
-            <text class="mono" x="860" y="384" text-anchor="end" data-show="9">after the stores</text>
-
-            <circle class="tok" r="8" data-path="scheduler-s-loop" data-step="2-3"/>
-            <circle class="tok" r="8" data-path="scheduler-s-park" data-step="4"/>
-            <circle class="tok" r="8" data-path="scheduler-s-back" data-step="6"/>
-            <circle class="tok" r="8" data-path="scheduler-s-adm" data-step="7" data-dur="1800"/>
-            <circle class="tok l1" r="8" data-path="scheduler-s-store" data-step="8"/>
-            <circle class="tok" r="8" data-path="scheduler-s-fin" data-step="9"/>
-          </svg>
-          <svg class="ph" viewBox="0 0 360 512" role="img" aria-label="State diagram of WAITING, WAITING_FOR_REMOTE_KVS, RUNNING, PREEMPTED and FINISHED, above a bar showing which prompt tokens come from APC, LMCache and prefill">
-            <rect class="bx" data-hi="1-3,6" x="10" y="50" width="140" height="50" rx="8"/>
-            <text class="b" x="80" y="80" text-anchor="middle">WAITING</text>
-            <rect class="bx" data-hi="4,5" x="210" y="50" width="140" height="50" rx="8"/>
-            <text class="b" x="280" y="71" text-anchor="middle">WAITING_FOR_</text>
-            <text class="b" x="280" y="89" text-anchor="middle">REMOTE_KVS</text>
-            <rect class="bx" x="10" y="190" width="126" height="50" rx="8"/>
-            <text class="b" x="73" y="220" text-anchor="middle">PREEMPTED</text>
-            <rect class="bx" data-hi="7,8" x="224" y="190" width="126" height="50" rx="8"/>
-            <text class="b" x="287" y="220" text-anchor="middle">RUNNING</text>
-            <rect class="bx" data-hi="9" x="224" y="300" width="126" height="50" rx="8"/>
-            <text class="b" x="287" y="330" text-anchor="middle">FINISHED_*</text>
-
-            <path id="scheduler-s-loop-m" class="ln" data-hi="2,3" d="M30 50C30 20 74 20 74 46" marker-end="url(#ar)"/>
-            <text class="sm" x="82" y="30" data-hi="2,3">not yet: ask again</text>
-            <path id="scheduler-s-park-m" class="ln" data-hi="4" d="M150 66H210" marker-end="url(#ar)"/>
-            <text class="sm" x="180" y="58" text-anchor="middle" data-hi="4">hit: park</text>
-            <path id="scheduler-s-back-m" class="ln" data-hi="6" d="M210 88H150" marker-end="url(#ar)"/>
-            <text class="sm" x="180" y="116" text-anchor="middle" data-hi="6">load done</text>
-            <path id="scheduler-s-adm-m" class="ln" data-hi="7" d="M130 100V150H300V190" marker-end="url(#ar)"/>
-            <text class="sm" x="158" y="170" data-hi="7">admitted: a miss,</text>
-            <text class="sm" x="158" y="184" data-hi="7">or after the load</text>
-            <path id="scheduler-s-pre-m" class="ln soft" d="M224 215H136" marker-end="url(#ar)"/>
-            <text class="sm" x="180" y="207" text-anchor="middle">preempted</text>
-            <path id="scheduler-s-ret-m" class="ln soft" d="M50 190V104" marker-end="url(#ar)"/>
-            <text class="sm" x="10" y="262">to front of waiting,</text><text class="sm" x="10" y="278">blocks freed</text>
-            <path id="scheduler-s-fin-m" class="ln" data-hi="9" d="M287 240V300" marker-end="url(#ar)"/>
-            <text class="sm" x="295" y="274" data-hi="9">done</text>
-
-            <text class="sm" x="10" y="370" data-show="2-">lookup starts at the chunk boundary below the APC hit</text>
-            <path class="ln dash" data-show="2-4" d="M72 394V386H259V394"/>
-            <path id="scheduler-s-store-m" class="ln" data-hi="8" data-show="8-" d="M290 408V382" marker-end="url(#ar)"/>
-            <text class="sm" x="284" y="402" text-anchor="end" data-show="8-">full chunk stored</text>
-
-            <rect class="bx" x="10" y="410" width="340" height="32" rx="4"/>
-            <rect class="fgpu" x="10" y="410" width="93" height="32" rx="4" data-show="2-"/>
-            <rect class="fl1" x="103" y="410" width="156" height="32" data-show="5" opacity=".45"/>
-            <rect class="fl1" x="103" y="410" width="156" height="32" data-show="6-"/>
-            <rect class="fgpu" x="259" y="410" width="91" height="32" rx="4" data-show="7-" opacity=".45"/>
-            <g class="ln soft"><path d="M72 410V442M134 410V442M197 410V442M259 410V442M321 410V442"/></g>
-
-            <text class="sm" x="56" y="460" text-anchor="middle" data-show="2-">APC hit</text>
-            <text class="sm" x="56" y="474" text-anchor="middle" data-show="2-">(on GPU)</text>
-            <text class="sm" x="181" y="460" text-anchor="middle" data-show="4-">LMCache hit</text>
-            <text class="sm" x="181" y="474" text-anchor="middle" data-show="4-">(L1 → GPU)</text>
-            <text class="sm" x="305" y="460" text-anchor="middle" data-show="7-">prefilled</text>
-            <text class="sm" x="305" y="474" text-anchor="middle" data-show="7-">by vLLM</text>
-            <text class="sm" x="10" y="500">one prompt, 256-token chunks</text>
-            <text class="mono" x="350" y="500" text-anchor="end" data-show="1">arrives</text>
-            <text class="mono" x="350" y="500" text-anchor="end" data-show="2">engine step N</text>
-            <text class="mono" x="350" y="500" text-anchor="end" data-show="3">steps N+1, N+2, …</text>
-            <text class="mono" x="350" y="500" text-anchor="end" data-show="4-5">step N+k</text>
-            <text class="mono" x="350" y="500" text-anchor="end" data-show="6-7">step N+k+1</text>
-            <text class="mono" x="350" y="500" text-anchor="end" data-show="8">last prefill step</text>
-            <text class="mono" x="350" y="500" text-anchor="end" data-show="9">after the stores</text>
-
-            <circle class="tok" r="8" data-path="scheduler-s-loop-m" data-step="2-3"/>
-            <circle class="tok" r="8" data-path="scheduler-s-park-m" data-step="4"/>
-            <circle class="tok" r="8" data-path="scheduler-s-back-m" data-step="6"/>
-            <circle class="tok" r="8" data-path="scheduler-s-adm-m" data-step="7" data-dur="1800"/>
-            <circle class="tok l1" r="8" data-path="scheduler-s-store-m" data-step="8"/>
-            <circle class="tok" r="8" data-path="scheduler-s-fin-m" data-step="9"/>
-          </svg>
-        </div>
-        <ol class="caps">
-          <li><span><b>Arrives.</b> The request enters <code>waiting</code> as <code>WAITING</code>.</span></li>
-          <li><span><b>Reaches the front (step N).</b> APC finds h tokens. LMCache sends a lookup from the chunk boundary below h; the server starts loading missing chunks from L2 into L1. The answer is "not yet", so the request is skipped.</span></li>
-          <li><span><b>Waits.</b> Each step asks again, first. Other requests run normally.</span></li>
-          <li><span><b>Hit ready.</b> LMCache answers H − h tokens. vLLM allocates blocks, schedules 0 tokens, and parks the request as <code>WAITING_FOR_REMOTE_KVS</code>. A RETRIEVE op is planned.</span></li>
-          <li><span><b>Load.</b> The forward pass runs for other requests while LMCache copies the chunks from L1 into this request's GPU blocks.</span></li>
-          <li><span><b>Load done.</b> The worker reports it. On the next pass the blocks join vLLM's prefix cache and the request returns to <code>WAITING</code>.</span></li>
-          <li><span><b>Prefill the rest.</b> Only tokens after H (at least one) are scheduled, under the token budget. The request is <code>RUNNING</code>.</span></li>
-          <li><span><b>First token.</b> The last prefill chunk samples it. New full chunks are stored at the end of the step.</span></li>
-          <li><span><b>Finish.</b> Blocks with a pending store stay allocated until the stores finish. A request that stored nothing frees its blocks at once.</span></li>
-        </ol>
-      </figure>
-      <div class="two">
-        <div>
-          <h3>Three waiting queues and one set</h3>
-          <table>
-            <thead><tr><th>Name</th><th>Holds</th></tr></thead>
-            <tbody>
-              <tr><td><code>waiting</code></td><td>New, skipped and preempted requests</td></tr>
-              <tr><td><code>kv_holding_waiting</code> <span class="src">vllm/v1/core/sched/scheduler.py:266</span></td><td>Requests that already hold KV blocks, such as those parked for an LMCache load</td></tr>
-              <tr><td><code>async_kv_waiting</code> <span class="src">:269</span></td><td>Connector-flagged async loads; only with the opt-in flags below</td></tr>
-              <tr><td><code>finished_recving_kv_req_ids</code> <span class="src">:294</span></td><td>IDs of loads the workers reported finished (a set)</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <div>
-          <h3>Rules that keep it moving</h3>
-          <ul>
-            <li><code>_enqueue_waiting_request</code> sends every block holder to <code>kv_holding_waiting</code>, which admission drains first. A holder never waits behind a request whose failed allocation ends the scan. <span class="src">vllm/v1/core/sched/scheduler.py:3172</span></li>
-            <li>A "not yet" request goes back to the front of <code>waiting</code>, in order. <span class="src">:1828</span></li>
-            <li><code>_handle_blocked_waiting_request</code> spots the finished ID, caches the loaded blocks, and restores <code>WAITING</code> (or <code>PREEMPTED</code>). <span class="src">:4143, :4078</span></li>
-            <li>A parked request holds blocks but is not in <code>running</code>, so it does not count against <code>max_num_seqs</code>.</li>
-            <li>A preempted request frees all blocks, restarts at token 0 from the front of <code>waiting</code>, and gets a fresh LMCache lookup and tracker. <span class="src">:2093; lmcache/integration/vllm/lmcache_mp_connector.py:2350</span></li>
-          </ul>
-        </div>
-      </div>
-    </section>
-
-    <section class="sec" id="scheduler-lookup"><h2>The lookup starts where APC stops, and never blocks</h2>
-      <p><code>maybe_submit_lookup_request</code> sends LOOKUP without waiting for the ack; the server locks the chunks and starts any L2 prefetch. <code>check_lookup_result</code> returns <code>None</code> until every server has answered, and the scheduler skips a request that gets <code>None</code>. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:838, :929; vllm/v1/core/sched/scheduler.py:1300</span></p>
-      <figure class="fig">
-        <div class="stage">
-          <svg class="dk" viewBox="0 0 900 220" role="img" aria-label="A prompt bar: the APC hit is block-aligned, the lookup starts at the chunk boundary below it, the LMCache hit ends at H, the rest is computed">
-            <path class="ln dash soft" d="M40 74V66H186V74"/>
-            <text class="sm" x="113" y="56" text-anchor="middle">touched, not locked</text>
-            <path class="ln" d="M194 74V66H640V74"/>
-            <text class="sm" x="417" y="56" text-anchor="middle">locked, prefetched from L2 if needed</text>
-            <rect class="bx" x="40" y="80" width="820" height="34" rx="4"/>
-            <rect class="fgpu" x="40" y="80" width="225" height="34" rx="4" opacity=".85"/>
-            <rect class="fl1" x="265" y="80" width="375" height="34"/>
-            <g class="ln soft"><path d="M190 80V114M340 80V114M490 80V114M640 80V114M790 80V114"/></g>
-            <path class="ln" d="M265 140V118" marker-end="url(#ar)"/>
-            <text class="sm" x="272" y="152">APC hit h (block-aligned)</text>
-            <path class="ln" d="M190 180V118" marker-end="url(#ar)"/>
-            <text class="sm" x="198" y="182">lookup start = h floored to a chunk</text>
-            <path class="ln" d="M640 140V118" marker-end="url(#ar)"/>
-            <text class="sm" x="646" y="152">H: end of the LMCache hit</text>
-            <text class="sm" x="715" y="102" text-anchor="middle">computed by vLLM</text>
-            <rect class="fgpu" x="420" y="196" width="14" height="14" rx="3" opacity=".85"/><text class="sm" x="440" y="208">already on GPU</text>
-            <rect class="fl1" x="550" y="196" width="14" height="14" rx="3"/><text class="sm" x="570" y="208">loaded by LMCache</text>
-            <rect class="bx" x="690" y="196" width="14" height="14" rx="3"/><text class="sm" x="710" y="208">prefilled by vLLM</text>
-          </svg>
-          <svg class="ph" viewBox="0 0 360 248" role="img" aria-label="A prompt bar: the APC hit is block-aligned, the lookup starts at the chunk boundary below it, the LMCache hit ends at H, the rest is computed">
-            <text class="sm" x="39" y="30" text-anchor="middle">touched,</text>
-            <text class="sm" x="39" y="44" text-anchor="middle">not locked</text>
-            <path class="ln dash soft" d="M10 60V54H69V60"/>
-            <text class="sm" x="167" y="30" text-anchor="middle">locked, prefetched</text>
-            <text class="sm" x="167" y="44" text-anchor="middle">from L2 if needed</text>
-            <path class="ln" d="M75 60V54H259V60"/>
-            <rect class="bx" x="10" y="66" width="340" height="36" rx="4"/>
-            <rect class="fgpu" x="10" y="66" width="93" height="36" rx="4" opacity=".85"/>
-            <rect class="fl1" x="103" y="66" width="156" height="36"/>
-            <g class="ln soft"><path d="M72 66V102M134 66V102M197 66V102M259 66V102M321 66V102"/></g>
-            <text class="sm" x="287" y="81" text-anchor="middle">computed</text>
-            <text class="sm" x="287" y="96" text-anchor="middle">by vLLM</text>
-            <path class="ln" d="M259 124V106" marker-end="url(#ar)"/>
-            <text class="sm" x="259" y="138" text-anchor="middle">H: end of the LMCache hit</text>
-            <path class="ln" d="M103 152V106" marker-end="url(#ar)"/>
-            <text class="sm" x="110" y="157">APC hit h (block-aligned)</text>
-            <path class="ln" d="M72 184V106" marker-end="url(#ar)"/>
-            <text class="sm" x="79" y="188">lookup start = h floored to a chunk</text>
-            <rect class="fgpu" x="10" y="203" width="14" height="14" rx="3" opacity=".85"/><text class="sm" x="30" y="215">already on GPU</text>
-            <rect class="fl1" x="170" y="203" width="14" height="14" rx="3"/><text class="sm" x="190" y="215">loaded by LMCache</text>
-            <rect class="bx" x="10" y="227" width="14" height="14" rx="3"/><text class="sm" x="30" y="239">prefilled by vLLM</text>
-          </svg>
-        </div>
-        <figcaption>vLLM passes a block-aligned APC hit; LMCache floors it to a chunk boundary and looks up from there. If the APC hit later shrinks below that start, LMCache drops the lookup and looks up again from token 0. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1601</span></figcaption>
-      </figure>
-      <h3>A full-prompt hit must leave one token to compute</h3>
-      <p>vLLM has to run the last prompt token to sample. Who removes it depends on the model. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1706-1728</span></p>
-      <table>
-        <thead><tr><th>Model</th><th>LMCache reports, for a P-token prompt</th></tr></thead>
-        <tbody>
-          <tr><td>Plain attention</td><td>All P; vLLM recomputes the last one. <span class="src">vllm/v1/core/sched/scheduler.py:4126</span></td></tr>
-          <tr><td>Sliding-window groups</td><td>P − 1, or only the full chunks if P − 1 would leave the last block unallocated.</td></tr>
-          <tr><td>Mamba, <code>align</code> or <code>all</code> cache mode</td><td>The lookup itself excludes the last token (<code>reserve_last_token</code>).</td></tr>
-          <tr><td>Bounded sliding-window replay</td><td>The hit floored to a chunk boundary.</td></tr>
-        </tbody>
-      </table>
-      <div class="callout"><b>Every LMCache hit is an async load</b>LMCache returns <code>need_to_load &gt; 0</code> as the async flag, so every hit goes through <code>WAITING_FOR_REMOTE_KVS</code>, never vLLM's synchronous-load path. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1730</span></div>
-    </section>
-
-    <section class="sec" id="scheduler-poll"><h2>LOOKUP is one way; vLLM learns the hit by asking again each step</h2>
-      <p>The LOOKUP reply carries no hit count. The count comes back later, in the reply to a second message, QUERY_PREFETCH_STATUS. The server answers it only once its prefetch has finished. Until then the scheduler gets <code>None</code>, skips the request, and asks again on its next step. <span class="src">lmcache/integration/vllm/mp_lookup_state.py:5-22</span></p>
-      <figure class="scene" id="scheduler-poll-scene" data-pace="3800" aria-label="How vLLM learns about an LMCache hit across scheduler steps">
-        <div class="stage">
-          <svg class="dk" viewBox="0 0 900 330" role="img" aria-label="Swimlanes for the scheduler thread, background reply callbacks and the LMCache server across three scheduler steps: LOOKUP goes out, status queries return None while the prefetch runs, then the hit count arrives and the request is parked">
-            <text class="sm" x="150" y="24" text-anchor="middle">step N</text>
-            <text class="sm" x="430" y="24" text-anchor="middle">step N+1</text>
-            <text class="sm" x="720" y="24" text-anchor="middle">step N+2</text>
-            <path class="ln dash soft" d="M150 32V300M430 32V300M720 32V300"/>
-            <rect class="grp" x="10" y="44" width="880" height="62" rx="8"/>
-            <rect class="grp" x="10" y="130" width="880" height="50" rx="8"/>
-            <rect class="grp" x="10" y="206" width="880" height="90" rx="8"/>
-            <text class="b" x="22" y="64">Scheduler</text><text class="sm" x="22" y="80">vLLM thread</text>
-            <text class="b" x="22" y="150">Callbacks</text><text class="sm" x="22" y="166">on gRPC replies</text>
-            <text class="b" x="22" y="226">LMCache</text><text class="sm" x="22" y="242">server</text>
-
-            <rect class="bx" data-hi="1" x="96" y="52" width="118" height="46" rx="6"/>
-            <text x="106" y="71" class="b">send LOOKUP</text><text x="106" y="89" class="sm">→ None: skip</text>
-            <rect class="bx" data-show="3-" data-hi="3" x="372" y="52" width="118" height="46" rx="6"/>
-            <text data-show="3-" x="382" y="71" class="b">check again</text><text data-show="3-" x="382" y="89" class="sm">→ None: skip</text>
-            <rect class="bx" data-show="5" data-hi="5" x="650" y="52" width="150" height="46" rx="6"/>
-            <text data-show="5" x="660" y="71" class="b">check → 768</text><text data-show="5" x="660" y="89" class="sm">allocate, park request</text>
-            <rect class="bx on" data-show="6" x="650" y="52" width="150" height="46" rx="6"/>
-            <text data-show="6" x="660" y="71" class="b">check → 0</text><text data-show="6" x="660" y="89" class="sm">runs as a plain miss</text>
-
-            <rect class="bx l1" data-show="2-" data-hi="2" x="190" y="256" width="390" height="28" rx="5"/>
-            <text data-show="2-" x="200" y="275" class="sm">lock L1 hits · prefetch L2 → L1 · job running</text>
-            <rect class="bx" data-show="4-5" data-hi="4" x="586" y="256" width="104" height="28" rx="5"/>
-            <text data-show="4-5" x="596" y="275" class="sm">job done</text>
-
-            <path id="scheduler-poll-lookup" class="ln" data-hi="1" d="M170 98L210 250" marker-end="url(#ar)"/>
-            <text x="196" y="122" class="sm" data-show="1-">LOOKUP</text>
-            <path id="scheduler-poll-ack" data-show="2-" class="ln dash" data-hi="2" d="M240 250L262 182" marker-end="url(#ar)"/>
-            <text x="222" y="214" class="sm" data-show="2-">ack</text>
-            <path id="scheduler-poll-q1" data-show="2-" class="ln" data-hi="2" d="M276 182L300 250" marker-end="url(#ar)"/>
-            <text x="290" y="200" class="sm" data-show="2-">QUERY</text>
-            <path id="scheduler-poll-none" data-show="2-" class="ln dash" data-hi="2" d="M330 250L352 182" marker-end="url(#ar)"/>
-            <text x="344" y="200" class="sm" data-show="2-">None</text>
-            <path id="scheduler-poll-q2" data-show="3-" class="ln" data-hi="3" d="M450 98L480 250" marker-end="url(#ar)"/>
-            <text x="470" y="122" class="sm" data-show="3-">QUERY again</text>
-            <path id="scheduler-poll-hit" data-show="4-5" class="ln" data-hi="4" d="M620 250L640 182" marker-end="url(#ar)"/>
-            <text x="572" y="200" class="sm" data-show="4-5">768 tokens</text>
-            <path id="scheduler-poll-read" data-show="5" class="ln dash" data-hi="5" d="M660 156H700V98" marker-end="url(#ar)"/>
-            <text x="612" y="160" class="sm" data-show="4-5">stored</text>
-
-            <g data-show="6">
-              <rect class="bx" x="744" y="214" width="136" height="74" rx="6" style="stroke:var(--acc)"/>
-              <text x="754" y="234" class="b">no reply in</text>
-              <text x="754" y="252" class="b">mq_timeout</text>
-              <text x="754" y="272" class="sm">server unhealthy → 0</text>
-            </g>
-            <path data-show="6" class="ln on" d="M812 212V120H780V98"/>
-
-            <circle class="tok" r="8" data-path="scheduler-poll-lookup" data-step="1"/>
-            <circle class="tok" r="7" data-path="scheduler-poll-ack" data-step="2" data-dur="700"/>
-            <circle class="tok" r="7" data-path="scheduler-poll-q1" data-step="2" data-dur="700" data-delay="800"/>
-            <circle class="tok" r="7" data-path="scheduler-poll-none" data-step="2" data-dur="700" data-delay="1600"/>
-            <circle class="tok" r="8" data-path="scheduler-poll-q2" data-step="3"/>
-            <circle class="tok l1" r="8" data-path="scheduler-poll-hit" data-step="4"/>
-            <circle class="tok l1" r="8" data-path="scheduler-poll-read" data-step="5"/>
-          </svg>
-          <svg class="ph" viewBox="0 0 360 510" role="img" aria-label="Lanes for the scheduler thread, background reply callbacks and the LMCache server, time flowing down across three scheduler steps: LOOKUP goes out, status queries return None while the prefetch runs, then the hit count arrives and the request is parked">
-            <rect class="grp" x="6" y="8" width="112" height="496" rx="8"/>
-            <rect class="grp" x="124" y="8" width="112" height="496" rx="8"/>
-            <rect class="grp" x="242" y="8" width="112" height="496" rx="8"/>
-            <text class="b" x="14" y="30">Scheduler</text><text class="sm" x="14" y="46">vLLM thread</text>
-            <text class="b" x="132" y="30">Callbacks</text><text class="sm" x="132" y="46">on gRPC replies</text>
-            <text class="b" x="250" y="30">LMCache</text><text class="sm" x="250" y="46">server</text>
-            <path class="ln dash soft" d="M6 92H354M6 270H354M6 410H354"/>
-            <text class="sm" x="14" y="106">step N</text>
-            <text class="sm" x="14" y="284">step N+1</text>
-            <text class="sm" x="14" y="424">step N+2</text>
-
-            <rect class="bx" data-hi="1" x="8" y="112" width="108" height="46" rx="6"/>
-            <text x="14" y="131" class="b">send LOOKUP</text><text x="14" y="149" class="sm">→ None: skip</text>
-            <rect class="bx" data-show="3-" data-hi="3" x="8" y="290" width="108" height="46" rx="6"/>
-            <text data-show="3-" x="14" y="309" class="b">check again</text><text data-show="3-" x="14" y="327" class="sm">→ None: skip</text>
-            <rect class="bx" data-show="5" data-hi="5" x="8" y="430" width="108" height="62" rx="6"/>
-            <text data-show="5" x="14" y="449" class="b">check → 768</text><text data-show="5" x="14" y="467" class="sm">allocate,</text><text data-show="5" x="14" y="483" class="sm">park request</text>
-            <rect class="bx on" data-show="6" x="8" y="430" width="108" height="62" rx="6"/>
-            <text data-show="6" x="14" y="449" class="b">check → 0</text><text data-show="6" x="14" y="467" class="sm">runs as a</text><text data-show="6" x="14" y="483" class="sm">plain miss</text>
-
-            <rect class="bx l1" data-show="2-" data-hi="2" x="248" y="184" width="100" height="160" rx="5"/>
-            <text data-show="2-" x="256" y="206" class="sm">lock L1 hits</text>
-            <text data-show="2-" x="256" y="224" class="sm">prefetch</text>
-            <text data-show="2-" x="256" y="240" class="sm">L2 → L1</text>
-            <text data-show="2-" x="256" y="258" class="sm">job running</text>
-            <rect class="bx" data-show="4-5" data-hi="4" x="248" y="350" width="100" height="26" rx="5"/>
-            <text data-show="4-5" x="256" y="368" class="sm">job done</text>
-
-            <path id="scheduler-poll-lookup-m" class="ln" data-hi="1" d="M116 148L248 184" marker-end="url(#ar)"/>
-            <text x="128" y="182" class="sm" data-show="1-">LOOKUP</text>
-            <path id="scheduler-poll-ack-m" data-show="2-" class="ln dash" data-hi="2" d="M248 192L192 206" marker-end="url(#ar)"/>
-            <text x="186" y="210" class="sm" text-anchor="end" data-show="2-">ack</text>
-            <path id="scheduler-poll-q1-m" data-show="2-" class="ln" data-hi="2" d="M192 222L248 236" marker-end="url(#ar)"/>
-            <text x="186" y="226" class="sm" text-anchor="end" data-show="2-">QUERY</text>
-            <path id="scheduler-poll-none-m" data-show="2-" class="ln dash" data-hi="2" d="M248 246L192 260" marker-end="url(#ar)"/>
-            <text x="186" y="262" class="sm" text-anchor="end" data-show="2-">None</text>
-            <path id="scheduler-poll-q2-m" data-show="3-" class="ln" data-hi="3" d="M116 320L248 338" marker-end="url(#ar)"/>
-            <text x="124" y="316" class="sm" data-show="3-">QUERY again</text>
-            <path id="scheduler-poll-hit-m" data-show="4-5" class="ln" data-hi="4" d="M248 366L192 380" marker-end="url(#ar)"/>
-            <text x="186" y="378" class="sm" text-anchor="end" data-show="4-5">768 tokens</text>
-            <path id="scheduler-poll-read-m" data-show="5" class="ln dash" data-hi="5" d="M196 384V446H118" marker-end="url(#ar)"/>
-            <text x="186" y="394" class="sm" text-anchor="end" data-show="4-5">stored</text>
-
-            <g data-show="6">
-              <rect class="bx" x="248" y="414" width="100" height="86" rx="6" style="stroke:var(--acc)"/>
-              <text x="256" y="434" class="b">no reply in</text>
-              <text x="256" y="452" class="b">mq_timeout</text>
-              <text x="256" y="472" class="sm">server</text>
-              <text x="256" y="488" class="sm">unhealthy → 0</text>
-            </g>
-            <path data-show="6" class="ln on" d="M248 461H118"/>
-
-            <circle class="tok" r="8" data-path="scheduler-poll-lookup-m" data-step="1"/>
-            <circle class="tok" r="7" data-path="scheduler-poll-ack-m" data-step="2" data-dur="700"/>
-            <circle class="tok" r="7" data-path="scheduler-poll-q1-m" data-step="2" data-dur="700" data-delay="800"/>
-            <circle class="tok" r="7" data-path="scheduler-poll-none-m" data-step="2" data-dur="700" data-delay="1600"/>
-            <circle class="tok" r="8" data-path="scheduler-poll-q2-m" data-step="3"/>
-            <circle class="tok l1" r="8" data-path="scheduler-poll-hit-m" data-step="4"/>
-            <circle class="tok l1" r="8" data-path="scheduler-poll-read-m" data-step="5"/>
-          </svg>
-        </div>
-        <ol class="caps">
-          <li><b>Step N:</b> <code>get_num_new_matched_tokens</code> sends LOOKUP to every server and does not wait for the ack. With no result yet, it returns <code>(None, True)</code>; vLLM calls <code>skip_request</code> and moves on to the next waiting request, which keeps this one's place in the queue. <span class="src">lmcache_mp_connector.py:1611-1622; vllm/v1/core/sched/scheduler.py:1300-1305</span></li>
-          <li>The server locks the chunks it holds in L1 and starts a prefetch job for chunks found only in L2. Its ack fires a callback off the scheduler thread, which sends QUERY_PREFETCH_STATUS. While the job runs, the server answers <code>None</code>. <span class="src">mp_lookup_state.py:113; lmcache/v1/multiprocess/modules/lookup.py:613</span></li>
-          <li><b>Step N+1:</b> the scheduler asks again. <code>check_lookup_result</code> re-sends the query that got <code>None</code> (at most one per check) and returns at once without waiting for the reply, so the request is skipped again. <span class="src">vllm_multi_process_adapter.py:929; mp_lookup_state.py:162</span></li>
-          <li>The prefetch job finishes: every chunk of the hit is now in L1 and read-locked. The next status reply carries the hit count, 768 tokens in this example. The server returns it exactly once and drops the job. <span class="src">lookup.py:613</span></li>
-          <li><b>Step N+2:</b> every server has reported, so the call returns <code>(768 − APC hit, True)</code>. vLLM allocates GPU blocks and parks the request as <code>WAITING_FOR_REMOTE_KVS</code> until the worker's RETRIEVE finishes (see the states above, and <a href="prefetch.html">Chapter 3</a> for the prefetch). <span class="src">lmcache_mp_connector.py:1692</span></li>
-          <li>If a LOOKUP or status query is not answered within <code>mq_timeout</code>, that server is marked unhealthy and every check returns 0. The request runs as a plain miss rather than waiting forever. <span class="src">vllm_multi_process_adapter.py:929</span></li>
-        </ol>
-      </figure>
-      <div class="cards">
-        <div class="card"><span class="tag">Why not answer in the LOOKUP reply?</span><h3>A hit means "in L1 and locked"</h3><p>The count is reported only after the prefetch finishes, so chunks that were only in L2 are already in L1 when vLLM hears about them. RETRIEVE never waits on L2.</p></div>
-        <div class="card"><span class="tag">Cost</span><h3>A request waits whole scheduler steps</h3><p>A hit is seen at the first scheduler check after the reply lands, never sooner. A slow L2 read delays only this request; the rest of the batch keeps running.</p></div>
-        <div class="card"><span class="tag">Setting</span><h3><code>lmcache.mp.nonblocking_lookup_status</code></h3><p>On by default: a check never waits. Set it to false and each check waits for the status replies already in flight. <span class="src">vllm_multi_process_adapter.py:138</span></p></div>
-      </div>
-      <p class="meta">Paths in this section without a prefix are under <code>lmcache/integration/vllm/</code>.</p>
-    </section>
-
-    <section class="sec" id="scheduler-store"><h2>Only full prompt chunks are stored, by default</h2>
-      <p>Stores happen at the end of each step. The chunk size is the server's <code>--chunk-size</code> (default 256) or a larger <code>lmcache.mp.chunk_size</code>, rounded up to vLLM's block size. <span class="src">lmcache/v1/multiprocess/config.py:457; lmcache/integration/vllm/vllm_multi_process_adapter.py:269; lmcache/integration/vllm/lmcache_mp_metadata.py:453</span></p>
-      <figure class="fig">
+    <section class="sec" id="scheduler-store"><h2>What gets stored: full prompt chunks, at the end of each step</h2>
+      <p>R is admitted and computes its last 376 tokens. Which of them reach LMCache, so that the next request with the same prefix can load them?</p>
+      <p>At the end of planning, <code>build_connector_meta</code> also offers each request’s newly complete chunks as STORE operations, and the worker submits them in <code>wait_for_save</code>. The rule takes the tokens that are computed, allocated and, by default, part of the prompt; subtracts the tokens already counted as stored; and stores as many <b>whole chunks</b> as fit in the difference. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:448-460</span></p>
+      <p><b>Work it out for R.</b> The lookup already counted R’s 1,024 hit tokens as stored. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1687</span> After the prefill, 1,400 − 1,024 = 376 tokens are new. 376 ÷ 256 = 1.47, so one chunk is stored: c4, tokens 1,024 to 1,279. The 120-token tail stays only on the GPU. Had R’s prompt ended after c3, R would have stored nothing (<a href="journey.html#journey-scenario">Chapter 1</a>).</p>
+      <p>Why only whole chunks? By default a lookup also ends on a whole chunk, as R’s did at 1,280, so a stored partial chunk would never be found. <code>lmcache.mp.save_unfull_chunk</code> turns on both: lookups may end mid-chunk, and the tail is stored. Generated tokens are not stored either, unless <code>lmcache.mp.save_decode_cache</code> is on, so after a preemption they are recomputed. <a class="fref" href="#scheduler-store-fig">Figure 7</a> shows what is stored by default. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:899-902</span></p>
+      <figure class="fig" id="scheduler-store-fig">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 200" role="img" aria-label="A prompt of three full chunks and a partial chunk, followed by generated tokens; only the full prompt chunks are stored by default">
             <path class="ln" d="M40 66V58H556V66"/><text class="sm" x="298" y="50" text-anchor="middle">prompt</text>
@@ -898,8 +943,10 @@
             <text class="sm" x="212" y="178" text-anchor="middle">save_unfull_chunk</text>
           </svg>
         </div>
-        <figcaption>With <code>save_unfull_chunk</code>, a later hit may end in the middle of a chunk. Generated tokens are never stored unless <code>save_decode_cache</code> is on, so after a preemption they are recomputed.</figcaption>
+        <figcaption>What is stored from a prompt, drawn with three full chunks and a tail (R has five, c0 to c4, and a 120-token tail). With <code>save_unfull_chunk</code>, a later hit may end in the middle of a chunk. Generated tokens are never stored unless <code>save_decode_cache</code> is on, so after a preemption they are recomputed.</figcaption>
       </figure>
+      <p>The chunk size is the server’s <code>--chunk-size</code> (default 256) or a larger <code>lmcache.mp.chunk_size</code>, rounded up to vLLM’s block size. <span class="src">lmcache/v1/multiprocess/config.py:457 · lmcache/integration/vllm/vllm_multi_process_adapter.py:269 · lmcache/integration/vllm/lmcache_mp_metadata.py:453</span> When a request finishes, <code>request_finished</code> tells vLLM whether to keep its blocks: True while a store is scheduled or pinned, so the server can still read them, and False otherwise, so they are freed at once. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1943 · lmcache/integration/vllm/lmcache_mp_metadata.py:803</span></p>
+      <p>The connector options that change lookups and stores, for reference:</p>
       <table>
         <thead><tr><th>Option (<code>kv_connector_extra_config</code>)</th><th>Default</th><th>Effect</th></tr></thead>
         <tbody>
@@ -911,11 +958,12 @@
           <tr><td><code>lmcache.mp.heartbeat_interval</code></td><td>10 s</td><td>Health ping period.</td></tr>
         </tbody>
       </table>
-      <p class="meta">Line numbers: <code>lmcache/integration/vllm/lmcache_mp_connector.py</code>; timeouts at <code>lmcache/integration/vllm/vllm_multi_process_adapter.py:133</code>.</p>
     </section>
 
     <section class="sec" id="scheduler-practice"><h2>What this means for latency and hit rate</h2>
-      <figure class="fig">
+      <p>Put the pieces together and a few consequences follow, some of them surprising. Each one changes how many tokens R gets from LMCache, or how soon R’s first token appears (its <b>time to first token</b>, TTFT).</p>
+      <p><b>A full batch hides waiting requests from LMCache.</b> The lookup happens at admission, and admission stops before the lookup when the slots are full or the budget is spent (<a href="#scheduler-step">What one step can take</a>). If R sat behind a full batch for many steps, LMCache would not hear about it, and c2 and c3 would start coming up from L2 only when R finally reached admission. With <code>lmcache.mp.eager_prefetch</code> on, the connector sends the lookup from <code>on_new_request</code>, when R arrives, so the L2 read overlaps the time R spends in the queue. The cost is that the server holds R’s locks for longer. <a class="fref" href="#scheduler-practice-fig">Figure 8</a> compares the two. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1732-1757 · vllm/v1/core/sched/scheduler.py:3468</span></p>
+      <figure class="fig" id="scheduler-practice-fig">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 250" role="img" aria-label="Left: with a full running batch, admission stops before LMCache is asked. Right: with eager_prefetch, the lookup is sent when the request arrives">
             <rect class="grp" x="20" y="16" width="420" height="222" rx="10"/>
@@ -975,18 +1023,23 @@
         </div>
         <figcaption>While the running batch is full, admission stops before LMCache is asked, so nothing is prefetched for queued requests. <code>eager_prefetch</code> sends the lookup from <code>on_new_request</code> instead.</figcaption>
       </figure>
-      <div class="cards">
-        <div class="card"><h3>APC first, LMCache second</h3><p>LMCache only looks past vLLM's own GPU prefix cache. A hit in both costs nothing extra.</p></div>
-        <div class="card"><h3>A hit still needs blocks</h3><p>Loaded tokens use no token budget but need free KV blocks, after the blocks reserved for other in-flight loads. When the GPU KV cache is full, hits wait like any request.</p></div>
-        <div class="card"><h3>Waits cost TTFT, not throughput</h3><p>A slow lookup or load delays only that request. Slow L2 shows up as high TTFT on hit requests.</p></div>
-        <div class="card"><h3>A busy L1 delays lookups</h3><p>A new L2 prefetch is admitted only while in-flight and unread prefetch bytes stay under <code>--l2-prefetch-inflight-watermark</code> (0.5 of L1). Past that, lookups keep answering "not yet". See <a href="prefetch.html">Chapter 3</a>. <span class="src">lmcache/v1/distributed/config.py:1275</span></p></div>
-        <div class="card"><h3>Preemption can reload</h3><p>A preempted request restarts from zero; re-admission can reload its stored prompt chunks. Generated tokens are recomputed unless <code>save_decode_cache</code> stored them.</p></div>
-        <div class="card"><h3>Prompt logprobs skip LMCache</h3><p>LMCache is still asked, but vLLM forces the answer to 0 when the request wants prompt logprobs, skips the prefix cache, or had a failed load. <span class="src">vllm/v1/request.py:367</span></p></div>
-      </div>
+      <p><b>APC first, LMCache second.</b> LMCache only looks past vLLM’s own GPU prefix cache, so a prefix in both costs nothing extra. R’s c0 never touches LMCache.</p>
+      <p><b>A hit still needs blocks.</b> Loaded tokens use no budget, but they need free KV blocks beyond those reserved for other in-flight loads. When the GPU KV cache is full, a hit waits like any other request.</p>
+      <p><b>Waits cost TTFT, not throughput.</b> A slow lookup or load delays only the request it belongs to. Slow L2 shows up as high TTFT on requests with hits, not as fewer tokens per step for everyone else.</p>
+      <p><b>A busy L1 delays lookups.</b> The server admits a new L2 prefetch only while in-flight and unread prefetch bytes stay under <code>--l2-prefetch-inflight-watermark</code> (0.5 of L1). Past that, lookups keep answering “not yet”. <a href="prefetch.html">Chapter 3</a> explains why. <span class="src">lmcache/v1/distributed/config.py:1275</span></p>
+      <p><b>Preemption can reload.</b> A preempted request starts again from token 0, and re-admission can load its stored prompt chunks again. Generated tokens are recomputed, unless <code>save_decode_cache</code> stored them.</p>
+      <p><b>Some requests skip LMCache.</b> LMCache is still asked, but vLLM forces the answer to 0 when the request wants prompt logprobs, skips the prefix cache, or had a failed load. <span class="src">vllm/v1/request.py:367</span></p>
     </section>
 
-    <section class="sec" id="scheduler-fail"><h2>Failures shrink a hit or force a recompute</h2>
-      <figure class="fig">
+    <section class="sec" id="scheduler-fail"><h2>When something fails: a smaller hit or a recompute</h2>
+      <p>R’s KV passes through three places that can fail: the L2 read inside the server’s prefetch, the server itself, and the copy from L1 into R’s GPU blocks. Which of them can make R fail, and which only cost it some of its hit?</p>
+      <ul>
+        <li><b>An L2 read fails.</b> This happens inside the prefetch, before vLLM hears about the hit, so the hit is simply smaller, or a miss. There is no error, and R computes more.</li>
+        <li><b>The server goes silent.</b> A message unanswered within <code>mq_timeout</code> (300 s) marks the server unhealthy, lookups return 0, and vLLM computes everything itself. A heartbeat every 10 s restores the server, if its chunk size still matches. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:310</span></li>
+        <li><b>The copy into GPU memory fails.</b> This is the only failure vLLM sees: the worker reports the failed blocks. vLLM’s <code>kv_load_failure_policy</code> then decides. The default, <code>"fail"</code>, ends the request with an error; <code>"recompute"</code> keeps the valid prefix and computes the rest. LMCache marks the request <code>BYPASS_LMCACHE</code>, so its next lookup returns 0. <span class="src">vllm/config/kv_transfer.py:117 · lmcache/integration/vllm/lmcache_mp_connector.py:1563-1590</span></li>
+      </ul>
+      <p><a class="fref" href="#scheduler-fail-fig">Figure 9</a> puts the three side by side.</p>
+      <figure class="fig" id="scheduler-fail-fig">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 300" role="img" aria-label="Three failure cases: a failed L1 to GPU load, a failed L2 read, and a silent server, with their outcomes">
             <rect class="bx gpu" x="20" y="20" width="280" height="50" rx="7"/>
@@ -1045,11 +1098,11 @@
         </div>
         <figcaption>Only a failed GPU load is visible to vLLM's <code>kv_load_failure_policy</code>, which defaults to <code>"fail"</code>. L2 errors and timeouts turn into smaller hits or misses. <span class="src">vllm/config/kv_transfer.py:117; lmcache/integration/vllm/lmcache_mp_connector.py:1563; lmcache/integration/vllm/vllm_multi_process_adapter.py:310</span></figcaption>
       </figure>
-      <p>Where L2 reads happen and how they fail is in <a href="l2-storage.html">Chapter 7</a> and <a href="prefetch.html">Chapter 3</a>.</p>
+      <p>Where L2 reads happen and how they fail is in <a href="prefetch.html">Chapter 3</a> and <a href="l2-storage.html">Chapter 7</a>.</p>
     </section>
 
     <section class="sec" id="scheduler-unused"><h2>Four scheduler options LMCache does not use</h2>
-      <p>All are on vLLM <code>main</code>, off by default, and LMCache does not opt in.</p>
+      <p>vLLM’s scheduler has more knobs for connectors that load KV. They look relevant to LMCache, so it is worth knowing which ones do nothing for it. All four are on vLLM <code>main</code>, off by default, and LMCache does not opt in.</p>
       <table>
         <thead><tr><th>Option or hook</th><th>What it does</th><th>Why LMCache is not affected</th></tr></thead>
         <tbody>
@@ -1061,6 +1114,27 @@
       </table>
       <p>How the lookup, retrieve and store messages cross into the server is in <a href="ipc.html">Chapter 4</a>; what the server does with them is in <a href="l1.html">Chapter 6</a>.</p>
     </section>
+
+<section class="sec end" id="scheduler-summary"><h2>Summary</h2>
+<ul>
+<li>Each step fills a <b>token budget</b> (<code>max_num_batched_tokens</code>) and a number of <b>running slots</b> (<code>max_num_seqs</code>), running requests first. Cached tokens are free: R computes 376 of its 1,400 tokens.</li>
+<li>LMCache is asked at admission, past vLLM’s APC hit floored to a chunk, and up to the last whole chunk: tokens 256 to 1,280 for R. When the slots are full or the budget is spent, admission stops before the lookup, unless <code>eager_prefetch</code> sent it on arrival.</li>
+<li>The lookup never blocks. LOOKUP starts a prefetch; the hit count comes back in a later QUERY_PREFETCH_STATUS reply, once every hit chunk is in L1 and locked. Until then the request is skipped and keeps its place at the front.</li>
+<li>Every LMCache hit is an async load. The request gets blocks and is <b>parked</b> as <code>WAITING_FOR_REMOTE_KVS</code> in <code>kv_holding_waiting</code>, using no budget and no slot, and block holders are admitted first once their load is done.</li>
+<li>The worker starts the retrieve after launching the forward pass for other requests. It is safe because it writes only the parked request’s blocks and skips the ones APC shares.</li>
+<li>Only full prompt chunks are stored by default: for R, c4 alone. A failed copy into GPU memory meets <code>kv_load_failure_policy</code>; a failed L2 read or a silent server only shrinks the hit.</li>
+</ul>
+</section>
+
+<section class="sec end" id="scheduler-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>In the worked step, R and B are both waiting. Why does R cost 0 budget tokens while B takes the 808 that are left?</summary><p>R’s hit makes it an async load: it gets GPU blocks and parks outside <code>running</code>, computing nothing this step. B has to compute its prompt, so chunked prefill gives it the remaining 808 tokens and it continues next step. <a href="#scheduler-step">What one step can take</a></p></details>
+<details class="q"><summary>APC holds 384 of R’s tokens instead of 256. Where does the lookup start, and how many tokens does the retrieve skip?</summary><p>384 floored to a 256-token chunk is 256, so the lookup still starts at 256. The retrieve skips 384 − 256 = 128 tokens so it never writes into blocks APC shares. <a href="#scheduler-lookup">Asking LMCache</a></p></details>
+<details class="q"><summary>Why does LMCache report R’s hit in a later status reply instead of in the LOOKUP reply?</summary><p>The server answers only once its prefetch has finished, so c2 and c3 are already in L1 and locked when vLLM hears about them, and the RETRIEVE never waits on L2. The cost is that R waits whole scheduler steps. <a href="#scheduler-poll">Why the lookup never blocks</a></p></details>
+<details class="q"><summary>Why does vLLM give R its GPU blocks before the KV has arrived, but keep it out of <code>running</code>?</summary><p>The copy needs blocks to write into. Keeping R out of <code>running</code> means it takes no slot and no budget while it waits, and parking it in <code>kv_holding_waiting</code> means it is admitted first once the load is done. <a href="#scheduler-states">A hit parks the request</a></p></details>
+<details class="q"><summary>R’s retrieve runs while the forward pass for other requests is in flight. What keeps it from corrupting that forward?</summary><p>It waits only for GPU work before the bind event, writes R’s blocks, which no running request reads, and skips any tokens APC shares. <a href="#scheduler-hooks">Where LMCache runs inside one step</a></p></details>
+<details class="q"><summary>R’s prompt is 1,400 tokens and its hit ends at 1,024. Which of its tokens are stored after the prefill, and what if <code>save_unfull_chunk</code> were on?</summary><p>By default only c4, tokens 1,024 to 1,279: 376 new tokens hold one whole chunk. With <code>save_unfull_chunk</code>, the 120-token tail would be stored too, and later lookups could end mid-chunk. <a href="#scheduler-store">What gets stored</a></p></details>
+</section>
 
   </div></div>
 

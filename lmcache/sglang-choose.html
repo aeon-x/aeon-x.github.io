@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HiCache or LMCache · LMCache explained</title>
-<meta name="description" content="SGLang&#x27;s own tiers and the LMCache path answer the same hooks: where they differ, what each refuses to run with, and the pattern any external cache can follow.">
+<meta name="description" content="SGLang&#x27;s own tiers, HiCache, and the LMCache path answer the same tree hooks: what each keeps where, how one request fares under each, what LMCache refuses to run with, and the pattern any external cache can follow.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -24,67 +24,94 @@
     <div>
       <div class="kicker">Chapter 12</div>
       <h1>HiCache or LMCache</h1>
-      <p class="lede">SGLang can grow its GPU tree downward in two ways that cannot be combined: HiCache, its own host pool and storage tier inside the SGLang process, or LMCache, a separate server. Both answer the same tree hooks. This chapter compares them, lists what <code>--enable-lmcache</code> refuses to run with, and names the pattern behind both.</p>
+      <p class="lede">Chapters 9 to 11 used LMCache as the tier below SGLang's GPU tree. SGLang has its own, HiCache, and the two cannot run together, so every deployment picks one. By the end of this chapter you should be able to say what each keeps where, how request R would fare under each, which features rule LMCache out, and how a third cache would plug in the same way.</p>
+      <div class="tldr"><b>TL;DR</b>
+        <ul>
+          <li><b>HiCache</b> is SGLang's own tiered cache: the same radix tree, with a host-memory pool and an optional storage backend, all inside the SGLang process.</li>
+          <li>Both answer the same tree hooks. The core difference is <b>who owns host memory</b>: LMCache's L1 belongs to a separate server and survives an SGLang restart; HiCache's host pool does not.</li>
+          <li>With slow storage, HiCache stops waiting at a <b>deadline</b> (about 1.2 s for R) and prefills with what arrived; an LMCache request waits until the server answers. HiCache also loads layer by layer, overlapped with compute.</li>
+          <li><code>--enable-lmcache</code> <b>refuses</b> HiCache itself, speculative decoding, DP attention, prefill/decode disaggregation, unified memory and more.</li>
+          <li>Both follow one <b>pattern</b>: the scheduler decides when, and a radix-tree subclass decides how. A new external cache follows the LMCache subclass as a recipe.</li>
+        </ul>
+      </div>
       <nav class="onpage" aria-label="On this page"></nav>
     </div>
-    <figure class="scene" id="choose-hero" aria-label="HiCache and LMCache side by side" data-pace="3800">
-      <div class="stage">
-        <svg viewBox="0 0 460 320" role="img" aria-label="Left, HiCache: the SGLang process holds the GPU tree and a host pool, above an L3 storage backend. Right, LMCache: the SGLang process holds the GPU tree, a separate LMCache server holds L1, above L2 storage. After a restart, HiCache's host pool is gone and LMCache's L1 remains.">
-          <text class="b" x="16" y="26">HiCache</text><text class="b" x="244" y="26">LMCache</text>
-          <rect class="grp" data-hi="2" x="16" y="38" width="200" height="146" rx="10"/><text class="sm" x="28" y="56">SGLang process</text>
-          <rect class="bx c1" data-hi="1" x="28" y="66" width="176" height="42" rx="7"/><text class="b" x="40" y="92">GPU tree</text>
-          <rect class="bx c2" data-hi="2" data-dim="4" x="28" y="124" width="176" height="42" rx="7"/><text class="b" x="40" y="150" data-dim="4">host pool (L2)</text>
-          <rect class="bx c3" data-hi="3" x="16" y="220" width="200" height="42" rx="7"/><text class="b" x="28" y="246">L3 storage backend</text>
-          <path class="ln" d="M116 108V124"/><path class="ln" d="M116 184V220"/>
-
-          <rect class="grp" x="244" y="38" width="200" height="82" rx="10"/><text class="sm" x="256" y="56">SGLang process</text>
-          <rect class="bx c1" data-hi="1" x="256" y="66" width="176" height="42" rx="7"/><text class="b" x="268" y="92">GPU tree</text>
-          <rect class="grp" data-hi="2" x="244" y="132" width="200" height="72" rx="10"/><text class="sm" x="256" y="150">LMCache server</text>
-          <rect class="bx c2" data-hi="2" x="256" y="156" width="176" height="38" rx="7"/><text class="b" x="268" y="180">L1 host memory</text>
-          <rect class="bx c3" data-hi="3" x="244" y="220" width="200" height="42" rx="7"/><text class="b" x="256" y="246">L2 adapters</text>
-          <path class="ln" d="M344 120V132"/><path class="ln" d="M344 204V220"/>
-          <text class="b" x="116" y="296" text-anchor="middle" data-show="4">host pool lost</text>
-          <text class="b" x="344" y="296" text-anchor="middle" data-show="4">L1 kept</text>
-        </svg>
-      </div>
-      <ol class="caps">
-        <li>Both keep SGLang's GPU radix tree on top, and feed it through the same hooks.</li>
-        <li>HiCache's host tier is memory owned by the SGLang process. LMCache's L1 belongs to a separate server process.</li>
-        <li>Both can put storage underneath: HiCache's L3 backends, or LMCache's L2 adapters.</li>
-        <li>Restart SGLang: HiCache's host pool goes with the process; LMCache's server, and its L1, are still there.</li>
-      </ol>
-    </figure>
   </div></div>
 
   <div class="band"><div class="wrap">
 
-    <section class="sec" id="choose-hicache"><h2>HiCache is the same tree with a host pool and a storage tier, all inside SGLang</h2>
-      <p>There is no separate HiCache tree class at this commit. With <code>--enable-hierarchical-cache</code>, the factory builds the usual <code>UnifiedRadixCache</code> and calls <code>init_hicache</code>, which attaches a cache controller, host pools and, if configured, a storage backend. Each tree node then has a host value next to its device value. <span class="src">mem_cache/registry.py:232 · mem_cache/unified_radix_cache.py:671 · mem_cache/hybrid_cache/hybrid_cache_controller.py:366</span></p>
-      <div class="cards">
-        <div class="card"><span class="tag">GPU to host</span><p>Write policy <code>write_through</code> by default: a node is backed up to host on its first hit; <code>write_through_selective</code> waits for the second; <code>write_back</code> backs up on eviction. <span class="src">mem_cache/unified_radix_cache.py:782</span></p></div>
-        <div class="card"><span class="tag">Host to GPU</span><p>Load-back copies run on their own stream, layer by layer, so loading layer N+1 overlaps computing layer N. <span class="src">managers/cache_controller.py:107 · docs/docs/advanced_features/hicache_design.mdx:148</span></p></div>
-        <div class="card"><span class="tag">Storage to host</span><p>A prefetch starts from 256 tokens and gives up after 1.0 s plus 0.25 s per 1,024 tokens under the default <code>timeout</code> policy. <span class="src">mem_cache/unified_radix_cache.py:701, :3568</span></p></div>
-        <div class="card"><span class="tag">Threads</span><p>Prefetch, prefetch I/O, prefetch sync and backup threads run inside the scheduler process. <span class="src">managers/cache_controller.py:566</span></p></div>
+    <section class="sec" id="choose-hicache"><h2>HiCache: the same tree, with a host pool and a storage tier inside SGLang</h2>
+      <p>To choose between two caches you have to know what the other one is. HiCache, SGLang's hierarchical cache, grows the GPU tree downward just as LMCache does: it keeps copies of KV in host memory and in storage, so KV that leaves the GPU can be loaded back instead of computed again. The two cannot be on together: <code>--enable-lmcache</code> and <code>--enable-hierarchical-cache</code> are refused as mutually exclusive. <span class="src">arg_groups/kv_cache_hook.py:649</span></p>
+      <div class="callout new"><b>The same tier, two names</b>
+        <p>HiCache numbers its tiers from the GPU: L1 is GPU memory, L2 is host memory, L3 is storage. LMCache numbers them from its own server: L1 is host memory, L2 is storage. So HiCache's L2 plays the role of LMCache's L1. This chapter says “host tier” and “storage tier” when it means both. <span class="src">docs/docs/advanced_features/hicache_design.mdx:12</span></p>
       </div>
+      <p>There is no separate HiCache tree class at this commit. With <code>--enable-hierarchical-cache</code>, the factory builds the usual <code>UnifiedRadixCache</code> and calls <code>init_hicache</code>, which attaches a cache controller, host pools and, if configured, a storage backend. Each tree node then has a host value next to its device value: the slots of its tokens in host memory, if it has been backed up. <span class="src">mem_cache/registry.py:232 · mem_cache/unified_radix_cache.py:671 · mem_cache/hybrid_cache/hybrid_cache_controller.py:366</span></p>
+      <p>KV moves in three directions, and each has its own rule. Follow R through them as if it ran under HiCache, with Q's 384 tokens on the GPU and the rest of its prompt in the storage tier.</p>
+      <p><b>GPU to host: backing nodes up.</b> Under the default write policy, <code>write_through</code>, a node is copied to host memory on its first hit; <code>write_through_selective</code> waits for the second, so only reused data is copied; <code>write_back</code> copies a node only when it is evicted from the GPU. A node with a host copy can be dropped from the GPU and loaded back later instead of recomputed. <span class="src">mem_cache/unified_radix_cache.py:782</span></p>
+      <p><b>Storage to host: the prefetch.</b> After matching on the GPU and in host memory, HiCache asks the storage backend how many of the following tokens it holds, and starts a prefetch that reads them into host memory. It does this only for runs of at least <code>prefetch_threshold</code> tokens, 256 by default, counted in whole pages past what the GPU and host already hold. A shorter request is not sent to storage at all, and a storage hit shorter than 256 tokens is dropped rather than loaded. The threshold is set with the <code>prefetch_threshold</code> key of <code>--hicache-storage-backend-extra-config</code>. <span class="src">mem_cache/unified_radix_cache.py:701, :3402, :4630 · mem_cache/hybrid_cache/hybrid_cache_controller.py:646 · docs/docs/advanced_features/hicache_design.mdx:96</span></p>
+      <p>For R, the GPU holds 384 tokens, and the prefix can reach 1,099 tokens (one prompt token is always computed). That leaves 1,099 − 384 = 715 tokens, 704 in whole pages, to fetch: above the threshold, so a prefetch starts. <span class="src">managers/scheduler.py:4476 · mem_cache/unified_radix_cache.py:3385</span> Under the default stop policy, <code>timeout</code>, the request waits for the prefetch only up to a deadline that grows with the number of tokens to fetch:</p>
+      <div class="big"><div><b>1.0 + 0.25 × 704 ÷ 1,024 ≈ 1.17 s</b>R's prefetch deadline: 1 s, plus 0.25 s per 1,024 tokens to fetch</div></div>
+      <p>After the deadline, the prefill uses whatever has arrived, together with what was already local. The other policies are <code>best_effort</code>, which stops as soon as the request could be prefilled, and <code>wait_complete</code>, which waits for everything. <span class="src">mem_cache/unified_radix_cache.py:702, :3532 · mem_cache/unified_cache/storage_attachment.py:340 · docs/docs/advanced_features/hicache_design.mdx:98, :103, :113</span></p>
+      <p><b>Host to GPU: the load-back.</b> Copies from host memory to the GPU run on their own stream, layer by layer, and the forward pass waits only for the layer it is about to compute. So loading layer N+1 overlaps computing layer N, and much of the copy is hidden behind compute. <span class="src">managers/cache_controller.py:100, :107 · docs/docs/advanced_features/hicache_design.mdx:148</span></p>
+      <p>All of this runs inside the scheduler process: prefetch, prefetch I/O, prefetch sync and backup threads. <span class="src">managers/cache_controller.py:566</span> For reference, the flags:</p>
       <table>
         <tr><th>Flag</th><th>Default</th></tr>
         <tr><td><code>--enable-hierarchical-cache</code></td><td>off</td></tr>
-        <tr><td><code>--hicache-host-memory-mode</code></td><td><code>cache</code> (L2 is a tier); <code>buffer_only</code> uses host memory only for staging, and is the default when the GPU shares memory with the host and a backend is set</td></tr>
+        <tr><td><code>--hicache-host-memory-mode</code></td><td><code>cache</code> (the host is a tier); <code>buffer_only</code> uses host memory only for staging, and is the default when the GPU shares memory with the host and a backend is set</td></tr>
         <tr><td><code>--hicache-ratio</code> / <code>--hicache-size</code></td><td>ratio 2.0 of the GPU pool in cache mode / 0 (use the ratio)</td></tr>
         <tr><td><code>--hicache-write-policy</code></td><td><code>write_through</code></td></tr>
         <tr><td><code>--hicache-io-backend</code> / <code>--hicache-mem-layout</code></td><td><code>kernel</code> / <code>page_first</code></td></tr>
         <tr><td><code>--hicache-storage-backend</code></td><td>none; 16 choices, e.g. <code>file</code>, <code>mooncake</code>, <code>hf3fs</code>, <code>nixl</code>, <code>aibrix</code>, <code>dynamic</code></td></tr>
         <tr><td><code>--hicache-storage-prefetch-policy</code></td><td><code>timeout</code>; or <code>best_effort</code>, <code>wait_complete</code></td></tr>
+        <tr><td><code>--hicache-storage-backend-extra-config</code></td><td>none; JSON keys include <code>prefetch_threshold</code> (256), <code>prefetch_timeout_base</code> (1 s), <code>prefetch_timeout_per_ki_token</code> (0.25 s)</td></tr>
       </table>
-      <p class="src">arg_groups/fields/memory.py:109, :113, :122, :126, :137, :144, :151, :166, :190 · docs/docs/advanced_features/hicache_design.mdx:189</p>
+      <p class="src">arg_groups/fields/memory.py:109, :113, :122, :126, :137, :144, :151, :166, :190, :197 · mem_cache/hybrid_cache/hybrid_cache_controller.py:646 · docs/docs/advanced_features/hicache_design.mdx:189</p>
     </section>
 
     <section class="sec" id="choose-compare"><h2>Where they differ: who owns host memory, what survives, and how long a request waits</h2>
+      <p>Both plug into the same tree hooks (<a href="sglang-integration.html#integration-hooks">Chapter 11</a>), so the scheduler treats them alike: a lookup started at arrival, a request skipped until it is ready, a load at admission, a backup or store at checkpoints. The differences come from two places: where the host tier lives, and how each one waits for slow storage and for the copy into the GPU.</p>
+      <p><b>Who owns host memory.</b> HiCache's host tier is memory owned by the SGLang process, private to that one instance. LMCache's host tier, L1, belongs to the LMCache server, a separate process. <a class="fref" href="#choose-hero">Figure 1</a> draws the two side by side. Two consequences follow:</p>
+      <ul>
+        <li><b>A restart.</b> Restart SGLang, and HiCache's host tier goes with the process; only a storage backend that persists keeps anything. LMCache's server keeps running, so its L1 is still there when SGLang comes back. <span class="src">docs/docs/advanced_features/hicache_design.mdx:61</span></li>
+        <li><b>Sharing.</b> Two HiCache instances never read each other's host memory; they share KV only through a storage backend that spans them. Two SGLang instances connected to the same LMCache server reach the same L1. That they actually reuse each other's chunks was not run (<a href="#choose-unconfirmed">What this guide could not check</a>).</li>
+      </ul>
+      <figure class="scene narrow" id="choose-hero" aria-label="HiCache and LMCache side by side" data-pace="3800">
+        <div class="stage">
+          <svg viewBox="0 0 460 320" role="img" aria-label="Left, HiCache: the SGLang process holds the GPU tree and a host pool, above an L3 storage backend. Right, LMCache: the SGLang process holds the GPU tree, a separate LMCache server holds L1, above L2 storage. After a restart, the HiCache host pool is gone and the LMCache L1 remains.">
+            <text class="b" x="16" y="26">HiCache</text><text class="b" x="244" y="26">LMCache</text>
+            <rect class="grp" data-hi="2" x="16" y="38" width="200" height="146" rx="10"/><text class="sm" x="28" y="56">SGLang process</text>
+            <rect class="bx c1" data-hi="1" x="28" y="66" width="176" height="42" rx="7"/><text class="b" x="40" y="92">GPU tree</text>
+            <rect class="bx c2" data-hi="2" data-dim="4" x="28" y="124" width="176" height="42" rx="7"/><text class="b" x="40" y="150" data-dim="4">host pool (L2)</text>
+            <rect class="bx c3" data-hi="3" x="16" y="220" width="200" height="42" rx="7"/><text class="b" x="28" y="246">L3 storage backend</text>
+            <path class="ln" d="M116 108V124"/><path class="ln" d="M116 184V220"/>
+
+            <rect class="grp" x="244" y="38" width="200" height="82" rx="10"/><text class="sm" x="256" y="56">SGLang process</text>
+            <rect class="bx c1" data-hi="1" x="256" y="66" width="176" height="42" rx="7"/><text class="b" x="268" y="92">GPU tree</text>
+            <rect class="grp" data-hi="2" x="244" y="132" width="200" height="72" rx="10"/><text class="sm" x="256" y="150">LMCache server</text>
+            <rect class="bx c2" data-hi="2" x="256" y="156" width="176" height="38" rx="7"/><text class="b" x="268" y="180">L1 host memory</text>
+            <rect class="bx c3" data-hi="3" x="244" y="220" width="200" height="42" rx="7"/><text class="b" x="256" y="246">L2 adapters</text>
+            <path class="ln" d="M344 120V132"/><path class="ln" d="M344 204V220"/>
+            <text class="b" x="116" y="296" text-anchor="middle" data-show="4">host pool lost</text>
+            <text class="b" x="344" y="296" text-anchor="middle" data-show="4">L1 kept</text>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li>Both keep SGLang's GPU radix tree on top, and feed it through the same hooks.</li>
+          <li>HiCache's host tier is memory owned by the SGLang process. LMCache's L1 belongs to a separate server process.</li>
+          <li>Both can put storage underneath: HiCache's L3 backends, or LMCache's L2 adapters.</li>
+          <li>Restart SGLang: HiCache's host pool goes with the process; LMCache's server, and its L1, are still there.</li>
+        </ol>
+        <figcaption>The same three tiers, owned differently. The colours match across both sides: GPU, host tier, storage tier.</figcaption>
+      </figure>
+      <p><b>The unit.</b> HiCache moves pages of <code>--page-size</code> tokens; LMCache stores whole 256-token chunks only. For R, LMCache keeps 1,024 of the 1,100 prompt tokens, four chunks, and never the 76-token tail (<a href="sglang-journey.html#journey-save">Chapter 9</a>). HiCache backs up tree nodes, which hold whole pages, so it can keep up to the tree's 1,088.</p>
+      <p><b>Slow storage.</b> Suppose the storage read for R's c2 is slow. Under HiCache's default policy, R waits at most its deadline, about 1.17 s, then prefills with what arrived. Under LMCache, R stays in the waiting queue, skipped each pass, until the server answers; nothing on the SGLang side gives up (<a href="sglang-journey.html#journey-wait">Chapter 9</a>). Other requests run in both cases. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:232</span></p>
+      <p><b>The copy into the GPU.</b> HiCache's load-back overlaps with compute layer by layer. LMCache's load is one retrieve, and the forward stream waits for all of it before R's prefill starts (<a href="sglang-integration.html#integration-load">Chapter 11</a>). So for the same amount of loaded KV, HiCache can hide more of the copy. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:1157</span></p>
+      <p>For reference, side by side:</p>
       <table>
         <tr><th></th><th>HiCache</th><th>LMCache</th></tr>
-        <tr><td>Host memory owner</td><td>The SGLang process: L2 is private to one instance</td><td>The LMCache server process</td></tr>
-        <tr><td>Survives an SGLang restart</td><td>L2 no; L3 only if the backend persists</td><td>Yes: the server keeps running</td></tr>
-        <tr><td>Shared across instances</td><td>Only through L3, if configured to span them</td><td>Any instance connected to the same server <i>(inferred, not run)</i></td></tr>
+        <tr><td>Host memory owner</td><td>The SGLang process: the host tier is private to one instance</td><td>The LMCache server process</td></tr>
+        <tr><td>Survives an SGLang restart</td><td>Host tier no; storage only if the backend persists</td><td>Yes: the server keeps running</td></tr>
+        <tr><td>Shared across instances</td><td>Only through storage, if configured to span them</td><td>Any instance connected to the same server <i>(inferred, not run)</i></td></tr>
         <tr><td>Unit</td><td>Pages of <code>--page-size</code></td><td>Chunks of 256 tokens; only full chunks are stored</td></tr>
         <tr><td>Slow storage</td><td>Prefetch stops at the policy's deadline; the request proceeds with what arrived</td><td>The request waits in the queue until the server answers</td></tr>
         <tr><td>Load into GPU</td><td>Layer by layer, overlapped with compute</td><td>One retrieve; the forward stream waits for all of it</td></tr>
@@ -93,15 +120,18 @@
       <p class="src">docs/docs/advanced_features/hicache_design.mdx:19, :61, :148 · mem_cache/storage/lmcache/README.md:32 · lmcache/v1/distributed/l2_adapters/ · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:232, :892 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1157</p>
     </section>
 
-    <section class="sec" id="choose-support"><h2><code>--enable-lmcache</code> refuses a long list of features that HiCache supports</h2>
+    <section class="sec" id="choose-support"><h2>What <code>--enable-lmcache</code> refuses, and what HiCache supports</h2>
+      <p>The LMCache subclass handles a narrower set of engine features than HiCache. Most of the refused features change how KV is laid out, indexed or owned, and the subclass does not translate that layout for the server. The error messages say so for two of them: with <code>--dcp-size</code> above 1, “LMCache has no DCP-aware index translation”; with unified memory, the slot ids SGLang hands out are virtual, and the LMCache path would index GPU buffers with them. Rather than fail at run time, SGLang refuses these combinations at startup, in its argument checks. <span class="src">arg_groups/kv_cache_hook.py:648, :672, :805</span></p>
       <table>
         <tr><th>Feature</th><th>With LMCache</th><th>With HiCache</th><th>Source (LMCache rule)</th></tr>
         <tr><td>HiCache itself</td><td>Refused: mutually exclusive</td><td>—</td><td><span class="src">arg_groups/kv_cache_hook.py:649</span></td></tr>
+        <tr><td>Unified-cache external linker</td><td>Refused: mutually exclusive</td><td>—</td><td><span class="src">:654</span></td></tr>
         <tr><td>Radix cache disabled</td><td>Refused</td><td>Needs the tree too</td><td><span class="src">:659</span></td></tr>
         <tr><td>Speculative decoding</td><td>Refused</td><td>Supported; draft models get their own host pools</td><td><span class="src">:664</span></td></tr>
         <tr><td>DP attention</td><td>Refused</td><td>No such rule found</td><td><span class="src">:668</span></td></tr>
         <tr><td><code>--dcp-size</code> &gt; 1</td><td>Refused</td><td>Supported, with limits on drafts</td><td><span class="src">:672 · arg_groups/hicache_hook.py:241</span></td></tr>
         <tr><td>Streaming sessions</td><td>Refused</td><td>—</td><td><span class="src">arg_groups/kv_cache_hook.py:677</span></td></tr>
+        <tr><td><code>--hicache-host-memory-mode buffer_only</code></td><td>Refused: a HiCache-only mode</td><td>Supported</td><td><span class="src">:681</span></td></tr>
         <tr><td>Prefill/decode disaggregation</td><td>Refused: colocated only</td><td>Supported on both sides</td><td><span class="src">:685</span></td></tr>
         <tr><td>Unified memory</td><td>Refused: LMCache would get virtual ids</td><td>Supported</td><td><span class="src">:805</span></td></tr>
         <tr><td>KV-cache sharding, int8 Mamba checkpoints</td><td>Refused</td><td>—</td><td><span class="src">arg_groups/kv_shard_hook.py:270 · arg_groups/mamba_hook.py:94</span></td></tr>
@@ -109,27 +139,28 @@
         <tr><td>Multimodal media prefixes, retraction backup</td><td>Not supported by the subclass</td><td>—</td><td><span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:54, :397</span></td></tr>
       </table>
       <p class="src">HiCache column: docs/docs/advanced_features/hicache_design.mdx:153, :161 · docs/docs/advanced_features/unified_memory.mdx:116</p>
-      <p>Turning LMCache on also disables one SGLang fast path: the prefill shared-read barrier is kept, because offload copies are ordered only behind the schedule stream. <span class="src">model_executor/runner_utils/shared_read_event.py:33</span></p>
+      <p>Turning LMCache on also always disables one prefill fast path, the early “shared read done” event: LMCache's offload copies are ordered only behind the schedule stream, so the prefill keeps its whole-forward barrier. HiCache can keep the fast path when its offload copies wait for the forward stream. <span class="src">model_executor/runner_utils/shared_read_event.py:33, :37</span></p>
     </section>
 
     <section class="sec" id="choose-when"><h2>Choosing: LMCache for a cache that outlives SGLang, HiCache for feature coverage</h2>
+      <p>Put the differences together and the choice comes down to two questions. Must the cache outlive, or be shared beyond, one SGLang process? And does the deployment need a feature LMCache refuses? If the answers are “yes” and “no”, LMCache fits; a “yes” to the second rules it out.</p>
       <div class="compare">
         <div><h3>Choose LMCache when</h3><p>The cache must survive SGLang restarts and upgrades, the same LMCache server and storage already serve vLLM, or you want LMCache's L2 adapters and controls. Accept: no speculative decoding, DP attention, PD disaggregation or unified memory, full chunks only, and a request that waits for slow storage.</p></div>
-        <div><h3>Choose HiCache when</h3><p>You need any of the features LMCache refuses, prefetch deadlines, or layer-overlapped loads. Accept: host memory private to each instance and lost on restart; sharing only through an L3 backend.</p></div>
+        <div><h3>Choose HiCache when</h3><p>You need any of the features LMCache refuses, prefetch deadlines, or layer-overlapped loads. Accept: host memory private to each instance and lost on restart; sharing only through a storage backend.</p></div>
       </div>
-      <p>The SGLang docs call LMCache "an alternative solution to HiCache" and give no further guidance; the table above is drawn from the code. <span class="src">docs/docs/advanced_features/hicache_design.mdx:175</span></p>
+      <p>The SGLang docs call LMCache “an alternative solution to HiCache” and give no further guidance; the comparison above is drawn from the code. <span class="src">docs/docs/advanced_features/hicache_design.mdx:175</span></p>
     </section>
 
     <section class="sec" id="choose-pattern"><h2>The pattern: a storage tier is a radix-tree subclass that answers HiCache's hooks</h2>
-      <p>The scheduler decides when: at arrival, at each admission pass, at the start of a step, at checkpoints. The tree decides how. That is a template method: <code>BasePrefixCache</code> fixes the call points, and each tier fills them in. FlexKV follows the same pattern from the older <code>RadixCache</code>: <code>FlexKVRadixCache</code> overrides <code>init_load_back</code>, <code>checkpoint</code>, <code>prefetch_from_storage</code> and <code>check_prefetch_progress</code>. <span class="src">mem_cache/storage/flexkv/flexkv_radix_cache.py:74, :283, :389, :497, :506</span></p>
-      <p>To plug in another external cache, the LMCache subclass is the recipe:</p>
+      <p>HiCache and LMCache look different from outside, yet the scheduler treats them the same. The reason is a <b>template method</b>: a base class fixes the order in which steps are called, and each subclass fills the steps in. Here, the scheduler decides <i>when</i>: at arrival, at each admission pass, at the start of a step, at checkpoints. <code>BasePrefixCache</code> fixes those call points, and each tier decides <i>how</i> to answer them (<a href="sglang-radix.html#radix-hooks">Chapter 10</a>). A third cache follows the same pattern: FlexKV's <code>FlexKVRadixCache</code>, built on the older <code>RadixCache</code>, overrides <code>init_load_back</code>, <code>checkpoint</code>, <code>prefetch_from_storage</code> and <code>check_prefetch_progress</code>. <span class="src">mem_cache/storage/flexkv/flexkv_radix_cache.py:74, :283, :389, :497, :506</span></p>
+      <p>To plug in another external cache, the LMCache subclass is the recipe. Each step exists for a reason Chapter 11 showed:</p>
       <ol class="flow">
         <li><p><b>Subclass</b> <code>UnifiedRadixCache</code> and register it, with <code>register_radix_cache_backend</code> or a branch in the factory. <span class="src">mem_cache/registry.py:61</span></p></li>
-        <li><p><b>Answer</b> <code>prefetch_from_storage</code> and <code>check_prefetch_progress</code> without blocking: return False until the answer is in.</p></li>
-        <li><p><b>Report</b> the external hit as <code>host_hit_length</code> from <code>match_prefix</code>, so admission calls <code>init_load_back</code>.</p></li>
-        <li><p><b>Lock before allocating</b>, load into private pages, and publish them at <code>checkpoint</code>.</p></li>
-        <li><p><b>Store from tree pages</b> at <code>checkpoint</code>, and hold a lock until <code>check_hicache_events</code> sees the store finish.</p></li>
-        <li><p><b>Agree</b> every decision across TP and PP ranks with a MIN, and keep every rank's queue of operations in the same order.</p></li>
+        <li><p><b>Answer</b> <code>prefetch_from_storage</code> and <code>check_prefetch_progress</code> without blocking: return False until the answer is in. The scheduler thread also runs the GPU, so a blocking hook stalls every request (<a href="sglang-journey.html#journey-wait">Chapter 9</a>).</p></li>
+        <li><p><b>Report</b> the external hit as <code>host_hit_length</code> from <code>match_prefix</code>, so admission calls <code>init_load_back</code> without any change to the scheduler (<a href="sglang-integration.html#integration-lookup">Chapter 11</a>).</p></li>
+        <li><p><b>Lock before allocating</b>, load into private pages, and publish them at <code>checkpoint</code>. Allocation can evict the prefix being continued, and pages in the tree can be matched before the copy has written them (<a href="sglang-integration.html#integration-load">Chapter 11</a>).</p></li>
+        <li><p><b>Store from tree pages</b> at <code>checkpoint</code>, and hold a lock until <code>check_hicache_events</code> sees the store finish, because the copy outlives the call (<a href="sglang-integration.html#integration-store">Chapter 11</a>).</p></li>
+        <li><p><b>Agree</b> every decision across TP and PP ranks with a MIN, and keep every rank's queue of operations in the same order, because the ranks run each forward pass together (<a href="sglang-integration.html#integration-tp">Chapter 11</a>).</p></li>
         <li><p><b>Refuse</b> the features you do not handle in the argument checks, as <code>kv_cache_hook.py</code> does for LMCache. <span class="src">arg_groups/kv_cache_hook.py:648</span></p></li>
       </ol>
     </section>
@@ -142,8 +173,31 @@
         <li>Whether several SGLang instances sharing one LMCache server reuse each other's chunks in practice.</li>
         <li>Whether pipeline parallelism works end to end on the LMCache path; the connector takes PP ranks, but no PP test was found.</li>
         <li>HiCache with DP attention: no rule refuses it, but it was not checked further.</li>
+        <li>What a HiCache request keeps when its prefetch deadline expires: the docs say the prefill uses what has arrived, and the code path for that case was not traced in full.</li>
       </ul>
     </section>
+
+<section class="sec end" id="sglang-choose-summary"><h2>Summary</h2>
+<ul>
+<li>HiCache is not a separate tree class: <code>--enable-hierarchical-cache</code> builds the usual <code>UnifiedRadixCache</code>, and <code>init_hicache</code> attaches a cache controller, host pools and an optional storage backend. HiCache's L2 and L3 are the tiers LMCache calls L1 and L2.</li>
+<li>HiCache backs nodes up to host memory under <code>write_through</code> by default, prefetches from storage only runs of at least 256 tokens, and stops waiting at a deadline: for R's 704 tokens, 1.0 + 0.25 × 704 ÷ 1,024 ≈ 1.17 s.</li>
+<li>The core difference is <b>who owns host memory</b>. HiCache's host tier belongs to the SGLang process and is lost on restart; LMCache's L1 belongs to a separate server that keeps running and can serve several instances.</li>
+<li>With slow storage, a HiCache request proceeds with what arrived by the deadline, while an LMCache request waits in the queue until the server answers. HiCache loads layer by layer, overlapped with compute; LMCache's retrieve is waited for in full.</li>
+<li><code>--enable-lmcache</code> refuses a long list of features at startup, including HiCache itself, speculative decoding, DP attention, prefill/decode disaggregation and unified memory, mostly because they change how KV is laid out or indexed.</li>
+<li>Choose LMCache for a cache that outlives SGLang or is shared with vLLM; choose HiCache for <b>feature coverage</b>, prefetch deadlines and layer-overlapped loads.</li>
+<li>Both follow one pattern, a <b>template method</b>: the scheduler decides when, <code>BasePrefixCache</code> fixes the call points, and a radix-tree subclass decides how.</li>
+</ul>
+</section>
+
+<section class="sec end" id="sglang-choose-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>You restart SGLang. What cached KV is still there under HiCache, and under LMCache?</summary><p>HiCache's host tier goes with the process; its storage tier survives only if the backend persists. LMCache's server, and its L1, are still running. <a href="#choose-compare">Where they differ</a></p></details>
+<details class="q"><summary>Under HiCache with the default settings, how long can R's storage prefetch hold it up, and what happens then?</summary><p>R has 704 tokens to fetch, in whole pages past its 384-token GPU hit, so the deadline is 1.0 + 0.25 × 704 ÷ 1,024 ≈ 1.17 s. After it, R is prefilled with whatever has arrived. Under LMCache, R would instead wait for the server however long it takes. <a href="#choose-hicache">HiCache</a></p></details>
+<details class="q"><summary>A request has only 200 new tokens past what the GPU and host already hold. Does HiCache start a storage prefetch for it?</summary><p>No. A prefetch starts only for at least <code>prefetch_threshold</code> tokens, 256 by default; 200 tokens are 192 in whole pages, below it. <a href="#choose-hicache">HiCache</a></p></details>
+<details class="q"><summary>Why can a HiCache load-back hide more of its cost than an LMCache load?</summary><p>HiCache copies layer by layer on its own stream, and the forward pass waits only for the layer it needs next, so loading layer N+1 overlaps computing layer N. LMCache sends one retrieve and the forward stream waits for all of it. <a href="#choose-compare">Where they differ</a></p></details>
+<details class="q"><summary>A deployment needs speculative decoding and also wants its cache shared with vLLM through LMCache. Can it have both?</summary><p>No. <code>--enable-lmcache</code> refuses speculative decoding, and HiCache and LMCache are mutually exclusive, so it must choose HiCache and accept host memory private to each instance and lost on restart. <a href="#choose-when">Choosing</a></p></details>
+<details class="q"><summary>You are plugging in a new external cache as a radix-tree subclass. How do you make admission call <code>init_load_back</code>, and what must you do before allocating load pages?</summary><p>Report the external hit as <code>host_hit_length</code> from <code>match_prefix</code>. Lock the node the load continues before allocating, because allocation can evict it; load into private pages, and publish them at <code>checkpoint</code>. <a href="#choose-pattern">The pattern</a></p></details>
+</section>
 
   </div></div>
 

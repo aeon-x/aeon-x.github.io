@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>One request, every hop · LMCache explained</title>
-<meta name="description" content="One 1,400-token request followed from vLLM&#x27;s admission to its new chunk sitting in L2, with every hop linked to the chapter that explains it. Start here.">
+<meta name="description" content="Why LMCache keeps KV outside the GPU, what multiprocess mode and chunks are, and one 1,400-token vLLM request followed through every hop, from admission to its new chunk on disk. Start here.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -24,10 +24,131 @@
     <div>
       <div class="kicker">Chapter 1</div>
       <h1>One request, every hop</h1>
-      <p class="lede">This page follows one request through the whole system: from the moment vLLM admits the prompt to the moment its one new chunk is in L2. Read it first for the whole picture; each hop links to the chapter that explains it in depth. The idea to remember: KV moves only between tiers that LMCache owns, and vLLM never waits on L2.</p>
+      <p class="lede">Why LMCache keeps KV outside the GPU, what its multiprocess mode and chunks are, and then one 1,400-token request followed from vLLM's admission to its new chunk on disk. By the end you should be able to take any prompt and work out which of its chunks LMCache can serve, from which tier, how many tokens vLLM still computes, and what is stored afterwards. Each hop links to the chapter that covers it in depth.</p>
+      <div class="tldr"><b>TL;DR</b>
+        <ul>
+          <li>The GPU cannot keep every prompt's KV. LMCache keeps copies in two cheaper <b>tiers</b>: L1, host memory the server owns, and L2, storage such as files on disk. Every byte between the GPU and L2 passes through L1.</li>
+          <li>In <b>multiprocess mode</b> LMCache is a separate server process. vLLM loads a thin connector that sends small gRPC messages; the KV itself is copied by the server, straight between L1 and vLLM's GPU memory.</li>
+          <li>LMCache stores, finds and moves KV in <b>chunks</b> of 256 tokens. A chunk's key is a hash chained over every chunk before it, so a hit is always a prefix of the prompt.</li>
+          <li>A lookup never blocks vLLM's scheduler. While LMCache prepares a hit, the request is skipped, then <b>parked</b> with its GPU blocks until the copy is done; other requests run as usual.</li>
+          <li>For the example request R, 256 tokens come from vLLM's own cache, 768 are loaded by LMCache, and only 376 are computed. The one new full chunk is stored in L1 and written through to L2 in the background.</li>
+        </ul>
+      </div>
       <nav class="onpage" aria-label="On this page"></nav>
     </div>
-    <figure class="scene" id="journey-hero" aria-label="One request through vLLM, the LMCache server, L1 and L2" data-pace="4200">
+  </div></div>
+
+  <div class="band"><div class="wrap">
+
+    <section class="sec" id="journey-why"><h2>The problem: KV is costly to compute and the GPU cannot keep it</h2>
+      <p>When a model reads a prompt, every layer computes a key and a value vector for every token: the <b>KV cache</b>. Generating each new token reads all of it. The KV of a prompt is produced by <i>prefill</i>, the first forward pass over the prompt, so a request whose prompt starts with tokens someone has already processed could skip that part of the prefill if the KV were still around. The KV of a token depends on that token and every token before it, so what can be reused is always a <b>prefix</b>: the first <i>n</i> tokens, exactly as before.</p>
+      <p>KV is large. In the example model this guide uses for sizes (32 layers, 8 KV heads of 128 dimensions, bf16, as in <a href="copy.html">Chapter 5</a>), one token needs K and V for each head in each layer: 2 × 8 × 128 × 2 bytes = 4 KiB per layer, and 32 × 4 KiB = 128 KiB per token. A 1,400-token prompt holds 1,400 × 128 KiB = 175 MiB of KV.</p>
+      <p>vLLM already reuses prefixes on its own. Its <b>automatic prefix caching (APC)</b> keeps the KV of a finished request in its GPU blocks, with a hash per block, so a later request with the same prefix finds it. But those blocks are free memory: when a new request needs blocks, vLLM takes free blocks least recently used first and drops whatever prefix they held. <span class="src">vllm/v1/core/kv_cache_utils.py:247 · vllm/v1/core/block_pool.py:702, :786</span> Under steady load the GPU holds only recently used prefixes, and a system prompt or a document that comes back after enough other traffic is computed again.</p>
+      <p>The obvious fix, a bigger GPU cache, is not available: GPU memory is fixed, and every block kept for old prefixes is a block running requests cannot use. LMCache takes the other route. It keeps copies of KV in memory that is larger and cheaper than the GPU's, and copies a prefix back when a request needs it. It has two such <b>tiers</b>:</p>
+      <ul>
+        <li><b>L1</b>: host memory (DRAM) owned by the LMCache server. Fast to copy to and from the GPU, but limited, so it evicts.</li>
+        <li><b>L2</b>: anything behind an L2 adapter, such as files on disk, object stores or other servers. Large and slower. In this chapter L2 is one <code>fs</code> adapter, which keeps one file per chunk.</li>
+      </ul>
+      <p>The diagrams use one colour per place KV can be: GPU memory, L1 and L2. One rule shapes the whole design: KV never moves straight between the GPU and L2. A chunk in L2 is first read into L1, then copied to the GPU, and a new chunk is copied to L1 before it is written to L2.</p>
+      <p>Whether copying back beats recomputing depends on the model, the hardware and the tier; nothing in this guide was measured. The rest of the guide is about how the copies are made, found and kept.</p>
+    </section>
+
+    <section class="sec" id="journey-mp"><h2>Multiprocess mode: LMCache as a separate server</h2>
+      <p>The simplest way to add a cache to vLLM is to run it inside vLLM's own process, and that design exists: vLLM can load <code>LMCacheConnectorV1</code>, which runs LMCache inside vLLM. This guide is about the other one, <b>multiprocess (MP) mode</b>, selected with the connector name <code>LMCacheMPConnector</code>. <span class="src">vllm/distributed/kv_transfer/kv_connector/factory.py:197, :203</span></p>
+      <p>In MP mode LMCache is its own process, the <b>LMCache server</b>. It owns L1 memory, the L2 adapters, and the threads that move data between them. vLLM keeps only a thin client, the <b>connector</b>, which reaches the server over gRPC, by default at <code>grpc://localhost:5555</code>. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:630, :834 · multiprocess/config.py:43, :49</span> Because the server's threads do the slow work (reading files, writing files, evicting), none of it runs on vLLM's threads, and because L1 lives in the server, it is sized and managed apart from vLLM. Whether that separation is what the authors set out to get is not stated in the code; it is what the structure gives you.</p>
+      <p>vLLM's connector interface has two halves, and you will meet both on every hop. <span class="src">vllm/distributed/kv_transfer/kv_connector/v1/base.py:7, :25</span></p>
+      <ul>
+        <li>The <b>scheduler side</b> runs where vLLM decides which requests run. It answers “how many tokens of this prompt can you supply?” (<code>get_num_new_matched_tokens</code>) and writes a plan of loads and stores for each step (<code>build_connector_meta</code>).</li>
+        <li>The <b>worker side</b> runs where the model runs. It carries out the plan around each forward pass: <code>start_load_kv</code> to load, <code>wait_for_save</code> to store, and <code>get_finished</code> to report loads that are done.</li>
+      </ul>
+      <p>The messages that cross the process boundary are small. The scheduler side sends a LOOKUP with the prompt's token IDs. The worker side sends RETRIEVE and STORE with <i>block IDs</i>, the numbers of vLLM's GPU blocks, never KV bytes. The server copies the KV itself: at registration it maps vLLM's GPU KV memory into its own process with <b>CUDA IPC</b>, which lets one process use another's GPU memory, and from then on it reads and writes vLLM's blocks directly on its own CUDA stream. <a class="fref" href="#journey-mp-fig">Figure 1</a> shows the two paths.</p>
+      <figure class="fig narrow" id="journey-mp-fig">
+        <svg viewBox="0 0 480 244" role="img" aria-label="The vLLM process, with scheduler, worker and GPU KV blocks, sends LOOKUP, RETRIEVE and STORE messages to the LMCache server's gRPC handlers. KV is copied directly between the server's L1 and the GPU blocks; L2 is reached only through L1.">
+          <rect class="grp" x="8" y="8" width="176" height="228" rx="10"/>
+          <text class="b" x="20" y="30">vLLM process</text>
+          <rect class="bx" x="20" y="42" width="152" height="50" rx="7"/>
+          <text class="b" x="32" y="63">Scheduler</text><text class="sm" x="32" y="81">connector half</text>
+          <rect class="bx" x="20" y="104" width="152" height="50" rx="7"/>
+          <text class="b" x="32" y="125">Worker</text><text class="sm" x="32" y="143">connector half</text>
+          <rect class="bx gpu" x="20" y="166" width="152" height="60" rx="7"/>
+          <text class="b" x="32" y="187">GPU KV blocks</text>
+          <g class="fgpu"><rect x="32" y="198" width="20" height="18" rx="3"/><rect x="56" y="198" width="20" height="18" rx="3"/><rect x="80" y="198" width="20" height="18" rx="3"/><rect x="104" y="198" width="20" height="18" rx="3"/></g>
+          <rect class="grp" x="296" y="8" width="176" height="228" rx="10"/>
+          <text class="b" x="308" y="30">LMCache server</text>
+          <rect class="bx" x="308" y="42" width="152" height="112" rx="7"/>
+          <text class="b" x="320" y="63">gRPC handlers</text>
+          <text class="sm" x="320" y="85">lookup, retrieve,</text><text class="sm" x="320" y="101">store</text>
+          <text class="sm" x="320" y="131">+ own threads</text>
+          <rect class="bx l1" x="308" y="166" width="64" height="60" rx="7"/>
+          <text class="b" x="320" y="190">L1</text><text class="sm" x="320" y="210">DRAM</text>
+          <rect class="bx l2" x="396" y="166" width="64" height="60" rx="7"/>
+          <text class="b" x="408" y="190">L2</text><text class="sm" x="408" y="210">files</text>
+          <path class="ln" d="M172 67H308" marker-end="url(#ar)"/>
+          <text class="sm" x="240" y="60" text-anchor="middle">LOOKUP</text>
+          <path class="ln" d="M172 136H308" marker-end="url(#ar)"/>
+          <text class="sm" x="240" y="114" text-anchor="middle">RETRIEVE,</text><text class="sm" x="240" y="128" text-anchor="middle">STORE</text>
+          <path class="ln" d="M308 212H172" marker-end="url(#ar)" marker-start="url(#ar)"/>
+          <text class="sm" x="240" y="186" text-anchor="middle">KV copy,</text><text class="sm" x="240" y="200" text-anchor="middle">CUDA IPC</text>
+          <path class="ln" d="M396 196H372" marker-end="url(#ar)" marker-start="url(#ar)"/>
+        </svg>
+        <figcaption>Two paths between vLLM and the server. Control messages (top) carry token IDs and block IDs over gRPC. KV (bottom) is copied by the server directly between L1 and vLLM's GPU blocks, which it mapped once with CUDA IPC. L2 is reached only through L1.</figcaption>
+      </figure>
+      <p>In this chapter vLLM runs with tensor parallelism 1 (TP=1): one GPU, and the scheduler and worker share one process. <span class="src">vllm/config/parallel.py:1407</span> With more GPUs each worker is a separate process and the server keeps one object per chunk per rank, but the hops are the same. How the GPU handles are shared, and what <code>--isolated-ipc</code> changes, is <a href="ipc.html">Chapter 4</a>.</p>
+    </section>
+
+    <section class="sec" id="journey-chunks"><h2>Chunks: the unit LMCache stores, finds and moves</h2>
+      <p>LMCache needs a name for each piece of KV it keeps, so that a later request can ask “do you have this?”. Naming whole prompts would be useless: two prompts that share a long system prompt but end differently would share nothing. Naming every token would make millions of tiny objects. LMCache cuts each prompt into <b>chunks</b> of a fixed number of tokens, 256 by default, and stores one object per chunk. <span class="src">multiprocess/config.py:52</span> A chunk spans several of vLLM's blocks (16 tokens each in this guide's examples), and <a href="copy.html">Chapter 5</a> shows how the server gathers them into one object. The code does not say why 256. A likely reason is that a larger chunk means fewer keys to hash, look up and lock, and larger reads from storage, at the cost of a coarser hit.</p>
+      <p>A chunk's key must say more than “these 256 tokens”, because the KV of those tokens also depends on everything before them. So the hash of a chunk is <b>chained</b>: chunk <i>i</i>'s hash is computed from its own tokens and the hash of chunk <i>i</i>−1. One hash therefore stands for the whole prefix up to the end of its chunk, and the same tokens after a different beginning get a different key. <span class="src">common/token_hasher.py:230, :246</span> <a class="fref" href="#journey-chain">Figure 2</a> shows the chain for the example prompt.</p>
+      <figure class="fig narrow" id="journey-chain">
+        <svg viewBox="0 0 480 156" role="img" aria-label="The prompt's five full chunks c0 to c4, each with a hash h0 to h4. Each hash is computed from the previous hash and the chunk's tokens. The 120-token tail has no key.">
+          <g class="mono" text-anchor="middle">
+            <rect class="bx" x="16" y="20" width="64" height="30" rx="5"/><text x="48" y="40">c0</text>
+            <rect class="bx" x="88" y="20" width="64" height="30" rx="5"/><text x="120" y="40">c1</text>
+            <rect class="bx" x="160" y="20" width="64" height="30" rx="5"/><text x="192" y="40">c2</text>
+            <rect class="bx" x="232" y="20" width="64" height="30" rx="5"/><text x="264" y="40">c3</text>
+            <rect class="bx" x="304" y="20" width="64" height="30" rx="5"/><text x="336" y="40">c4</text>
+            <rect class="bx" x="376" y="20" width="40" height="30" rx="5"/><text x="396" y="40">t</text>
+            <rect class="bx" x="24" y="84" width="48" height="28" rx="5"/><text x="48" y="103">h0</text>
+            <rect class="bx" x="96" y="84" width="48" height="28" rx="5"/><text x="120" y="103">h1</text>
+            <rect class="bx" x="168" y="84" width="48" height="28" rx="5"/><text x="192" y="103">h2</text>
+            <rect class="bx" x="240" y="84" width="48" height="28" rx="5"/><text x="264" y="103">h3</text>
+            <rect class="bx" x="312" y="84" width="48" height="28" rx="5"/><text x="336" y="103">h4</text>
+          </g>
+          <g class="ln"><path d="M48 50V84"/><path d="M120 50V84"/><path d="M192 50V84"/><path d="M264 50V84"/><path d="M336 50V84"/></g>
+          <g class="ln"><path d="M72 98H96" marker-end="url(#ar)"/><path d="M144 98H168" marker-end="url(#ar)"/><path d="M216 98H240" marker-end="url(#ar)"/><path d="M288 98H312" marker-end="url(#ar)"/></g>
+          <text class="sm" x="380" y="103">no key</text>
+          <text class="sm" x="16" y="142">Each hash covers its chunk and every chunk before it.</text>
+        </svg>
+        <figcaption>R's 1,400 tokens as five 256-token chunks and a 120-token tail. h3 names “tokens 0 to 1,023, exactly these”, not just c3's tokens. The tail is shorter than a chunk and gets no key by default.</figcaption>
+      </figure>
+      <p>Two consequences follow, and both show up in the example.</p>
+      <ul>
+        <li><b>A hit is a prefix.</b> LMCache checks chunks in order and stops at the first one it lacks, because vLLM asks for one number: how many leading tokens can be supplied. If LMCache held c1, c2 and c4 but not c3, the hit would end after c2, and c4 would be computed again.</li>
+        <li><b>The tail is left out.</b> 1,400 ÷ 256 = 5 full chunks (1,280 tokens) and 120 tokens over. That remainder, the <b>unfull chunk</b>, is not looked up or stored by default (<code>save_unfull_chunk</code> is off), so vLLM always computes it. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:660</span></li>
+      </ul>
+      <p>In the example model one chunk is 256 × 128 KiB = 32 MiB, and the key that names it, the <code>ObjectKey</code>, also carries the model, the TP world size and the rank, so each rank of a sharded model stores its own object (<a href="l2-storage.html#l2-storage-object">Chapter 7</a>).</p>
+    </section>
+
+    <section class="sec" id="journey-scenario"><h2>The example: one prompt, four places its chunks can be</h2>
+      <p>The rest of the chapter follows one request, R, through one setup, and every number on this page comes from it. The scenario is chosen so that each chunk takes a different path: one from vLLM's own cache, one from L1, two from L2, and one that is new.</p>
+      <div class="callout"><b>Example scenario</b>
+        <p>A 1,400-token prompt, 256-token chunks: five full chunks (c0 to c4) and a 120-token tail. c0 is a system prompt still in vLLM's GPU prefix cache. c1 is in L1. c2 and c3 were evicted from L1 earlier but are still in L2. c4 and the tail have never been seen. The examples assume vLLM runs with <code>--block-size 16</code>, so a 256-token chunk spans 16 blocks. Without that flag, vLLM at this commit uses 64-token blocks unless the attention backend prefers another size; only the block counts in the examples would change. <span class="src">vLLM: vllm/config/cache.py:201 · vllm/platforms/interface.py:818</span></p>
+      </div>
+      <p>Before reading on, try to predict the outcome. vLLM has 256 tokens. LMCache can add c1, c2 and c3, which is 3 × 256 = 768 tokens, for a hit of 256 + 768 = 1,024. c4 is in neither tier, so the hit stops at the end of c3. vLLM computes 1,400 − 1,024 = 376 tokens, c4 and the tail, which in the example model is 376 × 128 KiB = 47 MiB of new KV. Of that, only c4 is a full chunk, so only c4 is stored. The sections below show how each of these numbers comes about.</p>
+      <p>The setup, for reference:</p>
+      <table>
+        <tr><th>Setting</th><th>In this scenario</th><th>Why it matters</th></tr>
+        <tr><td>vLLM</td><td>TP=1, so one rank and one object per chunk; default connector options</td><td>At TP=1 vLLM uses the in-process executor: scheduler and worker share one process. <span class="src">vllm/config/parallel.py:1407</span></td></tr>
+        <tr><td>LMCache server</td><td>One server, one DRAM L1, <code>--eviction-policy LRU</code></td><td>Each L1 gets its own store and eviction controller; one prefetch controller serves all.</td></tr>
+        <tr><td>L2</td><td>One <code>fs</code> adapter, default store and prefetch policies</td><td>Every full chunk is written through; loaded chunks stay in L1.</td></tr>
+        <tr><td>IPC</td><td><code>--isolated-ipc</code> on both sides</td><td>Event handles are 81-byte timeline-semaphore handles.</td></tr>
+        <tr><td>Tails</td><td><code>save_unfull_chunk</code> off, <code>--unfull-chunk-l1-size-gb 0</code> (defaults)</td><td>The tail is never looked up or stored.</td></tr>
+      </table>
+      <div class="callout"><b>Why the prompt has a c4</b>
+        <p>With only c0 to c3 and a tail, R would store nothing: the lookup marks the 1,024 hit tokens as already stored, and the tail is not stored by default. A new full chunk is needed for KV to reach L2. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1687 · lmcache/integration/vllm/lmcache_mp_metadata.py:457</span></p>
+      </div>
+      <p><a class="fref" href="#journey-hero">Figure 3</a> steps through the whole journey on one map. The sections after it take one hop each, in the order R meets them.</p>
+      <figure class="scene" id="journey-hero" aria-label="One request through vLLM, the LMCache server, L1 and L2" data-pace="4200">
       <div class="stage">
         <svg class="dk" viewBox="0 0 640 480" role="img" aria-label="Map of the vLLM engine core, the LMCache server with its controllers and L1, and an fs L2 adapter. Chunks c0 to c4 and a tail of request R move between them step by step.">
           <!-- vLLM side -->
@@ -48,14 +169,14 @@
           <text class="sm" x="32" y="106" data-show="13">blocks freed</text>
           <text class="sm" x="32" y="122" data-show="2-6">APC hit: 256 tokens</text>
           <text class="sm" x="32" y="122" data-show="7-8">hit 1,024 · load 768</text>
-
+  
           <rect class="bx" data-hi="8,10,11" x="20" y="140" width="188" height="56" rx="7"/>
           <text class="b" x="32" y="160">Worker</text>
           <text class="sm" x="32" y="182" data-show="1-7,9,12-13">same process at TP=1</text>
           <text class="mono" x="32" y="182" data-show="8">start_load_kv</text>
           <text class="mono" x="32" y="182" data-show="10">forward: c4 + tail</text>
           <text class="mono" x="32" y="182" data-show="11">wait_for_save</text>
-
+  
           <rect class="bx gpu" data-hi="8,10,11" x="20" y="206" width="188" height="118" rx="7"/>
           <text class="b" x="32" y="226">GPU KV blocks</text>
           <g class="ln dash soft" data-show="1-7"><rect x="61" y="240" width="26" height="26" rx="3"/><rect x="90" y="240" width="26" height="26" rx="3"/><rect x="119" y="240" width="26" height="26" rx="3"/></g><g class="ln dash soft" data-show="1-9"><rect x="148" y="240" width="26" height="26" rx="3"/><rect x="177" y="240" width="16" height="26" rx="3"/></g>
@@ -66,7 +187,7 @@
           <text class="sm" x="32" y="310" data-show="1-7">c0 from vLLM's own APC</text>
           <text class="sm" x="32" y="310" data-show="8-9">c1 to c3 loaded</text>
           <text class="sm" x="32" y="310" data-show="10-">c4 and tail computed</text>
-
+  
           <!-- request bar -->
           <rect class="grp" x="8" y="346" width="212" height="126" rx="10"/>
           <text class="b" x="20" y="368">R · 1,400 tokens</text>
@@ -89,25 +210,25 @@
           <rect class="fl1" x="70" y="438" width="10" height="10" rx="2"/><text class="sm" x="84" y="448">L1</text>
           <rect class="fl2" x="108" y="438" width="10" height="10" rx="2"/><text class="sm" x="122" y="448">fs</text>
           <rect class="fink" x="146" y="438" width="10" height="10" rx="2"/><text class="sm" x="160" y="448">new</text>
-
+  
           <!-- LMCache server -->
           <rect class="grp" x="262" y="8" width="370" height="326" rx="10"/>
           <text class="b" x="274" y="30">LMCache server</text>
           <rect class="bx" data-hi="2,3,7,8,11" x="274" y="40" width="346" height="52" rx="7"/>
           <text class="b" x="286" y="60">Server modules (gRPC)</text>
           <text class="sm" x="286" y="80">lookup · retrieve · store handlers</text>
-
+  
           <rect class="bx" data-hi="3,4,5,6" x="274" y="102" width="168" height="50" rx="7"/>
           <text class="b" x="286" y="122">PrefetchController</text>
           <text class="sm" x="286" y="142" data-show="1-4,7-">own thread</text>
           <text class="mono" x="286" y="142" data-show="5">c1:L1  c2 c3:fs</text>
           <text class="mono" x="286" y="142" data-show="6">hit: 1,024</text>
-
+  
           <rect class="bx" data-hi="12" x="452" y="102" width="168" height="50" rx="7"/>
           <text class="b" x="464" y="122">StoreController</text>
           <text class="sm" x="464" y="142" data-show="1-11,13">one per L1</text>
           <text class="mono" x="464" y="142" data-show="12">c4 → fs</text>
-
+  
           <rect class="bx l1" data-hi="4,6,8,11,12,13" x="274" y="162" width="346" height="160" rx="7"/>
           <text class="b" x="608" y="182" text-anchor="end">L1 · DRAM, LRU</text>
           <g class="mono"><text x="310" y="200" text-anchor="middle">c1</text><text x="356" y="200" text-anchor="middle">c2</text><text x="402" y="200" text-anchor="middle">c3</text><text x="448" y="200" text-anchor="middle">c4</text></g>
@@ -131,7 +252,7 @@
           <text class="sm" x="486" y="262" data-show="11">c4 staged, then</text><text class="sm" x="486" y="280" data-show="11">admitted</text>
           <text class="sm" x="486" y="262" data-show="12">c4 read-locked</text><text class="sm" x="486" y="280" data-show="12">for the L2 write</text>
           <text class="sm" x="486" y="262" data-show="13">evictable once</text><text class="sm" x="486" y="280" data-show="13">unlocked</text>
-
+  
           <!-- L2 -->
           <rect class="bx l2" data-hi="5,6,12,13" x="262" y="356" width="370" height="116" rx="8"/>
           <text class="b" x="486" y="380">L2 · fs adapter</text>
@@ -141,7 +262,7 @@
           <rect class="ln dash soft" data-show="1-11" x="428" y="408" width="40" height="28" rx="4"/>
           <rect class="fl2" data-show="12-" x="428" y="408" width="40" height="28" rx="4"/>
           <g class="mono"><text x="310" y="458" text-anchor="middle">c1</text><text x="356" y="458" text-anchor="middle">c2</text><text x="402" y="458" text-anchor="middle">c3</text><text x="448" y="458" text-anchor="middle">c4</text></g>
-
+  
           <!-- paths -->
           <path id="journey-h-lookup" class="ln" data-hi="2" d="M208 58H274" marker-end="url(#ar)"/>
           <text class="sm" x="241" y="52" text-anchor="middle">LOOKUP</text>
@@ -154,7 +275,7 @@
           <path id="journey-h-ret" class="ln" data-hi="8" d="M274 252H208" marker-end="url(#ar)"/>
           <path id="journey-h-st" class="ln" data-hi="11" d="M208 300H274" marker-end="url(#ar)"/>
           <path id="journey-h-wt" class="ln" data-hi="12" d="M620 136H626V426H468" marker-end="url(#ar)"/>
-
+  
           <circle class="tok" r="7" data-path="journey-h-lookup" data-step="2"/>
           <circle class="tok" r="7" data-path="journey-h-lock" data-step="4"/>
           <circle class="tok" r="7" data-path="journey-h-q" data-step="5"/>
@@ -181,14 +302,14 @@
           <g class="fgpu" data-show="8-"><rect x="80" y="64" width="42" height="26" rx="3"/><rect x="126" y="64" width="42" height="26" rx="3"/><rect x="172" y="64" width="42" height="26" rx="3"/></g>
           <g class="fgpu" data-show="10-"><rect x="218" y="64" width="42" height="26" rx="3"/><rect x="264" y="64" width="24" height="26" rx="3"/></g>
           <g class="mono"><text x="55" y="106" text-anchor="middle">c0</text><text x="101" y="106" text-anchor="middle">c1</text><text x="147" y="106" text-anchor="middle">c2</text><text x="193" y="106" text-anchor="middle">c3</text><text x="239" y="106" text-anchor="middle">c4</text><text x="276" y="106" text-anchor="middle">t</text></g>
-
+  
           <rect class="bx" data-hi="8,10,11" x="22" y="124" width="300" height="40" rx="7"/>
           <text class="b" x="34" y="149">Worker</text>
           <text class="sm" x="100" y="149" data-show="1-7,9,12-13">same process at TP=1</text>
           <text class="mono" x="100" y="149" data-show="8">start_load_kv</text>
           <text class="mono" x="100" y="149" data-show="10">forward: c4 + tail</text>
           <text class="mono" x="100" y="149" data-show="11">wait_for_save</text>
-
+  
           <rect class="bx" data-hi="1,2,7,9" x="22" y="172" width="300" height="56" rx="7"/>
           <text class="b" x="34" y="192">Scheduler</text>
           <text class="mono" x="112" y="192" data-show="1">WAITING</text>
@@ -204,12 +325,12 @@
           <text class="sm" x="34" y="214" data-show="13">blocks freed</text>
           <text class="sm" x="310" y="214" text-anchor="end" data-show="2-6">APC hit: 256 tokens</text>
           <text class="sm" x="310" y="214" text-anchor="end" data-show="7-8">hit 1,024 · load 768</text>
-
+  
           <rect class="grp" x="4" y="258" width="352" height="268" rx="10"/>
           <text class="b" x="20" y="278">LMCache server</text>
           <rect class="bx" data-hi="2,3,7,8,11" x="22" y="288" width="300" height="36" rx="7"/>
           <text class="b" x="34" y="311">Server modules (gRPC)</text>
-
+  
           <rect class="bx l1" data-hi="4,6,8,11,12,13" x="22" y="334" width="300" height="100" rx="7"/>
           <text class="b" x="34" y="354">L1 · DRAM, LRU</text>
           <g class="sm" text-anchor="end">
@@ -235,7 +356,7 @@
             <circle data-show="6-8" cx="220" cy="400" r="4"/>
             <circle data-show="12" cx="260" cy="400" r="4"/>
           </g>
-
+  
           <rect class="bx" data-hi="3,4,5,6" x="22" y="456" width="132" height="62" rx="7"/>
           <text class="b" x="34" y="476">Prefetch</text><text class="b" x="34" y="492">Controller</text>
           <text class="sm" x="34" y="510" data-show="1-4,7-">own thread</text>
@@ -245,7 +366,7 @@
           <text class="b" x="234" y="476">Store</text><text class="b" x="234" y="492">Controller</text>
           <text class="sm" x="234" y="510" data-show="1-11,13">one per L1</text>
           <text class="mono" x="234" y="510" data-show="12">c4 → fs</text>
-
+  
           <rect class="bx l2" data-hi="5,6,12,13" x="4" y="546" width="352" height="86" rx="8"/>
           <g class="fl2"><rect x="108" y="556" width="36" height="28" rx="4"/><rect x="148" y="556" width="36" height="28" rx="4"/><rect x="188" y="556" width="36" height="28" rx="4"/></g>
           <rect class="ln dash soft" data-show="1-11" x="228" y="556" width="36" height="28" rx="4"/>
@@ -253,7 +374,7 @@
           <g class="mono"><text x="126" y="600" text-anchor="middle">c1</text><text x="166" y="600" text-anchor="middle">c2</text><text x="206" y="600" text-anchor="middle">c3</text><text x="246" y="600" text-anchor="middle">c4</text></g>
           <text class="b" x="16" y="622">L2 · fs adapter</text>
           <text class="sm" x="344" y="622" text-anchor="end">one file per chunk</text>
-
+  
           <rect class="grp" x="4" y="644" width="352" height="82" rx="10"/>
           <text class="b" x="16" y="664">R · 1,400 tokens</text>
           <rect class="fgpu" x="176" y="655" width="10" height="10" rx="2"/><text class="sm" x="190" y="664">APC</text>
@@ -275,7 +396,7 @@
             <rect data-show="11-12" x="252" y="697" width="56" height="4"/>
           </g>
           <g class="mono"><text x="44" y="718" text-anchor="middle">c0</text><text x="103" y="718" text-anchor="middle">c1</text><text x="162" y="718" text-anchor="middle">c2</text><text x="221" y="718" text-anchor="middle">c3</text><text x="280" y="718" text-anchor="middle">c4</text><text x="326" y="718" text-anchor="middle">t</text></g>
-
+  
           <path id="journey-h-lookup-m" class="ln" data-hi="2" d="M150 228V288" marker-end="url(#ar)"/>
           <text class="sm" x="144" y="251" text-anchor="end">LOOKUP</text>
           <path id="journey-h-hit-m" class="ln" data-hi="7" d="M176 288V228" marker-end="url(#ar)"/>
@@ -287,7 +408,7 @@
           <path id="journey-h-ret-m" class="ln" data-hi="8" d="M322 360H334V86H322" marker-end="url(#ar)"/>
           <path id="journey-h-st-m" class="ln" data-hi="11" d="M322 70H346V376H322" marker-end="url(#ar)"/>
           <path id="journey-h-wt-m" class="ln" data-hi="12" d="M246 518V556" marker-end="url(#ar)"/>
-
+  
           <circle class="tok" r="7" data-path="journey-h-lookup-m" data-step="2"/>
           <circle class="tok" r="7" data-path="journey-h-lock-m" data-step="4"/>
           <circle class="tok" r="7" data-path="journey-h-q-m" data-step="5"/>
@@ -317,40 +438,20 @@
         <li>The finished write wakes the StoreController. It read-locks c4, and the default store policy sends it to fs, which writes a temp file and renames it. c4 also stays in L1. <a href="l2-storage.html">Chapter 7</a></li>
         <li>Later, past 0.8 L1 usage, an eviction pass drops 20% of the tracked keys, least recently used first, skipping locked ones. Whatever leaves L1 is still in fs for the next request with this prefix. <a href="l1.html">Chapter 6</a></li>
       </ol>
-    </figure>
-  </div></div>
-
-  <div class="band"><div class="wrap">
-
-    <section class="sec" id="journey-scenario"><h2>The example: one prompt, four places its chunks can be</h2>
-      <p>Everything below follows one request, R, through one setup. Each number on this page comes from this scenario. Change the scenario and the hops stay the same; only which tier serves which chunk changes.</p>
-      <div class="callout"><b>Example scenario</b>
-        <p>A 1,400-token prompt, 256-token chunks: five full chunks (c0 to c4) and a 120-token tail. c0 is a system prompt still in vLLM's GPU prefix cache. c1 is in L1. c2 and c3 were evicted from L1 earlier but are still in L2. c4 and the tail have never been seen.</p>
-      </div>
-      <table>
-        <tr><th>Setting</th><th>In this scenario</th><th>Why it matters</th></tr>
-        <tr><td>vLLM</td><td>TP=1, so one rank and one object per chunk; default connector options</td><td>At TP=1 vLLM uses the in-process executor: scheduler and worker share one process. <span class="src">vllm/config/parallel.py:1407</span></td></tr>
-        <tr><td>LMCache server</td><td>One server, one DRAM L1, <code>--eviction-policy LRU</code></td><td>Each L1 gets its own store and eviction controller; one prefetch controller serves all.</td></tr>
-        <tr><td>L2</td><td>One <code>fs</code> adapter, default store and prefetch policies</td><td>Every full chunk is written through; loaded chunks stay in L1.</td></tr>
-        <tr><td>IPC</td><td><code>--isolated-ipc</code> on both sides</td><td>Event handles are 81-byte timeline-semaphore handles.</td></tr>
-        <tr><td>Tails</td><td><code>save_unfull_chunk</code> off, <code>--unfull-chunk-l1-size-gb 0</code> (defaults)</td><td>The tail is never looked up or stored.</td></tr>
-      </table>
-      <div class="callout"><b>Why the prompt has a c4</b>
-        <p>With only c0 to c3 and a tail, R would store nothing: the lookup marks the 1,024 hit tokens as already stored, and the tail is not stored by default. A new full chunk is needed for KV to reach L2. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1687 · lmcache/integration/vllm/lmcache_mp_metadata.py:457</span></p>
-      </div>
-      
+      <figcaption>The whole journey of R on one map. Each step names the chapter that explains it; the sections below take the hops one at a time.</figcaption>
+      </figure>
       <p class="src">Paths are relative to lmcache/v1/ unless they start with lmcache/ or vllm/.</p>
     </section>
 
     <section class="sec" id="journey-arrive"><h2>Arrival: APC covers c0, so LMCache is asked from token 256</h2>
-      <p>vLLM checks its own GPU prefix cache first. Only the rest goes to LMCache, as a non-blocking LOOKUP. The scheduler does not wait for the answer.</p>
-      <div class="cards">
-        <div class="card"><span class="tag">Where</span><p>vLLM scheduler, inside admission (<code>get_num_new_matched_tokens</code>).</p></div>
-        <div class="card"><span class="tag">What moves</span><p>One LOOKUP message: token IDs, start 256, end 1,280. No KV.</p></div>
-        <div class="card"><span class="tag">Who runs it</span><p>The scheduler, in the engine-core process. The reply is collected on later polls.</p></div>
-        <div class="card"><span class="tag">What can go wrong</span><p>Batch full: admission stops before LMCache is asked. Server unhealthy: no LOOKUP is sent and the hit is 0.</p></div>
-      </div>
-      <figure class="fig"><div class="stage">
+      <p>The first question for any request is how much of its prompt is already cached somewhere. vLLM's scheduler asks it while <b>admitting</b> R, that is, while deciding whether R can join this step's batch. It asks its own GPU prefix cache (APC) first, because a hit there costs nothing: the KV is already in GPU blocks. For R, APC finds c0, the system prompt: 256 tokens.</p>
+      <p>Only then does the scheduler side of the connector ask LMCache, in <code>get_num_new_matched_tokens</code>. It asks only about the part APC did not cover, and only about whole chunks:</p>
+      <ul>
+        <li>The <b>start</b> is the APC hit floored to a chunk boundary: 256 floored to a multiple of 256 is 256. Asking LMCache for c0 again would be wasted work, since vLLM already holds it.</li>
+        <li>The <b>end</b> is the prompt length floored to whole chunks: 1,400 ÷ 256 = 5 full chunks, so the end is 5 × 256 = 1,280. The 120-token tail has no key, so there is nothing to ask about.</li>
+      </ul>
+      <p>So the connector sends one LOOKUP for tokens 256 to 1,280, that is c1 to c4, shown in <a class="fref" href="#journey-range">Figure 4</a>. The message carries token IDs, no KV. The chunk hashes are still computed from token 0, because c1's chained hash depends on c0's tokens; the start only says which chunks to report on. <span class="src">common/token_hasher.py:279</span></p>
+      <figure class="fig" id="journey-range"><div class="stage">
         <svg class="dk" viewBox="0 0 900 190" role="img" aria-label="The 1,400-token prompt as a bar. c0 is covered by APC; the lookup range runs from 256 to 1,280; the 120-token tail is outside it.">
           <text class="sm" x="60" y="30">APC hit: 256 tokens. Touched for LRU, not locked.</text>
           <g class="mono"><text x="60" y="62" text-anchor="middle">0</text><text x="204" y="62" text-anchor="middle">256</text><text x="348" y="62" text-anchor="middle">512</text><text x="492" y="62" text-anchor="middle">768</text><text x="636" y="62" text-anchor="middle">1,024</text><text x="780" y="62" text-anchor="middle">1,280</text><text x="848" y="62" text-anchor="middle">1,400</text></g>
@@ -386,18 +487,23 @@
         </svg></div>
         <figcaption>The start is the block-aligned APC hit floored to the chunk size; the end is floored to whole chunks unless <code>save_unfull_chunk</code> is on. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1601 · lmcache/integration/vllm/vllm_multi_process_adapter.py:899, :902</span></figcaption>
       </figure>
-      <p>The call returns <code>(None, True)</code>. The scheduler skips R and puts it back at the front of <code>waiting</code>, so it is asked first next step. <span class="src">vllm/v1/core/sched/scheduler.py:1300, :1828</span></p>
-      <p><a href="scheduler.html">Deep dive: Chapter 2</a></p>
+      <p>Now the key design choice. The answer needs a server round trip and possibly file reads, which can take far longer than one scheduler step. If the scheduler waited, every other request would wait with it. So the LOOKUP is sent without waiting, and <code>get_num_new_matched_tokens</code> returns <code>(None, True)</code>: “I don't know yet”. The scheduler <b>skips</b> R for this step and puts it back at the front of <code>waiting</code>, so it is asked first next step, and goes on admitting other requests. <span class="src">vllm/v1/core/sched/scheduler.py:1300, :1828</span></p>
+      <p>Two things can stop the lookup before it starts. If the batch is already full, admission stops before LMCache is asked at all. If the connector has marked the server unhealthy, no LOOKUP is sent and the hit is 0, so R simply runs without LMCache. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:889</span></p>
+      <p>How the scheduler side tracks each request, and every question it asks, is <a href="scheduler.html">Chapter 2</a>.</p>
     </section>
 
     <section class="sec" id="journey-lookup"><h2>Lookup: the server locks c1 and brings c2 and c3 up from fs</h2>
-      <p>The lookup handler turns the token range into four chunk keys and submits one prefetch. The PrefetchController then works on its own thread while vLLM keeps scheduling.</p>
-      <div class="cards">
-        <div class="card"><span class="tag">Where</span><p>LMCache server: lookup module, PrefetchController, DRAM L1, fs adapter.</p></div>
-        <div class="card"><span class="tag">What moves</span><p>Two chunks, c2 and c3, from fs files into L1 staging buffers.</p></div>
-        <div class="card"><span class="tag">Who runs it</span><p>A BLOCKING gRPC handler thread for LOOKUP, then the PrefetchController thread, then fs's asyncio thread. <span class="src">multiprocess/modules/lookup.py:348 · distributed/l2_adapters/fs_l2_adapter.py:308</span></p></div>
-        <div class="card"><span class="tag">What can go wrong</span><p>L1 over the watermark: R waits in the queue. Staging fails (<code>l1_oom</code>) or an fs read fails: the hit gets shorter.</p></div>
-      </div>
+      <p>The server now has to answer “how many of tokens 256 to 1,280 can you supply?”. The naive answer is to check an index of which keys exist and reply at once: c1 in L1, c2 and c3 in fs, so 1,024 tokens. Two things go wrong with that. Between the answer and the copy, L1 may evict c1, and the server would have promised KV it no longer has. And c2 and c3 are files on disk: reading them when the worker asks for the copy would put disk reads in the middle of a forward step.</p>
+      <p>So in LMCache a lookup is also a <b>prefetch</b>: it prepares the hit before reporting it. Every chunk of the hit must be in L1 and <b>read-locked</b> before the hit is published. A read lock marks an L1 object as in use by a reader; eviction skips locked objects, so a promised chunk stays put until the copy is done. Once that holds, the later copy to the GPU is always an L1-to-GPU copy, whatever tier the chunk came from.</p>
+      <p>For R this runs in three places, each on its own thread. A gRPC handler thread runs the LOOKUP: it computes the four chunk keys for c1 to c4, touches c0's key in L1's LRU order without locking it, so the prefix vLLM keeps using also stays recent in LMCache, and submits one prefetch job. <span class="src">multiprocess/modules/lookup.py:348, :508</span> The <b>PrefetchController</b>, a thread of its own, then works the job, and the fs adapter does the file reads on its asyncio thread. <span class="src">distributed/l2_adapters/fs_l2_adapter.py:308</span> Meanwhile vLLM keeps scheduling other requests. <a class="fref" href="#journey-pf">Figure 5</a> steps through the job:</p>
+      <ol class="flow">
+        <li><div><b>Lock what L1 has.</b> c1 is resident in L1, so it is read-locked at once. L1 alone does not cover c1 to c4, so the job continues to L2.</div></li>
+        <li><div><b>Ask L2.</b> fs is asked about all four keys, c1 included, and finds c1, c2 and c3.</div></li>
+        <li><div><b>Plan.</b> Under the default <code>"prefix"</code> plan, each chunk comes from L1 if it is there, otherwise from the first adapter that has it, and the plan stops at the first chunk no tier has. So c1 comes from L1, c2 and c3 from fs, and c4 ends the hit at 4 × 256 = 1,024 tokens.</div></li>
+        <li><div><b>Load and lock.</b> L1 reserves space for c2 and c3 (64 MiB in the example model), fs reads the two files into it, and the loaded chunks become ordinary L1 objects, already read-locked for R.</div></li>
+        <li><div><b>Publish.</b> The hit, 1,024 tokens counted from token 0, is ready for vLLM's next poll.</div></li>
+      </ol>
+      <p>Each step can shorten or delay the hit. If accepting the job would push L1 past its prefetch watermark (0.5 of L1), the job waits in a queue and R waits with it. If L1 cannot reserve space (<code>l1_oom</code>) or an fs read fails, that chunk and every chunk after it drop out, and the hit gets shorter; one such case is worked in <a href="#journey-whatif">What if the scenario changes</a>.</p>
       <figure class="scene" id="journey-pf" aria-label="The prefetch for R, zoomed in" data-pace="4000">
         <div class="stage">
           <svg class="dk" viewBox="0 0 820 300" role="img" aria-label="The PrefetchController's grid for c1 to c4, the DRAM L1 and the fs adapter. c1 is locked in L1, fs is asked for all four keys, c2 and c3 are loaded into L1, and a 1,024-token hit is published.">
@@ -492,36 +598,34 @@
           <li>Staging for c2 and c3 is reserved in fs's affinity L1, here the one DRAM L1. fs reads both files; <code>finish_write_and_reserve_read</code> turns them into cached, read-locked objects.</li>
           <li>Finish: plan again on the L1 locks, touch c1 to c3 in chunk order for LRU, and publish the hit with absolute offsets: 1,024 tokens (1 chunk from L1, 2 from L2). <span class="src">multiprocess/modules/lookup.py:525</span></li>
         </ol>
+        <figcaption>The prefetch job for R. A dot marks a read lock held for R. The hit is published only in the last step, when c1 to c3 are all in L1 and locked.</figcaption>
       </figure>
-      <p><a href="prefetch.html">Deep dive: Chapter 3</a> · fs files and names: <a href="l2-storage.html">Chapter 7</a></p>
+      <p>The prefetch controller, its queue, watermark and plans are <a href="prefetch.html">Chapter 3</a>. How fs names and lays out its files is <a href="l2-storage.html">Chapter 7</a>.</p>
     </section>
 
     <section class="sec" id="journey-park"><h2>Parking: R waits for its load without holding up the batch</h2>
-      <p>While the prefetch runs, every step asks again and gets "not yet". Other requests run normally. Once the hit arrives, R gets blocks and is parked, not run.</p>
-      <div class="cards">
-        <div class="card"><span class="tag">Where</span><p>vLLM's queues: <code>waiting</code>, then <code>kv_holding_waiting</code>.</p></div>
-        <div class="card"><span class="tag">What moves</span><p>Only status polls (<code>QUERY_PREFETCH_STATUS</code>). Then 768 tokens' worth of GPU blocks are allocated.</p></div>
-        <div class="card"><span class="tag">Who runs it</span><p>The scheduler; a BLOCKING server handler answers each poll.</p></div>
-        <div class="card"><span class="tag">What can go wrong</span><p>No free GPU blocks: the hit waits like any request. Locks held for R expire after the 300 s read TTL.</p></div>
-      </div>
+      <p>R is now waiting on two things in turn: first the answer, then the copy. The question for vLLM is how to wait without slowing anyone else down.</p>
+      <p><b>Waiting for the answer.</b> Each step, the scheduler reaches R again, and the connector polls the server for the lookup's status (<code>QUERY_PREFETCH_STATUS</code>). While the prefetch runs the answer is “not yet”, so R is skipped again and put back at the head of <code>waiting</code>. <span class="src">vllm/v1/core/sched/scheduler.py:1828</span> Other requests are admitted and run as usual; only R's time to first token grows. This can last zero steps or many, as long as the prefetch takes.</p>
+      <p><b>Waiting for the copy.</b> Then a poll returns 1,024. vLLM already has 256 of those tokens, so it needs 1,024 − 256 = 768 from LMCache: three chunks, 96 MiB in the example model. The copy has to land in GPU blocks that R owns, so vLLM must allocate them first: 768 tokens' worth (48 blocks of 16 tokens). But R cannot run until the copy is done, because its forward pass would read blocks that are still empty. Running the copy inside the step, before the forward pass, would hold up the whole batch. So vLLM <b>parks</b> R instead:</p>
       <ol class="flow">
-        <li><div><b>Skipped, front of the line.</b> Each "not yet" puts R back at the head of <code>waiting</code>. <span class="src">vllm/v1/core/sched/scheduler.py:1828</span></div></li>
-        <li><div><b>Hit: 1,024.</b> vLLM already has 256, so <code>need_to_load</code> is 768 and the load is async. Blocks are allocated, status becomes WAITING_FOR_REMOTE_KVS, R moves to <code>kv_holding_waiting</code>. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1730 · vllm/v1/core/sched/scheduler.py:1732</span></div></li>
-        <li><div><b>Nothing to unlock below 256.</b> <code>update_state_after_alloc</code> frees server locks on chunks APC covers. Here there are none: the lookup started at 256, so c0 was never locked.</div></li>
-        <li><div><b>Plan.</b> <code>build_connector_meta</code> adds a RETRIEVE for tokens 256 to 1,024 with <code>skip_first_n_tokens</code> = 0. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:681</span></div></li>
+        <li><div><b>Allocate and park.</b> The connector reports the load as asynchronous. The scheduler allocates R's blocks, sets its status to <code>WAITING_FOR_REMOTE_KVS</code>, and moves it to a separate queue, <code>kv_holding_waiting</code>. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1730 · vllm/v1/core/sched/scheduler.py:1732</span></div></li>
+        <li><div><b>Release what vLLM does not need.</b> <code>update_state_after_alloc</code> frees server locks on chunks APC turned out to cover. Here there are none: the lookup started at 256, so c0 was never locked.</div></li>
+        <li><div><b>Plan the load.</b> <code>build_connector_meta</code> adds a RETRIEVE for tokens 256 to 1,024 to this step's plan, with <code>skip_first_n_tokens</code> = 256 − 256 = 0. That field counts tokens at the start of the range that vLLM's APC already holds in blocks other requests may be reading, which the server must not write. R's range starts exactly where the APC hit ends, so there are none. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:681</span></div></li>
       </ol>
-      <p>A parked request holds blocks but is not in <code>running</code>, so it does not count against <code>max_num_seqs</code>.</p>
-      <p><a href="scheduler.html">Deep dive: Chapter 2</a></p>
+      <p>A parked request holds blocks but is not in <code>running</code>, so it does not count against <code>max_num_seqs</code>, the cap on running requests, and its load costs no part of the step's token budget. Two things can go wrong here. If there are no free GPU blocks, R waits for blocks like any other request. If R waits too long, its read locks on the server expire after a 300-second read TTL.</p>
+      <p>The parked state, the queues and how the scheduler learns that a load is done are <a href="scheduler.html">Chapter 2</a>.</p>
     </section>
 
     <section class="sec" id="journey-load"><h2>Load: the server copies c1 to c3 straight into R's GPU blocks</h2>
-      <p>The worker sends block numbers and an event handle, never bytes. The server, which mapped vLLM's KV memory once at registration, does the copy on its own CUDA stream.</p>
-      <div class="cards">
-        <div class="card"><span class="tag">Where</span><p>Worker and server, on the same GPU.</p></div>
-        <div class="card"><span class="tag">What moves</span><p>Three chunks, L1 to GPU. gRPC carries only block IDs and an 81-byte handle.</p></div>
-        <div class="card"><span class="tag">Who runs it</span><p>Worker in <code>post_forward</code>; the server's retrieve handler on the worker's affinity thread; the server's copy stream. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:1397</span></p></div>
-        <div class="card"><span class="tag">What can go wrong</span><p>A failed load fails R by default (<code>kv_load_failure_policy</code> "fail"). Only one side isolated: the 64- and 81-byte handles cannot parse each other.</p></div>
-      </div>
+      <p>On the next step the plan carries the RETRIEVE, and the worker side has to get c1 to c3 from the server's L1 into R's GPU blocks. Sending the KV over gRPC would mean serialising 96 MiB, pushing it through a socket and writing it into GPU memory from vLLM's side. LMCache avoids all of that: the worker sends only <i>where</i> to copy, and the server copies.</p>
+      <p>That raises three questions, and each has its own mechanism.</p>
+      <ul>
+        <li><b>Where are R's blocks?</b> The server mapped vLLM's GPU KV memory once, when the worker registered, so a list of block IDs is enough to find them. The RETRIEVE carries R's block IDs for tokens 256 to 1,024 and no KV.</li>
+        <li><b>When is it safe to write?</b> GPU work runs on <i>streams</i>, queues that the GPU runs in order; vLLM's forward pass is on vLLM's stream and the server's copy on the server's own. An <i>event</i> marks a point in a stream. Before the forward pass, <code>bind_connector_metadata</code> records an event on vLLM's stream, and the server's copy stream waits for that event, so the copy starts after vLLM's earlier GPU work, not before. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1143</span></li>
+        <li><b>How does vLLM learn it is done?</b> The server replies with an event of its own that completes after the copy. The worker waits on it, and <code>get_finished</code> reports R's load to the scheduler.</li>
+      </ul>
+      <p>The copy does not wait for this step's forward pass either. The worker sends the RETRIEVE in <code>post_forward</code>, after the forward pass for the other requests has been launched, so the copy and that forward pass run on the GPU at the same time. That is safe because R is parked: no running request reads R's blocks this step. On the server, the retrieve handler runs on the worker's affinity thread, and the copy on the server's copy stream. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:1397</span> <a class="fref" href="#journey-ld">Figure 6</a> steps through it.</p>
+      <p>With <code>--isolated-ipc</code>, as in this scenario, the event is not a CUDA IPC event but a 64-bit write to a slot of a shared semaphore, and its handle is 81 bytes. Both sides must agree on this: if only one side is isolated, the 64- and 81-byte handles cannot parse each other. If a load fails, R fails by default (<code>kv_load_failure_policy</code> “fail”).</p>
       <figure class="scene" id="journey-ld" aria-label="The RETRIEVE for R over isolated IPC" data-pace="4000">
         <div class="stage">
           <svg class="dk" viewBox="0 0 820 320" role="img" aria-label="vLLM worker and LMCache server exchange a gRPC Retrieve and its reply; the server's copy stream waits on a semaphore and copies c1 to c3 from L1 into the GPU blocks.">
@@ -617,35 +721,30 @@
           <li>The copy stream writes c1, c2 and c3 from L1 into R's blocks. No running request reads those blocks this step. How a chunk becomes paged blocks: <a href="copy.html">Chapter 5</a>.</li>
           <li>After the copy, a stream callback releases R's read locks. The server replies with its completion-event handle; the worker waits on it, and <code>get_finished</code> reports the load to the scheduler. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:270</span></li>
         </ol>
+        <figcaption>The RETRIEVE for R under isolated IPC. Only block IDs and event handles cross gRPC; the 96 MiB of KV moves from L1 to the GPU on the server's copy stream.</figcaption>
       </figure>
-      <p><a href="ipc.html">Deep dive: Chapter 4</a> · <a href="copy.html">Deep dive: Chapter 5</a></p>
+      <p>After the copy, a callback on the copy stream releases R's read locks, so c1 to c3 can be evicted from L1 again. How the GPU handles and events are shared, and what isolated IPC changes, is <a href="ipc.html">Chapter 4</a>. How one 256-token chunk is scattered into vLLM's 16-token blocks is <a href="copy.html">Chapter 5</a>.</p>
     </section>
 
     <section class="sec" id="journey-prefill"><h2>Prefill: only 376 of 1,400 tokens are computed</h2>
-      <p>On the pass after the load report, the loaded blocks join vLLM's prefix cache and R returns to WAITING. It is admitted at once, with 376 tokens to run: c4 and the tail.</p>
+      <p>Once the worker reports the load done, the scheduler unparks R on its next pass. Two things happen. The loaded blocks join vLLM's own prefix cache, so a later request with the same prefix can find c1 to c3 on the GPU without asking LMCache. And R returns to <code>WAITING</code> with its first 1,024 tokens counted as computed, so it is admitted at once with only the rest to run.</p>
+      <p>The arithmetic is the payoff of everything so far:</p>
       <div class="big">
         <div><b>256</b>from vLLM's APC</div>
         <div><b>768</b>loaded by LMCache</div>
         <div><b>376</b>computed now</div>
       </div>
-      <div class="cards">
-        <div class="card"><span class="tag">Where</span><p>The GPU, in R's first forward pass as a running request.</p></div>
-        <div class="card"><span class="tag">What moves</span><p>Nothing crosses a process. 376 tokens of new KV are written into R's blocks.</p></div>
-        <div class="card"><span class="tag">Who runs it</span><p>The worker's forward pass; the last prefill token samples R's first token.</p></div>
-        <div class="card"><span class="tag">What can go wrong</span><p>A small token budget splits the prefill over steps. Preemption sends R back to token 0 and a fresh lookup.</p></div>
-      </div>
-      <p>The loaded tokens cost no token budget, only blocks. Slow L2 shows up as R's time to first token, not as lower throughput for everyone else.</p>
-      <p><a href="scheduler.html">Deep dive: Chapter 2</a></p>
+      <p>256 + 768 + 376 = 1,400. R's first forward pass as a running request computes KV only for c4 and the tail (256 + 120 = 376 tokens), writes it into R's blocks, and the last prompt token samples R's first output token. Nothing crosses a process on this hop. Without LMCache, vLLM would have computed 1,400 − 256 = 1,144 tokens.</p>
+      <p>Note where the cost of LMCache lands. The loaded tokens cost blocks but no part of the step's token budget, so the batch is no smaller because R had a hit. A slow L2 shows up as a longer time to first token for R, not as lower throughput for everyone else. If the token budget is small, the 376 tokens may still be split over several steps, as for any prefill. If R is later preempted, it loses its blocks and starts again at token 0 with a fresh lookup (see <a href="#journey-whatif">What if the scenario changes</a>).</p>
+      <p>How the scheduler counts loaded tokens and unparks a request is <a href="scheduler.html">Chapter 2</a>.</p>
     </section>
 
     <section class="sec" id="journey-save"><h2>Save: c4 goes to L1; the tail does not</h2>
-      <p>At the end of planning, the connector offers every newly complete prompt chunk. The lookup already counted 1,024 tokens as stored, so only c4 is new.</p>
-      <div class="cards">
-        <div class="card"><span class="tag">Where</span><p>Worker, then the server's store handler and the first L1.</p></div>
-        <div class="card"><span class="tag">What moves</span><p>One chunk, c4, GPU to L1. The tail stays on the GPU only.</p></div>
-        <div class="card"><span class="tag">Who runs it</span><p><code>wait_for_save</code>; the store handler on the affinity thread; <code>finish_write</code> as a host callback on the copy stream. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:984, :1278</span></p></div>
-        <div class="card"><span class="tag">What can go wrong</span><p>L1 cannot allocate: every key in the call gets OUT_OF_MEMORY and nothing is committed. Already resident: KEY_NOT_WRITABLE, harmless.</p></div>
-      </div>
+      <p>R has just computed 376 tokens of new KV. Which of it should LMCache keep? Storing everything R computes would include the 120-token tail, which has no chunk key, and every output token R generates, which a later prompt is unlikely to repeat exactly. So by default the connector stores only <b>full prompt chunks</b> that LMCache does not have yet. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:658</span></p>
+      <p>For R: the connector tracks how many tokens are already stored, and the lookup set that to the hit, 1,024. The prompt has 1,280 tokens in full chunks. So 1,280 − 1,024 = 256 tokens, exactly one chunk, are new: the plan gets a STORE for tokens 1,024 to 1,280, which is c4. The tail stays on the GPU only.</p>
+      <p>The store mirrors the load, with the copy going the other way. After the forward pass, <code>wait_for_save</code> records an event on vLLM's stream and sends STORE with c4's block IDs and the event handle, then returns without waiting. The server's store handler, on the worker's affinity thread, makes its copy stream wait for that event, so it reads c4 only after the forward pass has written it. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:984</span></p>
+      <p>Where the copy lands matters too. If c4 became visible in L1 while it was still being copied, a lookup from another request could lock and read half a chunk. So L1 writes take two phases. <code>reserve_write</code> stages a buffer that readers cannot see, the copy fills it, and <code>finish_write</code>, run as a host callback on the copy stream once the copy is done, makes c4 a normal resident object. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:1278</span> <a class="fref" href="#journey-sv">Figure 7</a> shows the sequence. vLLM, for its part, keeps R's blocks until the store is reported done, so it cannot reuse them while the server is still reading.</p>
+      <p>If L1 cannot allocate the buffer, every key in that STORE gets <code>OUT_OF_MEMORY</code> and nothing is committed: c4 is simply not cached. If c4 were already resident, the store would get <code>KEY_NOT_WRITABLE</code>, which is harmless.</p>
       <figure class="scene" id="journey-sv" aria-label="The STORE of c4 into L1" data-pace="4000">
         <div class="stage">
           <svg class="dk" viewBox="0 0 820 300" role="img" aria-label="The worker sends Store for c4; the server stages a buffer in L1, copies c4 from the GPU, and finish_write admits it after the copy.">
@@ -727,19 +826,23 @@
           <li>The copy stream fills the buffer from c4's GPU blocks. How paged blocks become one chunk object: <a href="copy.html">Chapter 5</a>.</li>
           <li>A host callback on the copy stream runs <code>finish_write</code> after the copy: c4 becomes resident and the L1 listener wakes the StoreController. The reply's event lets the worker reuse the blocks; vLLM keeps them until the store is reported done.</li>
         </ol>
+        <figcaption>The STORE of c4. The buffer is invisible to readers until <code>finish_write</code> runs after the copy.</figcaption>
       </figure>
-      <p><a href="l1.html">Deep dive: Chapter 6</a> · <a href="copy.html">Deep dive: Chapter 5</a></p>
+      <p>The two-phase write, L1's states and its listeners are <a href="l1.html">Chapter 6</a>. How R's blocks are gathered into one chunk object is <a href="copy.html">Chapter 5</a>.</p>
     </section>
 
     <section class="sec" id="journey-l2"><h2>Write-through: the StoreController copies c4 to fs in the background</h2>
-      <p>No one waits for this hop. vLLM has its first token; the engine is already decoding. The server writes c4 to every L2 adapter, which here is just fs.</p>
-      <div class="cards">
-        <div class="card"><span class="tag">Where</span><p>The server's StoreController for this L1, and the fs adapter.</p></div>
-        <div class="card"><span class="tag">What moves</span><p>One chunk, L1 to one file on disk.</p></div>
-        <div class="card"><span class="tag">Who runs it</span><p>The StoreController's poll loop; fs's asyncio thread does the I/O.</p></div>
-        <div class="card"><span class="tag">What can go wrong</span><p>Stores already lock 64% of L1: c4 waits, unlocked. Power loss: no fsync, so c4 may be lost; a short file fails the load instead of returning bad KV.</p></div>
-      </div>
-      <figure class="fig"><div class="stage">
+      <p>c4 is now in L1, but L1 is the tier that evicts. That is exactly how c2 and c3 ended up only in L2 in this scenario: L1 dropped them, and the L2 copy is what saved R from computing them again. So a chunk that should survive L1's eviction needs a copy in L2.</p>
+      <p>There are two classic ways to get one. <i>Write-back</i> copies a chunk down only when the upper tier evicts it. <i>Write-through</i> copies it down as soon as the upper tier has it. LMCache writes through: the end of the L1 write is the trigger. When <code>finish_write</code> made c4 resident, an L1 listener woke the <b>StoreController</b>, a background loop with one instance per L1. <span class="src">distributed/storage_controllers/store_controller.py:643</span> The code does not give a reason for writing through; one consequence is that eviction itself never writes to disk: it only deletes.</p>
+      <p>No one waits for this hop. vLLM has its first token and is already decoding. For c4, the StoreController:</p>
+      <ol class="flow">
+        <li><div><b>Checks room.</b> L1 objects being written to L2 are read-locked, so they cannot be evicted mid-write. To keep those locks from filling L1, in-flight stores are capped at 0.8 × (1 − 0.2) = 64% of L1. If the cap is reached, c4 waits, unlocked. <span class="src">distributed/storage_controllers/store_controller.py:692</span></div></li>
+        <li><div><b>Asks the store policy.</b> The default policy sends every full chunk to every L2 adapter, here just fs, and keeps it in L1. <span class="src">distributed/storage_controllers/store_policy.py:128</span></div></li>
+        <li><div><b>Writes the file.</b> On its asyncio thread, fs skips the write if the file exists, otherwise writes a temporary file and renames it to c4's name, so a reader never sees half a file. <span class="src">distributed/l2_adapters/fs_l2_adapter.py:649, :684</span></div></li>
+        <li><div><b>Unlocks.</b> The read lock on c4 is released. c4 is now in L1 and in fs.</div></li>
+      </ol>
+      <p><a class="fref" href="#journey-wt">Figure 8</a> shows the path. One caution: fs does not fsync, so after a power loss c4 may be gone. A truncated file fails the load rather than returning bad KV.</p>
+      <figure class="fig" id="journey-wt"><div class="stage">
         <svg class="dk" viewBox="0 0 900 200" role="img" aria-label="c4 in L1 goes to the StoreController, then the default store policy, then the fs adapter, which writes a temp file and renames it.">
           <rect class="bx l1" x="10" y="40" width="160" height="100" rx="8"/>
           <text class="b" x="24" y="64">L1</text>
@@ -794,26 +897,21 @@
           <text class="sm" x="16" y="368">done: release the read lock;</text>
           <text class="sm" x="16" y="386">the default policy deletes nothing from L1</text>
         </svg></div>
-        <figcaption>The L1 write finishing is the only trigger. Nothing filters by expected reuse. <span class="src">distributed/storage_controllers/store_controller.py:643, :692 · distributed/storage_controllers/store_policy.py:128 · distributed/l2_adapters/fs_l2_adapter.py:649, :684</span></figcaption>
+        <figcaption>Write-through of c4. The L1 write finishing is the only trigger, and nothing filters by expected reuse. <span class="src">distributed/storage_controllers/store_controller.py:643, :692 · distributed/storage_controllers/store_policy.py:128 · distributed/l2_adapters/fs_l2_adapter.py:649, :684</span></figcaption>
       </figure>
-      <p><a href="l2-storage.html">Deep dive: Chapter 7</a></p>
+      <p>Store policies, adapters and the file layout are <a href="l2-storage.html">Chapter 7</a>.</p>
     </section>
 
     <section class="sec" id="journey-later"><h2>Later: L1 forgets, fs remembers</h2>
-      <p>R is done, but its chunks live on. L1 now holds c1 to c4; fs holds c1 to c4. What happens next depends on L1 pressure.</p>
-      <div class="cards">
-        <div class="card"><span class="tag">Where</span><p>The L1 eviction loop, one thread per L1, waking every second.</p></div>
-        <div class="card"><span class="tag">What moves</span><p>Nothing is copied. Past 0.8 usage, a pass deletes 20% of the tracked keys, LRU first, skipping locked ones.</p></div>
-        <div class="card"><span class="tag">Who runs it</span><p><code>L1EvictionController</code>. fs has no declared capacity, so no global L2 eviction runs on it.</p></div>
-        <div class="card"><span class="tag">What can go wrong</span><p>fs grows without bound unless per-tenant <code>IsolatedLRU</code> quotas cap it.</p></div>
-      </div>
-      <p>The next request with the same first 1,280 tokens takes the same path. Whatever is still in vLLM's prefix cache costs nothing; LMCache serves the rest from L1 if it is there, or from fs through a prefetch. Its tail is computed again.</p>
-      <p><a href="l1.html">Deep dive: Chapter 6</a> · <a href="l2-storage.html">Chapter 7</a></p>
+      <p>R finishes and vLLM frees its blocks, but its chunks live on: L1 holds c1 to c4, and so does fs. What decides how long they stay?</p>
+      <p>In L1, an eviction loop, the <code>L1EvictionController</code>, runs on its own thread per L1 and wakes every second. When L1 usage passes 0.8, one pass deletes 20% of the tracked keys, least recently used first, and skips any key that is locked. Nothing is copied on eviction: with write-through, the L2 copy was made when the chunk arrived. fs declares no capacity, so no global L2 eviction runs on it; it grows without bound unless per-tenant <code>IsolatedLRU</code> quotas cap it.</p>
+      <p>Now suppose the same prompt arrives again later, with c0 still in vLLM's APC but c1 to c4 evicted from L1. The same hops run as for R: a LOOKUP for tokens 256 to 1,280, a prefetch that this time reads all four chunks from fs into L1, a hit of 1,280, and a prefill of only the 120-token tail. Had L1 kept c1 to c4, the prefetch would only lock them and fs would not be read at all. Either way the tail is computed again, every time.</p>
+      <p>L1 eviction is <a href="l1.html">Chapter 6</a>; L2 capacity and quotas are <a href="l2-storage.html">Chapter 7</a>.</p>
     </section>
 
     <section class="sec" id="journey-timeline"><h2>The same request, as a timeline</h2>
-      <p>Who does what, step by step. Columns are vLLM engine steps; the last one is background work that no step waits for.</p>
-      <figure class="fig"><div class="stage">
+      <p>The sections above took the hops one at a time. <a class="fref" href="#journey-timeline-fig">Figure 9</a> puts them side by side, one row per thread of work and one column per vLLM engine step, so you can see what overlaps. Three things stand out. In every engine step the scheduler does something for R but never waits on LMCache: R is skipped, parked or run. The worker touches R only from step M, because before that R has no blocks. And the last column, the write to fs, happens after R has its first token, so no step waits for it.</p>
+      <figure class="fig" id="journey-timeline-fig"><div class="stage">
         <svg class="dk" viewBox="0 0 920 390" role="img" aria-label="Swimlane timeline: scheduler, worker, server handlers, PrefetchController, StoreController and fs thread across engine steps, with R's state underneath.">
           <g class="b"><text x="235" y="26" text-anchor="middle">step N</text><text x="385" y="26" text-anchor="middle">steps N+1 …</text><text x="535" y="26" text-anchor="middle">step M</text><text x="685" y="26" text-anchor="middle">step M+1</text><text x="835" y="26" text-anchor="middle">background</text></g>
           <g class="sm">
@@ -891,7 +989,7 @@
     </section>
 
     <section class="sec" id="journey-whatif"><h2>What if the scenario changes</h2>
-      <p>Each card changes one thing about R's setup. The hops stay; the outcome shifts.</p>
+      <p>The same hops cover other setups; only which tier serves which chunk changes. Each card below changes one thing about R's setup. Try to work out the hit, the prefill and what is stored before reading the answer: the arithmetic is the same as in <a href="#journey-scenario">the example</a>.</p>
       <div class="cards">
         <div class="card"><span class="tag">L1 has everything</span><h3>c1 to c4 all in L1</h3><p>The lock pass covers the request; fs is never asked. Hit 1,280, load 1,024, prefill only the 120-token tail. Nothing new is stored. <a href="prefetch.html">Chapter 3</a></p></div>
         <div class="card"><span class="tag">L2 read fails</span><h3>fs cannot read c3</h3><p>c3 is deleted and counted <code>not_found</code>; finish replans on L1 locks and drops c3's successors. Hit 768, prefill 632, and c3 and c4 are stored. <a href="prefetch.html">Chapter 3</a></p></div>
@@ -903,7 +1001,8 @@
     </section>
 
     <section class="sec" id="journey-recap"><h2>Recap: where every token came from, and where it ended up</h2>
-      <figure class="fig"><div class="stage">
+      <p><a class="fref" href="#journey-recap-fig">Figure 10</a> sums up R's 1,400 tokens: where each chunk came from, and which tiers hold it afterwards. The table after it maps each hop to the chapter that explains it.</p>
+      <figure class="fig" id="journey-recap-fig"><div class="stage">
         <svg class="dk" viewBox="0 0 900 270" role="img" aria-label="R's tokens as a bar. c0 came from APC, c1 from L1, c2 and c3 from fs through L1, c4 and the tail were computed. Afterwards c1 to c4 are in L1 and fs; the tail is only on the GPU.">
           <g class="mono"><text x="189" y="24" text-anchor="middle">c0 · 0–255</text><text x="328" y="24" text-anchor="middle">c1</text><text x="467" y="24" text-anchor="middle">c2</text><text x="606" y="24" text-anchor="middle">c3</text><text x="745" y="24" text-anchor="middle">c4</text><text x="847" y="24" text-anchor="middle">tail</text></g>
           <text class="sm" x="10" y="56">came from</text>
@@ -973,16 +1072,37 @@
       </figure>
       <table>
         <tr><th>Hop</th><th>What happened to R</th><th>Chapter</th></tr>
-        <tr><td>Arrival</td><td>APC hit 256, LOOKUP for 256 to 1,280, skipped</td><td><a href="scheduler.html">3</a></td></tr>
-        <tr><td>Lookup</td><td>c1 locked in L1; c2, c3 loaded from fs; hit 1,024</td><td><a href="prefetch.html">6</a>, <a href="l2-storage.html">5</a></td></tr>
-        <tr><td>Parking</td><td>WAITING_FOR_REMOTE_KVS, blocks held, RETRIEVE planned</td><td><a href="scheduler.html">3</a></td></tr>
-        <tr><td>Load</td><td>c1 to c3 copied L1 to GPU over CUDA IPC</td><td><a href="ipc.html">2</a>, <a href="copy.html">7</a></td></tr>
-        <tr><td>Prefill</td><td>376 tokens computed, first token sampled</td><td><a href="scheduler.html">3</a></td></tr>
-        <tr><td>Save</td><td>c4 copied GPU to L1; tail not stored</td><td><a href="l1.html">4</a>, <a href="copy.html">7</a></td></tr>
-        <tr><td>Write-through</td><td>c4 written to fs in the background</td><td><a href="l2-storage.html">5</a></td></tr>
-        <tr><td>Later</td><td>L1 may evict; fs keeps c1 to c4</td><td><a href="l1.html">4</a></td></tr>
+        <tr><td><a href="#journey-arrive">Arrival</a></td><td>APC hit 256, LOOKUP for 256 to 1,280, skipped</td><td><a href="scheduler.html">2</a></td></tr>
+        <tr><td><a href="#journey-lookup">Lookup</a></td><td>c1 locked in L1; c2, c3 loaded from fs; hit 1,024</td><td><a href="prefetch.html">3</a>, <a href="l2-storage.html">7</a></td></tr>
+        <tr><td><a href="#journey-park">Parking</a></td><td>WAITING_FOR_REMOTE_KVS, blocks held, RETRIEVE planned</td><td><a href="scheduler.html">2</a></td></tr>
+        <tr><td><a href="#journey-load">Load</a></td><td>c1 to c3 copied L1 to GPU over CUDA IPC</td><td><a href="ipc.html">4</a>, <a href="copy.html">5</a></td></tr>
+        <tr><td><a href="#journey-prefill">Prefill</a></td><td>376 tokens computed, first token sampled</td><td><a href="scheduler.html">2</a></td></tr>
+        <tr><td><a href="#journey-save">Save</a></td><td>c4 copied GPU to L1; tail not stored</td><td><a href="l1.html">6</a>, <a href="copy.html">5</a></td></tr>
+        <tr><td><a href="#journey-l2">Write-through</a></td><td>c4 written to fs in the background</td><td><a href="l2-storage.html">7</a></td></tr>
+        <tr><td><a href="#journey-later">Later</a></td><td>L1 may evict; fs keeps c1 to c4</td><td><a href="l1.html">6</a>, <a href="l2-storage.html">7</a></td></tr>
       </table>
     </section>
+
+<section class="sec end" id="journey-summary"><h2>Summary</h2>
+<ul>
+<li>vLLM's own prefix cache (APC) keeps KV only until its GPU blocks are needed again. LMCache keeps copies in two larger tiers, L1 (the server's host memory) and L2 (here, files), and every byte between the GPU and L2 passes through L1.</li>
+<li>In multiprocess mode LMCache is a separate server. vLLM's connector sends small gRPC messages (token IDs, block IDs, event handles); the server copies KV itself, straight between L1 and vLLM's GPU blocks, which it mapped with CUDA IPC.</li>
+<li>KV is stored in 256-token chunks named by chained hashes, so a hit is always a prefix and the 120-token tail is never looked up or stored by default. R's LOOKUP covers tokens 256 to 1,280: past APC's c0, up to the last full chunk.</li>
+<li>A lookup is also a prefetch: the hit is published only when every chunk in it is in L1 and read-locked. For R, c1 is locked in L1, c2 and c3 are read from fs, and c4 is missing, so the hit is 1,024.</li>
+<li>The scheduler never waits on LMCache. R is skipped until the answer arrives, then parked in <code>kv_holding_waiting</code> with blocks for 768 tokens while the server copies c1 to c3 in, so the cost of a slow tier is R's time to first token, not everyone's throughput.</li>
+<li>R computes only 1,400 − 1,024 = 376 tokens. Only c4 is new and full, so only c4 is stored: a two-phase write into L1, then a background write-through to fs. When L1 later evicts, fs still has c1 to c4.</li>
+</ul>
+</section>
+
+<section class="sec end" id="journey-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>A second request shares R's first 1,024 tokens but then differs. Can LMCache serve it R's c4?</summary><p>No. c4's key is a hash chained over c0 to c4, so the second request's fifth chunk has a different key even if some of its tokens match. Its hit can reach at most 1,024 tokens. <a href="#journey-chunks">Chunks</a></p></details>
+<details class="q"><summary>Why does R's LOOKUP start at token 256 and end at token 1,280, not at 0 and 1,400?</summary><p>The start is vLLM's APC hit (c0) floored to a chunk, since LMCache only needs to look past what vLLM already holds. The end is 1,400 floored to whole chunks, 5 × 256 = 1,280, because the 120-token tail has no key while <code>save_unfull_chunk</code> is off. <a href="#journey-arrive">Arrival</a></p></details>
+<details class="q"><summary>Why doesn't the server answer the LOOKUP straight from an index of the keys it has?</summary><p>Between the answer and the copy, L1 could evict a promised chunk, and chunks only in fs would have to be read from disk during the copy. So the hit is published only once every chunk in it is in L1 and read-locked. <a href="#journey-lookup">Lookup</a></p></details>
+<details class="q"><summary>The hit arrives. Why does vLLM park R instead of running it straight away?</summary><p>R's forward pass would read blocks that the server has not filled yet, and copying inside the step would hold up the whole batch. Parked, R holds its 768 tokens' worth of blocks while the copy runs, and other requests keep running. <a href="#journey-park">Parking</a></p></details>
+<details class="q"><summary>Suppose fs cannot read c3. What is R's hit, how many tokens does it prefill, and what gets stored?</summary><p>c3 and every chunk after it drop out of the hit, so it is 768 (c0 to c2). R prefills 1,400 − 768 = 632 tokens, and c3 and c4 are now new full chunks, so both are stored. <a href="#journey-whatif">What if the scenario changes</a></p></details>
+<details class="q"><summary>c4 is already in L1 after the store. Why write it to fs at once instead of when L1 evicts it?</summary><p>LMCache writes through: the end of the L1 write wakes the StoreController, which copies c4 to fs in the background. Eviction then only deletes, never waits on a disk write, and an evicted chunk can still be read back from fs, as c2 and c3 were for R. <a href="#journey-l2">Write-through</a></p></details>
+</section>
 
   </div></div>
 

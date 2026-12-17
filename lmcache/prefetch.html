@@ -7,7 +7,7 @@
 <meta name="description" content="A lookup also starts a prefetch: L1 hits are locked, missing chunks are loaded from L2 into L1, and vLLM reads only once everything it was promised sits in host memory.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 </head>
 <body class="has-sb" data-guide="lmcache">
@@ -24,10 +24,129 @@
     <div>
       <div class="kicker">Chapter 3</div>
       <h1>L2 prefetch: from lookup to locked L1</h1>
-      <p class="lede">A lookup does more than count cached tokens. It locks the chunks already in L1, loads the missing ones from L2 into L1, and locks those too. vLLM keeps scheduling and asks again each step, so it only reads once every promised chunk is in host memory.</p>
+      <p class="lede">Chapter 1 said that R’s lookup “locks c1 and brings c2 and c3 up from fs”. This chapter explains how. By the end you should be able to take any lookup and work out which chunks are served from L1 and which are loaded from L2, how much host memory the prefetch holds and for how long, when it has to wait for room, and why vLLM never waits on a slow disk.</p>
+      <div class="tldr"><b>TL;DR</b>
+        <ul>
+          <li>A lookup is a <b>promise</b>: the server reports a hit only after every chunk in it sits in L1 under a read lock, so vLLM’s later read never touches L2. vLLM sends LOOKUP and polls each step instead of waiting.</li>
+          <li>The <code>PrefetchController</code> sees a request as a <b>grid</b> (one row per object group and rank, one column per chunk) and keeps every lock it takes as a bitmap over that grid, so any failure is undone by one walk over the maps.</li>
+          <li>The <b>plan</b> serves each chunk from L1 if it can, else from the lowest-indexed L2 adapter that has it. The fetching policy decides which found chunks are worth loading: for vLLM, only the contiguous prefix.</li>
+          <li><b>Admission</b> caps the L1 that prefetch may hold, by default half of it, counting each request at its worst case until its lookup ends. The queue is first come, first served.</li>
+          <li>Locks protect chunks from eviction but do not refresh <b>recency</b>, so finish touches the hit in chunk order: eviction then drops the end of a prefix before its start.</li>
+        </ul>
+      </div>
       <nav class="onpage" aria-label="On this page"></nav>
     </div>
-    <figure class="scene" id="prefetch-hero" aria-label="The path of one prefetch request" data-pace="3800">
+  </div></div>
+
+  <div class="band"><div class="wrap">
+
+    <section class="sec" id="prefetch-why"><h2>The problem: promising a hit that vLLM can read without waiting</h2>
+      <p>When vLLM admits a request, it asks LMCache one question: how many of this prompt’s tokens can you give me? The answer decides how many GPU blocks vLLM allocates and how many tokens it skips computing. If the answer is too high, vLLM reads KV that is not there; if it is too low, vLLM recomputes KV that was cached.</p>
+      <p>With only L1, the question is easy. L1 is the server’s own host memory (DRAM): checking a chunk is a dictionary lookup, and copying it to the GPU is fast. L2 is different. An L2 adapter is a slower tier behind L1, such as files on a local disk (<code>fs</code>), a remote store or another node. Reading a chunk from it means a file read or a network round trip, which can take longer than a whole scheduler step. So what should a lookup do about chunks that are only in L2?</p>
+      <ul>
+        <li><b>Ignore L2.</b> Answer from L1 alone. That is fast but wastes the L2 tier: every chunk evicted from L1 is recomputed.</li>
+        <li><b>Wait for L2.</b> Block the lookup until L2 answers. vLLM’s scheduler builds one batch per step for every running request, so a slow disk would stall all of them.</li>
+        <li><b>Count L2, read it later.</b> Answer with what L2 has and read it when vLLM retrieves. Then the worker waits on the disk in the middle of a load, and a chunk can be deleted between the answer and the read.</li>
+      </ul>
+      <p>LMCache does none of these. A lookup starts a <b>prefetch</b>: the server read-locks the chunks already in L1, loads the chunks found only in L2 into L1, locks those too, and only then publishes the hit. vLLM does not wait for this; it asks again each step. By the time vLLM hears a number, every chunk behind it sits in L1 and cannot be evicted, so the retrieve that follows is a host-to-GPU copy, as Chapters 4 and 5 describe.</p>
+      <p><b>The running example.</b> As in <a href="journey.html#journey-scenario">Chapter 1</a>, R is a 1,400-token prompt cut into 256-token chunks: c0 to c4 and a 120-token tail. c0 is in vLLM’s own GPU prefix cache, c1 is in L1, c2 and c3 are only in L2 (one <code>fs</code> adapter), and c4 has never been seen. The model is the one Chapter 5 uses, where one chunk is 32 MiB (<a href="copy.html">Chapter 5</a>). This chapter follows R’s prefetch from LOOKUP to the published hit of 1,024 tokens, and uses bigger made-up requests where R is too simple to show a rule.</p>
+    </section>
+
+    <section class="sec" id="prefetch-wait"><h2>How vLLM waits without blocking: send LOOKUP, then poll</h2>
+      <p>The first half of the design is on vLLM’s side. The connector’s scheduler hook <code>get_num_new_matched_tokens</code> sends LOOKUP to the server, starting where vLLM’s own prefix-cache hit ends, and returns without waiting for an answer. For R, that is tokens 256 to 1,280: c0 is already on the GPU and the tail is not looked up. With <code>lmcache.mp.eager_prefetch=true</code> the lookup goes out earlier, when the request enters the waiting queue. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1525, :1611</span></p>
+      <p>Until the result arrives, the hook returns <code>(None, True)</code>, which tells the scheduler “not yet”: R is skipped for this step and keeps its place in the queue, while other requests run. On a later step the hook returns the hit, and the scheduler allocates blocks for it and parks R in <code>WAITING_FOR_REMOTE_KVS</code> until the worker has copied the KV in. <a class="fref" href="#prefetch-wait-fig">Figure 1</a> shows R across four steps. <span class="src">vllm/v1/core/sched/scheduler.py:1300, :1732</span></p>
+      <figure class="fig" id="prefetch-wait-fig"><div class="stage">
+        <svg class="dk" viewBox="0 0 860 230" role="img" aria-label="Timeline: the scheduler sends LOOKUP, skips the request while the prefetch runs, then gets n tokens and the worker retrieves from locked L1">
+          <text class="b" x="10" y="44">vLLM scheduler</text>
+          <text class="b" x="10" y="164">LMCache server</text>
+          <path class="ln soft" d="M150 40H850"/><path class="ln soft" d="M150 160H850"/>
+          <rect class="bx l2" x="190" y="146" width="380" height="28" rx="5"/><text class="sm" x="200" y="165">prefetch running: lock, L2 lookup, load</text>
+          <rect class="bx l1 on" x="570" y="146" width="260" height="28" rx="5"/><text class="sm" x="580" y="165">published, chunks locked in L1</text>
+          <g><circle class="fink" cx="180" cy="40" r="5"/><text class="sm" x="180" y="24" text-anchor="middle">step 1</text>
+          <circle class="fink" cx="360" cy="40" r="5"/><text class="sm" x="360" y="24" text-anchor="middle">step 2</text>
+          <circle class="fink" cx="540" cy="40" r="5"/><text class="sm" x="540" y="24" text-anchor="middle">step 3</text>
+          <circle class="facc" cx="680" cy="40" r="5"/><text class="sm" x="680" y="24" text-anchor="middle">step 4</text></g>
+          <path class="ln" d="M180 46L196 146" marker-end="url(#ar)"/><text class="sm" x="198" y="112">LOOKUP</text>
+          <path class="ln dash" d="M360 46V146" marker-end="url(#ar)"/><text class="sm" x="366" y="112">QUERY: not yet</text>
+          <path class="ln dash" d="M540 46V146" marker-end="url(#ar)"/><text class="sm" x="546" y="112">QUERY: not yet</text>
+          <path class="ln on" d="M680 146V46" marker-end="url(#ar)"/><text class="sm" x="686" y="124">n tokens</text>
+          <text class="sm" x="192" y="68">(None, True): skip</text><text class="sm" x="368" y="68">skip</text><text class="sm" x="548" y="68">skip</text>
+          <text class="sm" x="690" y="68">WAITING_FOR_REMOTE_KVS,</text><text class="sm" x="690" y="84">blocks allocated</text>
+          <text class="sm" x="700" y="220" text-anchor="middle">worker RETRIEVE copies locked L1 to GPU</text>
+          <path class="ln" d="M700 174V204" marker-end="url(#ar)"/>
+        </svg>
+<svg class="ph" viewBox="0 0 360 410" role="img" aria-label="Timeline: the scheduler sends LOOKUP, skips the request while the prefetch runs, then gets n tokens and the worker retrieves from locked L1">
+          <text class="b" x="10" y="20">vLLM scheduler</text>
+          <text class="b" x="350" y="20" text-anchor="end">LMCache server</text>
+          <path class="ln soft" d="M60 34V300"/>
+          <rect class="bx l2" x="226" y="48" width="124" height="222" rx="5"/><text class="sm" x="236" y="70">prefetch running:</text><text class="sm" x="236" y="86">lock, L2 lookup,</text><text class="sm" x="236" y="102">load</text>
+          <rect class="bx l1 on" x="226" y="270" width="124" height="70" rx="5"/><text class="sm" x="236" y="298">published, chunks</text><text class="sm" x="236" y="314">locked in L1</text>
+          <g><circle class="fink" cx="60" cy="60" r="5"/><text class="sm" x="50" y="64" text-anchor="end">step 1</text>
+          <circle class="fink" cx="60" cy="140" r="5"/><text class="sm" x="50" y="144" text-anchor="end">step 2</text>
+          <circle class="fink" cx="60" cy="220" r="5"/><text class="sm" x="50" y="224" text-anchor="end">step 3</text>
+          <circle class="facc" cx="60" cy="294" r="5"/><text class="sm" x="50" y="298" text-anchor="end">step 4</text></g>
+          <path class="ln" d="M66 60H226" marker-end="url(#ar)"/><text class="sm" x="74" y="52">LOOKUP</text><text class="sm" x="74" y="76">(None, True): skip</text>
+          <path class="ln dash" d="M66 140H226" marker-end="url(#ar)"/><text class="sm" x="74" y="132">QUERY: not yet</text><text class="sm" x="74" y="156">skip</text>
+          <path class="ln dash" d="M66 220H226" marker-end="url(#ar)"/><text class="sm" x="74" y="212">QUERY: not yet</text><text class="sm" x="74" y="236">skip</text>
+          <path class="ln on" d="M226 294H66" marker-end="url(#ar)"/><text class="sm" x="74" y="286">n tokens</text><text class="sm" x="10" y="322">WAITING_FOR_REMOTE_KVS,</text><text class="sm" x="10" y="338">blocks allocated</text>
+          <path class="ln" d="M288 340V366" marker-end="url(#ar)"/>
+          <text class="sm" x="350" y="384" text-anchor="end">worker RETRIEVE copies</text><text class="sm" x="350" y="400" text-anchor="end">locked L1 to GPU</text>
+        </svg></div>
+        <figcaption>Until the result arrives, <code>get_num_new_matched_tokens</code> returns <code>(None, True)</code> and the scheduler skips the request for this step. With <code>n</code> tokens it moves the request to <code>WAITING_FOR_REMOTE_KVS</code> and allocates blocks. <span class="src">vllm/v1/core/sched/scheduler.py:1300, :1732</span></figcaption>
+      </figure>
+      <div class="callout new"><b>Coming from vLLM</b>
+        <p>vLLM’s own prefix cache answers in the same step, from a hash table of GPU blocks. An external connector may answer “not yet”, and that is what lets LMCache move data before it commits to a number. <a href="scheduler.html#scheduler-poll">Chapter 2</a> covers the scheduler side in detail.</p>
+      </div>
+      <p>A few details matter when something goes wrong:</p>
+      <ul>
+        <li><b>Polling.</b> The scheduler-side <code>LookupState</code> sends <code>QUERY_PREFETCH_STATUS</code> to each server once that server acks LOOKUP, at most once per scheduler check. With <code>lmcache.mp.nonblocking_lookup_status</code> (default true) the check does not wait for replies. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:929</span></li>
+        <li><b>Blocking variant.</b> The server also offers <code>WAIT_PREFETCH_STATUS</code>, which blocks until the result is published. The vLLM connector does not use it. <span class="src">multiprocess/modules/lookup.py:645</span></li>
+        <li><b>Timeouts are per RPC.</b> A LOOKUP or status RPC unanswered within <code>lmcache.mp.mq_timeout</code> (300 s) marks the server unhealthy and lookups return 0. There is no per-request deadline on the server, so a hung adapter keeps its request in flight, holding staging.</li>
+        <li><b>Unread results.</b> If a request ends before vLLM reads its result, session teardown abandons the prefetch. A finished one hands its locks back for release, unless they are older than the read TTL. One still running publishes nothing and releases its own locks when it finishes. <span class="src">multiprocess/modules/lookup.py:1173 · prefetch_controller.py:1873</span></li>
+      </ul>
+      <p>The rest of this chapter is about the other half: what the server does between LOOKUP and the published hit.</p>
+    </section>
+
+    <section class="sec" id="prefetch-grid"><h2>What the controller tracks: a grid of cells and three bitmaps</h2>
+      <p>On the server, a lookup handler hashes the prompt into chunk keys and asks the KV load policy whether to load at all. It touches the prefix vLLM already holds (c0 for R) so LRU keeps it, without locking it, and hands the rest to the <code>PrefetchController</code> as a <code>PrefetchTaskSpec</code> with the defaults: fetching policy <code>"prefix"</code> and lock mode <code>LOCK</code>. <span class="src">multiprocess/modules/lookup.py:513, :575</span></p>
+      <p>The <code>PrefetchController</code> runs on its own background thread. The <code>StorageManager</code> builds one per server, with the policy from <code>--l2-prefetch-policy</code> and the cap from <code>--l2-prefetch-inflight-watermark</code>. <span class="src">distributed/storage_controllers/prefetch_controller.py:568 · distributed/storage_manager.py:256</span> Paths on this page are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code> or <code>vllm/</code>.</p>
+      <p>A request is more than a list of chunks. LMCache stores one object per chunk per <b>object group</b> (a set of layers stored with one memory layout) per <b>KV rank</b> (the GPU rank that holds that slice of KV). So the controller sees a <b>grid</b>: one row per (object group, KV rank) pair and one column per chunk. A <b>cell</b> is one object. Each row also carries a window: −1 for full attention, which needs every chunk of the prefix, or <i>w</i> chunks for a sliding-window or recurrent group, which needs only the last few. <span class="src">distributed/api.py:635</span></p>
+      <p><b>Work it out for R.</b> R runs at TP=1 with one object group, so its grid has 1 row. The spec covers c1 to c4, so it has 4 columns: 4 cells, 4 × 32 MiB = 128 MiB if every one had to be loaded. A model with two object groups at TP=2, each group stored per rank, would have 2 × 2 = 4 rows for the same chunks.</p>
+      <p>Every state of the request is a <b>bitmap</b> over that grid, one per L1 manager or L2 adapter. Three maps hold everything the request has locked or reserved:</p>
+      <table>
+        <tr><th>Map</th><th>Indexed by</th><th>Cells it marks</th></tr>
+        <tr><td><code>l1_locked_keys</code></td><td>L1 manager</td><td>Read-locked in L1 (resident, or loaded from L2)</td></tr>
+        <tr><td><code>l2_locked_keys</code></td><td>L2 adapter</td><td>Pinned by the adapter for this request</td></tr>
+        <tr><td><code>l1_reserved_keys</code></td><td>L1 manager</td><td>Staging reserved for an L2 load</td></tr>
+      </table>
+      <p class="src">distributed/storage_controllers/prefetch_controller.py:437</p>
+      <p>Why keep the state this way? Every step updates the maps before it moves on, so at any moment they name exactly what the request holds. Error handling then needs no special cases: an error at any point returns every lock and buffer the maps record and publishes a hit of zero. <span class="src">prefetch_controller.py:14, :1898</span></p>
+      <p>For reference, the options a spec carries:</p>
+      <table>
+        <tr><th>Field</th><th>Default</th><th>Values</th></tr>
+        <tr><td><code>fetching_policy</code></td><td><code>"prefix"</code></td><td><code>prefix</code>, <code>full</code>, <code>whole_chunk</code></td></tr>
+        <tr><td><code>lock_mode</code></td><td><code>LOCK</code></td><td><code>LOCK</code>, <code>NO_LOCK</code></td></tr>
+        <tr><td><code>allowed_l1_memory_tags</code> / <code>allowed_l2_memory_tags</code></td><td><code>None</code> (all)</td><td>Which L1s count as hits, which L2s to ask; an empty set allows none</td></tr>
+        <tr><td><code>priority</code></td><td><code>NORMAL</code></td><td><code>NORMAL</code>, <code>HIGH</code></td></tr>
+        <tr><td><code>held_bytes</code></td><td>0</td><td>L1 bytes an earlier leg of the same lookup already holds locked</td></tr>
+      </table>
+      <p class="src">distributed/api.py:676</p>
+    </section>
+
+    <section class="sec" id="prefetch-path"><h2>Following R through the controller: lock, look up, plan, stage, load, finish</h2>
+      <p>Each phase below exists because of one way the promise could break. Follow R through them:</p>
+      <ol class="flow">
+        <li><div><b>Wait for room.</b> R joins a first-come, first-served queue and starts only when L1 has room for its worst case, 128 MiB (<a href="#prefetch-admission">Admission</a>). Without this, a burst of lookups could fill L1 with half-loaded chunks.</div></li>
+        <li><div><b>Lock the L1 hits.</b> Every key resident in an allowed L1 is read-locked, once per reader of its row (<code>num_kv_readers</code>: 1 for R, 8 for a TP=8 group stored once). c1 is locked here, so eviction cannot take it while the rest loads. If L1 alone already serves the whole request, the request finishes here and L2 is never asked. <span class="src">prefetch_controller.py:1350, :411</span></div></li>
+        <li><div><b>Ask every eligible L2 adapter, in parallel.</b> Each adapter looks up the keys and pins the ones it has, so they are not deleted before the load. An adapter is skipped when it is draining or its memory tags are not allowed, and the phase ends when the slowest adapter answers. fs is asked about all four of R’s keys, c1 included: the controller does not subtract L1 hits yet (a code comment notes this as future work). fs answers with c1, c2 and c3. <span class="src">prefetch_controller.py:1666, :1326</span></div></li>
+        <li><div><b>Plan.</b> The policy assigns each needed cell to exactly one tier, and every lock outside the plan is released. For R: c1 from L1, c2 and c3 from fs. c4 is nowhere, so the prefix ends there. fs’s pin on c1 is not needed and is released. <span class="src">prefetch_controller.py:1401</span></div></li>
+        <li><div><b>Reserve staging.</b> An L2 adapter cannot write into memory that does not exist yet, so the controller first reserves an L1 buffer per loaded cell, write-locked and invisible to readers, under a tag of its own (<code>prefetch:&lt;id&gt;</code>) so two requests loading the same key do not contend. For R that is 2 × 32 = 64 MiB in fs’s <b>affinity L1</b>, the one L1 each adapter is bound to. A failed reservation (<code>l1_oom</code>, or <code>l1_contended</code>: the key sits in an L1 this request may not read) drops that cell’s L2 pin, and the request is planned again. <span class="src">prefetch_controller.py:96, :1485</span></div></li>
+        <li><div><b>Load and admit, per adapter.</b> Each adapter gets one load task with the keys and their buffers. When it finishes, <code>finish_write_and_reserve_read</code> turns the loaded buffers into cached, read-locked objects, failed ones are deleted and counted as <code>not_found</code>, and the adapter’s pins are released. A fast adapter does not wait for a slow one. <span class="src">prefetch_controller.py:1587, :1701</span></div></li>
+        <li><div><b>Finish.</b> The policy plans once more, on the L1 locks alone, so a short load leaves no unusable cell locked. The hit is touched in chunk order for LRU, then published with an L1/L2 split. R’s hit is c1 to c3: 1 cell from L1 and 2 from L2. The lookup handler adds back c0, which vLLM already holds, so vLLM hears 4 × 256 = 1,024 tokens, of which it must load 1,024 − 256 = 768. <span class="src">prefetch_controller.py:1809 · multiprocess/modules/lookup.py:525</span></div></li>
+      </ol>
+      <p>Two re-plans in that list are easy to miss. If staging fails for one cell in the middle of a <code>"prefix"</code> plan, every cell after it is useless too, because vLLM can only use a contiguous prefix. Planning again on what was actually reserved drops those cells, and deletes their staging, before any L2 read is spent on them. Finish plans again for the same reason after loads: a load that fails leaves a hole, and the cells after the hole are released instead of being held for nothing. <span class="src">prefetch_controller.py:1536, :1549, :1825</span></p>
+      <p><a class="fref" href="#prefetch-hero">Figure 2</a> runs the same phases on a bigger made-up request, where the plan has real choices to make: two object groups (rows g0 and g1), chunks c0 to c5, c0 and c1 already in L1, and two L2 adapters with overlapping contents.</p>
+      <figure class="scene" id="prefetch-hero" aria-label="The path of one prefetch request" data-pace="3800">
       <div class="stage">
         <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="A lookup from vLLM goes to the PrefetchController, which locks L1 hits, asks two L2 adapters, plans a grid, reserves L1 staging, loads, and publishes a hit that vLLM then retrieves into GPU memory">
           <rect class="bx" data-hi="1,7,8" x="10" y="16" width="140" height="76" rx="8"/>
@@ -213,46 +332,10 @@
         <li><span>Finish: the controller plans once more on the L1 locks, touches the hit in chunk order for LRU, and publishes 5 chunks (2 from L1, 3 from L2).</span></li>
         <li><span>vLLM's next status poll gets the hit. The worker's RETRIEVE copies the locked chunks from L1 to the GPU. It never waits on L2.</span></li>
       </ol>
-    </figure>
-  </div></div>
-  <div class="band"><div class="wrap">
-
-    <section class="sec" id="prefetch-grid">
-      <h2>A request is a grid, and every state is a bitmap over it</h2>
-      <p>The <code>PrefetchController</code> runs on its own background thread. The <code>StorageManager</code> builds one per server, with the policy from <code>--l2-prefetch-policy</code> and the cap from <code>--l2-prefetch-inflight-watermark</code>. <span class="src">distributed/storage_controllers/prefetch_controller.py:568 · distributed/storage_manager.py:256</span></p>
-      <p>Each row of the grid is one object group on one KV rank. Each column is one chunk. Lock sets, lookup results and plans are all bitmaps over that grid. Paths on this page are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code> or <code>vllm/</code>.</p>
-      
-      <div class="two">
-        <div>
-          <h3>Three maps hold the request's state</h3>
-          <table>
-            <tr><th>Map</th><th>Indexed by</th><th>Cells it marks</th></tr>
-            <tr><td><code>l1_locked_keys</code></td><td>L1 manager</td><td>Read-locked in L1 (resident, or loaded from L2)</td></tr>
-            <tr><td><code>l2_locked_keys</code></td><td>L2 adapter</td><td>Pinned by the adapter for this request</td></tr>
-            <tr><td><code>l1_reserved_keys</code></td><td>L1 manager</td><td>Staging reserved for an L2 load</td></tr>
-          </table>
-          <p class="src">distributed/storage_controllers/prefetch_controller.py:437</p>
-          <p>Every step leaves the maps consistent, so any error is handled one way: return every lock they record and publish zero hits. <span class="src">prefetch_controller.py:1898</span></p>
-        </div>
-        <div>
-          <h3><code>PrefetchTaskSpec</code> options</h3>
-          <table>
-            <tr><th>Field</th><th>Default</th><th>Values</th></tr>
-            <tr><td><code>fetching_policy</code></td><td><code>"prefix"</code></td><td><code>prefix</code>, <code>full</code>, <code>whole_chunk</code></td></tr>
-            <tr><td><code>lock_mode</code></td><td><code>LOCK</code></td><td><code>LOCK</code>, <code>NO_LOCK</code></td></tr>
-            <tr><td><code>allowed_l1_memory_tags</code> / <code>allowed_l2_memory_tags</code></td><td><code>None</code> (all)</td><td>Which L1s count as hits, which L2s to ask; an empty set allows none</td></tr>
-            <tr><td><code>priority</code></td><td><code>NORMAL</code></td><td><code>NORMAL</code>, <code>HIGH</code></td></tr>
-            <tr><td><code>held_bytes</code></td><td>0</td><td>L1 bytes an earlier leg of the same lookup already holds locked</td></tr>
-          </table>
-          <p class="src">distributed/api.py:676</p>
-        </div>
-      </div>
-    </section>
-
-    <section class="sec" id="prefetch-path">
-      <h2>Nine steps from LOOKUP to RETRIEVE, and what each one holds</h2>
-      <p>The hero scene above shows one request. This map adds the branches, and marks which L1 bytes each phase counts against the admission cap.</p>
-      <figure class="fig"><div class="stage">
+        <figcaption>One prefetch on a request with two object groups (g0, g1) and two L2 adapters. The plan takes L1 first, then the lowest-indexed adapter, and the prefix ends at c5, which g1 lacks: 5 chunks, 2 from L1 and 3 from L2.</figcaption>
+      </figure>
+      <p><a class="fref" href="#prefetch-path-fig">Figure 3</a> is the same path as a map, with the branches the walk-through skipped and, for each phase, which kind of L1 use it adds. Those labels are the terms the admission check adds up (<a href="#prefetch-admission">Admission</a>).</p>
+      <figure class="fig" id="prefetch-path-fig"><div class="stage">
         <svg class="dk" viewBox="0 0 1040 400" role="img" aria-label="Flow of a prefetch: vLLM, admission queue, lock L1 hits, L2 lookup-and-lock, plan, reserve staging, load and admit, finish, then RETRIEVE frees L1 and wakes the loop">
           <rect class="bx" x="10" y="30" width="150" height="92" rx="8"/><text class="b" x="22" y="54">vLLM scheduler</text><text class="sm" x="22" y="74">LOOKUP, then poll</text><text class="sm" x="22" y="92">each step;</text><text class="sm" x="22" y="110">(None, True) until done</text>
           <rect class="bx" x="220" y="30" width="150" height="92" rx="8"/><text class="b" x="232" y="54">Admission</text><text class="sm" x="232" y="74">HIGH queue, then FIFO</text><text class="sm" x="232" y="92">head checked against</text><text class="sm" x="232" y="110">the watermark</text>
@@ -307,38 +390,35 @@
         </svg></div>
         <figcaption>A prefetch holds L1 from admission until vLLM reads it, and the watermark counts all of it. A request that allows no L2 adapter, or a server with none attached, skips the queue: it runs lock, plan and finish on the caller's thread and is done when <code>submit_prefetch_request</code> returns. <span class="src">prefetch_controller.py:764</span></figcaption>
       </figure>
-      <ol class="flow">
-        <li><div><b>vLLM sends LOOKUP and moves on.</b> <code>get_num_new_matched_tokens</code> calls <code>maybe_submit_lookup_request</code> from where vLLM's own prefix-cache hit ends, without waiting for the ack. With <code>lmcache.mp.eager_prefetch=true</code> the lookup goes out earlier, when the request enters the waiting queue. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1525, :1611</span></div></li>
-        <li><div><b>The server builds the spec.</b> It hashes the prompt into chunks and asks the KV load policy, which may decline. The prefix vLLM already holds is touched for LRU but not locked. The rest becomes a <code>"prefix"</code>, <code>LOCK</code> spec. <span class="src">multiprocess/modules/lookup.py:513, :575</span></div></li>
-        <li><div><b>Queue and admit.</b> The request waits in a FIFO until L1 has room (<a href="#prefetch-admission">below</a>).</div></li>
-        <li><div><b>Lock L1 hits.</b> Every key resident in an allowed L1 is read-locked once per reader of its row (<code>num_kv_readers</code>, e.g. 8 for a TP=8 group stored once). If L1 alone serves the request, it finishes here. <span class="src">prefetch_controller.py:1350, :411</span></div></li>
-        <li><div><b>Lookup-and-lock on every eligible L2 adapter, in parallel.</b> An adapter is skipped when it is draining or its memory tags are not allowed. The phase ends when the slowest adapter answers. <span class="src">prefetch_controller.py:1666</span></div></li>
-        <li><div><b>Plan.</b> The policy assigns each needed cell to one tier; every lock outside the plan is released. <span class="src">prefetch_controller.py:1401</span></div></li>
-        <li><div><b>Reserve staging</b> in each adapter's one affinity L1. A failed reservation (<code>l1_oom</code>, or <code>l1_contended</code>: the key sits in an L1 this request may not read) drops that L2 pin and the request is planned again. <span class="src">prefetch_controller.py:1485</span></div></li>
-        <li><div><b>Load and admit, per adapter.</b> Loaded objects become cached and read-locked; failed ones are deleted and counted as <code>not_found</code>. A fast adapter does not wait for a slow one. <span class="src">prefetch_controller.py:1701</span></div></li>
-        <li><div><b>Finish.</b> The policy plans once more on the L1 locks alone, so a short load leaves no unusable cell locked. The hit is touched in chunk order, then published with an L1/L2 split. <span class="src">prefetch_controller.py:1809</span></div></li>
-      </ol>
     </section>
 
-    <section class="sec" id="prefetch-policy">
-      <h2>The lowest-indexed L2 serves a chunk; the policy decides if it stays in L1</h2>
-      <p>The prefetch policy is pure. <code>plan_load</code> turns the lock maps into a plan. <code>plan_l1_retention</code> decides whether each loaded key stays in L1 after vLLM reads it. <span class="src">distributed/storage_controllers/prefetch_policy.py:118</span></p>
+    <section class="sec" id="prefetch-policy"><h2>Who serves a chunk: L1 first, then the lowest-indexed adapter</h2>
+      <p>After the lookups, the same chunk can be held in several places. R’s c1 is in L1 and in fs. In <a class="fref" href="#prefetch-hero">Figure 2</a>, c2 and c3 are in both adapters. The plan must pick one source per cell: loading a cell twice would waste an L2 read and a staging buffer.</p>
+      <p>The <b>prefetch policy</b> makes that choice. It is a pure function: <code>plan_load</code> takes the lock maps and returns a plan, and touches nothing else. The default walks the tiers in a fixed order: every L1 manager first, then every L2 adapter, lower index first within a tier. Each one takes the still-needed cells it holds, and the rest move on to the next. <span class="src">distributed/storage_controllers/prefetch_policy.py:68, :280</span></p>
+      <ul>
+        <li><b>L1 before L2</b>, because an L1 hit costs no load at all. So R’s c1 comes from L1, and fs’s copy is released.</li>
+        <li><b>Index order, not speed.</b> All adapters are asked in parallel, and the plan is made only after the slowest one answers. Then the lowest-indexed adapter that has a chunk serves it, whichever answered first. In <a class="fref" href="#prefetch-hero">Figure 2</a>, adapter 0 serves c2 and c3, and adapter 1 serves only c4, the one chunk adapter 0 lacks. This suggests listing the fastest adapter first; the code does not say so.</li>
+      </ul>
+      <p>The policy makes one more decision: whether a chunk loaded from L2 stays in L1 after vLLM reads it. <code>plan_l1_retention</code> returns one flag per loaded key, and a key that is not retained is marked temporary and deleted when its last reader finishes. <span class="src">prefetch_policy.py:168</span></p>
       <table>
         <tr><th><code>--l2-prefetch-policy</code></th><th>Plan</th><th>Loaded chunks after the read</th></tr>
         <tr><td><code>default</code></td><td>L1 first, then the lowest-indexed L2 adapter</td><td>Stay cached in L1</td></tr>
         <tr><td><code>skip_l1</code></td><td>Same</td><td>Deleted once the reader finishes</td></tr>
         <tr><td><code>retain</code></td><td>Deprecated alias of <code>default</code>; logs a warning</td><td>Stay cached</td></tr>
       </table>
-      <div class="cards">
-        <div class="card"><span class="tag">Order, not speed</span><h3>First adapter wins</h3><p>All adapters are asked in parallel, but the lowest-indexed one that has a chunk serves it, not the fastest to answer.</p></div>
-        <div class="card"><span class="tag">L1 as a buffer</span><h3>Pair <code>skip_l1</code> with <code>skip_l1</code></h3><p>Use it with <code>--l2-store-policy skip_l1</code> when L1 is only a buffer in front of L2. <span class="src">prefetch_policy.py:308</span></p></div>
-        <div class="card"><span class="tag">NO_LOCK</span><h3>Always retained</h3><p>Under <code>NO_LOCK</code>, every loaded key is retained whatever the policy says. <span class="src">prefetch_controller.py:1651</span></p></div>
-      </div>
+      <p class="src">distributed/storage_controllers/prefetch_policy.py:197, :308, :395 · distributed/config.py:934</p>
+      <p>With <code>default</code>, R’s c2 and c3 stay in L1 after the read, so the next request with the same prefix finds them there. <code>skip_l1</code> is for setups where L1 is only a buffer in front of L2. The code pairs the <code>skip_l1</code> prefetch policy with the <code>skip_l1</code> store policy (<code>--l2-store-policy skip_l1</code>), which deletes keys from L1 once they are stored in L2. The server warns when the store side is <code>skip_l1</code>, the prefetch side keeps loaded keys, and an L1 uses the <code>noop</code> eviction policy, because then nothing would ever free those keys. <span class="src">prefetch_policy.py:308 · distributed/storage_controllers/store_policy.py:201 · distributed/config.py:940</span></p>
+      <p>One case overrides the policy: under <code>NO_LOCK</code>, every loaded key is retained whatever the policy says. A temporary key is deleted when its reader finishes, and a <code>NO_LOCK</code> prefetch has no reader (<a href="#prefetch-lock">Between loaded and read</a>). <span class="src">prefetch_controller.py:1651</span></p>
     </section>
 
-    <section class="sec" id="prefetch-fetching">
-      <h2>prefix, full and whole_chunk choose which found cells are worth loading</h2>
-      <p>The fetching policy is set per request. It runs on the combined map of what L1 and the L2 adapters found. <span class="src">distributed/api.py:36</span></p>
+    <section class="sec" id="prefetch-fetching"><h2>Which found cells are worth loading: prefix, full and whole_chunk</h2>
+      <p>Before the plan picks a source per cell, it decides which cells are needed at all. Loading everything that was found sounds right, but it is not what vLLM can use. vLLM skips computing a prefix of the prompt: if c2 is missing, c3’s KV is useless to it, because the KV of c2 has to be computed first and the KV of c3 depends on it. Other callers need different shapes, so the <b>fetching policy</b> is set per request. It runs on the combined map of what L1 and the L2 adapters found. <span class="src">distributed/api.py:36</span></p>
+      <p><a class="fref" href="#prefetch-fetch">Figure 4</a> applies the three policies to one found map: three object groups by eight chunks, 24 cells. Group 0 misses c4, group 1 misses c5, and no tier has those two cells, so 24 − 2 = 22 cells were found.</p>
+      <ul>
+        <li><b><code>"prefix"</code></b>, for engine lookups. Hits from all tiers are combined and cut where any group first misses: group 0 misses c4, so the hit is c0 to c3, and 3 groups × 4 chunks = 12 cells are loaded. The other 10 found cells are released. An L2 prefix can continue with L1 chunks, and a sliding-window or recurrent group needs only its last few chunks before the cut. R is this case with one row: the cut is at c4.</li>
+        <li><b><code>"full"</code></b>, for warm prefetch and P2P. Every found cell is loaded, all 22. Rows are independent, so group 0’s c5 is loaded although group 1 misses it.</li>
+        <li><b><code>"whole_chunk"</code></b>, for the sparse leg of CacheBlend. Like <code>"full"</code>, but a chunk is loaded only if every group has it, because a blended chunk is useless unless all its object groups arrive. c4 and c5 are dropped, leaving 6 chunks × 3 groups = 18 cells.</li>
+      </ul>
       <figure class="scene" id="prefetch-fetch" aria-label="Fetching policies on one found map" data-pace="4200">
         <div class="stage">
           <svg class="dk" viewBox="0 0 780 240" role="img" aria-label="A grid of three object groups by eight chunks; the prefix, full and whole_chunk policies each select a different set of cells">
@@ -485,18 +565,15 @@
           <li><span><code>"full"</code> (warm prefetch, P2P): every found cell is loaded. Rows are independent, so group 0's c5 is loaded although group 1 misses it.</span></li>
           <li><span><code>"whole_chunk"</code> (CacheBlend sparse leg): like <code>"full"</code>, but a chunk is loaded only if every group has it. A blended chunk is useless unless all its object groups arrive, so c4 and c5 are dropped before any L2 read.</span></li>
         </ol>
+        <figcaption>One found map under the three fetching policies: <code>"prefix"</code> loads 12 cells, <code>"full"</code> 22 and <code>"whole_chunk"</code> 18.</figcaption>
       </figure>
-      <div class="cards">
-        <div class="card"><h3>No sliding windows outside prefix</h3><p><code>"full"</code> and <code>"whole_chunk"</code> refuse sliding-window rows and return an empty plan. <span class="src">prefetch_policy.py:259</span></p></div>
-        <div class="card"><h3>Whole chunk is checked twice</h3><p>A chunk some group misses, or cannot stage in L1, is dropped before it costs an L2 read. <span class="src">prefetch_policy.py:268</span></p></div>
-        <div class="card"><h3>Staging is per whole object</h3><p>A request's worst case is the size of every object in every row. <span class="src">prefetch_controller.py:102</span></p></div>
-      </div>
+      <p>Three consequences follow from the code. <code>"full"</code> and <code>"whole_chunk"</code> refuse sliding-window rows and return an empty plan: without the prefix rule there is no way to tell which few chunks a window needs. <span class="src">prefetch_policy.py:259</span> <code>"whole_chunk"</code> is checked twice: a chunk some group misses is dropped at the plan, and a chunk some group cannot stage in L1 is dropped at the re-plan, both before it costs an L2 read. <span class="src">prefetch_policy.py:268 · distributed/api.py:47</span> And staging is reserved per whole object, so admission has to assume the worst case, every object in every row. <span class="src">prefetch_controller.py:102</span></p>
     </section>
 
-    <section class="sec" id="prefetch-lock">
-      <h2>LOCK holds chunks until vLLM reads them; NO_LOCK lets them go at finish</h2>
-      <p>Lock mode decides what happens between "loaded" and "read". Engine lookups use <code>LOCK</code>; warm prefetch uses <code>NO_LOCK</code>. <span class="src">distributed/api.py:267</span></p>
-      <figure class="fig"><div class="stage">
+    <section class="sec" id="prefetch-lock"><h2>Between loaded and read: LOCK and NO_LOCK</h2>
+      <p>Once a chunk is in L1, the controller must decide whether to keep holding it. For R the answer is clear. vLLM hears the hit on its next poll, allocates blocks, and only later does the worker RETRIEVE. If the read locks were dropped at finish, eviction could delete c2 in that gap, and the promise of 1,024 tokens would be broken. So engine lookups use <code>LOCK</code>: the chunks stay read-locked until vLLM reads them. <span class="src">distributed/api.py:267</span></p>
+      <p>Not every prefetch has a reader. Warm prefetch loads chunks into a node’s L1 ahead of any request (<a href="#prefetch-warm">Warming a node’s L1</a>). Nobody will read them on that request’s behalf, so holding read locks would pin them until the read TTL expired. Warm prefetch uses <code>NO_LOCK</code> instead: the controller still takes its locks while the prefetch runs, but finish releases the locks with <code>finish_read</code> and the chunks stay resident and evictable. <a class="fref" href="#prefetch-lock-fig">Figure 5</a> puts the two timelines side by side.</p>
+      <figure class="fig" id="prefetch-lock-fig"><div class="stage">
         <svg class="dk" viewBox="0 0 860 240" role="img" aria-label="Two timelines: under LOCK the chunks stay read-locked from load until vLLM's RETRIEVE; under NO_LOCK the locks are released at finish and the chunks are resident but evictable">
           <g class="sm"><path class="ln dash soft" d="M160 20V196"/><path class="ln dash soft" d="M300 20V196"/><path class="ln dash soft" d="M440 20V196"/><path class="ln dash soft" d="M640 20V196"/></g>
           <text class="sm" x="160" y="214" text-anchor="middle">admitted</text><text class="sm" x="300" y="214" text-anchor="middle">load lands</text><text class="sm" x="440" y="214" text-anchor="middle">finish, publish</text><text class="sm" x="640" y="214" text-anchor="middle">vLLM RETRIEVE</text>
@@ -529,14 +606,25 @@
         </svg></div>
         <figcaption>Under <code>NO_LOCK</code>, finish releases the locks the prefetch took with <code>finish_read</code>. It never loads into a shadow L1 (a borrowed view of a peer's memory), because a view cannot outlive the locks it gives up. <span class="src">prefetch_controller.py:1831, :1677</span></figcaption>
       </figure>
+      <p>Under <code>LOCK</code>, one lock is taken per reader: a row with <code>num_kv_readers</code> of 8 gets 8 read locks on each object, and the chunk is unlocked when all 8 ranks have read it. <span class="src">distributed/api.py:647</span></p>
     </section>
 
-    <section class="sec" id="prefetch-admission">
-      <h2>Admission: prefetch may hold at most half of L1</h2>
-      <p>Each in-flight prefetch holds L1 that nobody can use yet. Too much crowds out cached chunks; too little leaves L2 bandwidth idle. So the cap is a fraction of L1, not a request count.</p>
-      <p>The head of the queue starts only when both rules hold in every L1 that an active L2 adapter loads into. <span class="src">prefetch_controller.py:1239</span></p>
+    <section class="sec" id="prefetch-admission"><h2>Admission: how much of L1 prefetch may hold</h2>
+      <p>Every prefetch holds L1 that nobody can use yet: staging buffers while the load runs, then locked chunks until vLLM reads them. Hold too much and prefetch crowds out the cached chunks that make L1 useful, or fails its own staging with <code>l1_oom</code>. Hold too little and L2 bandwidth sits idle.</p>
+      <p>The obvious cap is a number of requests in flight, and older versions had one: <code>--l2-prefetch-max-in-flight</code> is still accepted, with a warning, and ignored. A count is the wrong unit, because requests differ in size by orders of magnitude: R needs at most 128 MiB, while a 32,768-token prompt in the same model is 128 chunks, 128 × 32 MiB = 4 GiB. So the cap is a fraction of L1 in bytes, the <b>watermark</b> (<code>--l2-prefetch-inflight-watermark</code>, default 0.5, in (0, 1]). <span class="src">distributed/config.py:928, :1275, :1333</span></p>
+      <p>The head of the queue starts only when two rules hold in every L1 that an active L2 adapter loads into: <span class="src">prefetch_controller.py:1239</span></p>
       <pre><code>staging + lookup reserve + prefetch-locked + request &lt;= watermark x L1 capacity
 free - lookup reserve &gt;= request</code></pre>
+      <p>Each term is there for a reason:</p>
+      <ul>
+        <li><b>request</b> is the new request at its worst case, every cell loaded from L2. Before the lookup nobody knows what L2 has, so this is the only safe number. R’s is 4 × 32 MiB = 128 MiB, although it will stage only 64 MiB.</li>
+        <li><b>staging</b> is L1 reserved for loads in progress.</li>
+        <li><b>lookup reserve</b> is the worst case of every admitted request still waiting for its L2 lookups. Their staging does not exist yet, so without this term a burst of requests would all be admitted while staging still read low.</li>
+        <li><b>prefetch-locked</b> is chunks a prefetch locked, L1 hits and L2 loads alike, for a request that has not read them yet, minus the spec’s <code>held_bytes</code>. R’s c1 counts from the lock pass, and c2 and c3 from their load, 96 MiB in all until vLLM reads them. <span class="src">distributed/l1_manager/base.py:1086 · prefetch_controller.py:1387, :1745</span></li>
+      </ul>
+      <p>The second rule checks actual free memory, because the watermark alone says nothing about how full L1 is with cached chunks. L1’s normal eviction is what makes that room (<a href="#prefetch-eviction">Keeping the prefix alive</a>). <span class="src">distributed/config.py:1223</span></p>
+      <p><b>Work it out.</b> Take the 20 GiB L1 that <a href="l1.html">Chapter 6</a> uses for its examples (an example size, not a default). The watermark is 0.5 × 20,480 = 10,240 MiB, so R is admitted while staging, lookup reserve and prefetch-locked add up to at most 10,240 − 128 = 10,112 MiB, and at least 128 MiB of L1 is free beyond the lookup reserve. If R is the only prefetch and nothing prefetch-locked is waiting in that L1, the check is skipped and R starts at once.</p>
+      <p><a class="fref" href="#prefetch-admit">Figure 6</a> steps through a busier queue, with sizes as percentages of one L1.</p>
       <figure class="scene" id="prefetch-admit" aria-label="Watermark admission with a FIFO and a HIGH queue" data-pace="4400">
         <div class="stage">
           <svg class="dk" viewBox="0 0 780 330" role="img" aria-label="Two queues feed an admission check against an L1 bar with a watermark line at half capacity">
@@ -547,7 +635,7 @@ free - lookup reserve &gt;= request</code></pre>
             <g data-show="4"><rect class="bx" data-hi="4" x="136" y="27" width="62" height="24" rx="4"/><text x="167" y="44" text-anchor="middle" class="b">H 10%</text></g>
             <g data-show="1"><rect class="bx" data-hi="1" x="136" y="75" width="62" height="24" rx="4"/><text x="167" y="92" text-anchor="middle">A 25%</text><rect class="bx" x="204" y="75" width="62" height="24" rx="4"/><text x="235" y="92" text-anchor="middle">B 10%</text><rect class="bx" x="272" y="75" width="62" height="24" rx="4"/><text x="303" y="92" text-anchor="middle">C</text></g>
             <g data-show="2-4"><rect class="bx" data-hi="3" x="136" y="75" width="62" height="24" rx="4"/><text x="167" y="92" text-anchor="middle">B 10%</text><rect class="bx" x="204" y="75" width="62" height="24" rx="4"/><text x="235" y="92" text-anchor="middle">C</text></g>
-            <g data-show="5"><rect class="bx" data-hi="5" x="136" y="75" width="62" height="24" rx="4"/><text x="167" y="92" text-anchor="middle">R 70%</text></g>
+            <g data-show="5"><rect class="bx" data-hi="5" x="136" y="75" width="62" height="24" rx="4"/><text x="167" y="92" text-anchor="middle">D 70%</text></g>
             <text class="sm" x="136" y="122">head is the left chip; only the head is checked</text>
             <rect class="bx" x="560" y="22" width="210" height="82" rx="8"/>
             <text class="b" x="572" y="44">In flight</text>
@@ -585,7 +673,7 @@ free - lookup reserve &gt;= request</code></pre>
             <g data-show="4"><rect class="bx" data-hi="4" x="122" y="15" width="62" height="24" rx="4"/><text x="153" y="32" text-anchor="middle" class="b">H 10%</text></g>
             <g data-show="1"><rect class="bx" data-hi="1" x="122" y="59" width="62" height="24" rx="4"/><text x="153" y="76" text-anchor="middle">A 25%</text><rect class="bx" x="190" y="59" width="62" height="24" rx="4"/><text x="221" y="76" text-anchor="middle">B 10%</text><rect class="bx" x="258" y="59" width="62" height="24" rx="4"/><text x="289" y="76" text-anchor="middle">C</text></g>
             <g data-show="2-4"><rect class="bx" data-hi="3" x="122" y="59" width="62" height="24" rx="4"/><text x="153" y="76" text-anchor="middle">B 10%</text><rect class="bx" x="190" y="59" width="62" height="24" rx="4"/><text x="221" y="76" text-anchor="middle">C</text></g>
-            <g data-show="5"><rect class="bx" data-hi="5" x="122" y="59" width="62" height="24" rx="4"/><text x="153" y="76" text-anchor="middle">R 70%</text></g>
+            <g data-show="5"><rect class="bx" data-hi="5" x="122" y="59" width="62" height="24" rx="4"/><text x="153" y="76" text-anchor="middle">D 70%</text></g>
             <text class="sm" x="10" y="106">head is the left chip; only the head is checked</text>
             <path class="ln" d="M60 112V140" marker-end="url(#ar)"/><text class="sm" x="68" y="130">admit?</text>
             <rect class="bx" x="10" y="140" width="340" height="56" rx="8"/>
@@ -621,32 +709,29 @@ free - lookup reserve &gt;= request</code></pre>
           <li><span>vLLM reads earlier results, so prefetch-locked drops to 5%. Now 45% fits, and free L1 minus the lookup reserve still covers A. A starts its L2 lookup.</span></li>
           <li><span>Until A's lookup ends, its worst case counts as lookup reserve. B would bring the total to 55%, so it waits. Without the reserve a burst would all get in while staging still reads 15%.</span></li>
           <li><span>A <code>HIGH</code> request goes to its own queue, and no <code>NORMAL</code> request starts while one waits. CacheBlend uses it for the sparse leg of an admitted lookup and passes <code>held_bytes</code>, so the leg does not wait for its own prefix's locks.</span></li>
-          <li><span>Never stuck: with nothing in flight and nothing prefetch-locked in that L1, the head starts anyway. An oversized request then fails some staging and gets a shorter hit.</span></li>
+          <li><span>Never stuck: D needs 70% of L1, more than the watermark allows. With nothing in flight and nothing prefetch-locked in that L1, the head starts anyway; D then fails some staging and gets a shorter hit.</span></li>
         </ol>
+        <figcaption>Admission against one L1 with the default watermark of 0.5. Sizes are percentages of that L1, picked for illustration.</figcaption>
       </figure>
-      <table>
-        <tr><th>Term</th><th>Meaning</th></tr>
-        <tr><td>staging</td><td>L1 reserved for loads in progress, not yet visible</td></tr>
-        <tr><td>lookup reserve</td><td>Worst-case size of admitted requests still in the L2 lookup phase</td></tr>
-        <tr><td>prefetch-locked</td><td>Objects a prefetch locked (L1 hits and L2 loads) for a request that has not read them yet, minus the spec's <code>held_bytes</code> <span class="src">distributed/l1_manager/base.py:1086</span></td></tr>
-        <tr><td>request</td><td>Worst case: every cell loaded from L2</td></tr>
-      </table>
+      <p>For reference:</p>
       <div class="big">
         <div><b>0.5</b>default watermark, must be in (0, 1]</div>
         <div><b>500 ms</b>longest gap between rechecks</div>
         <div><b>FIFO</b>head-only check; HIGH queue first</div>
       </div>
       <ul>
-        <li><b>Rechecks</b> run on every loop pass, at least every 500 ms. An L1 listener also wakes the loop when a read finishes, a key is deleted or a write completes. <span class="src">prefetch_controller.py:79, :537</span></li>
-        <li><b>Shadow L1s</b> (views of a peer's memory, capacity 0) are skipped.</li>
-        <li><b>Config.</b> <code>--l2-prefetch-inflight-watermark</code> defaults to 0.5. <code>--l2-prefetch-max-in-flight</code> is still accepted, with a warning, and ignored. <span class="src">distributed/config.py:928</span></li>
+        <li><b>Rechecks</b> run on every loop pass, at least every 500 ms. An L1 listener also wakes the loop when a read finishes, a key is deleted or a write completes, since each can free room. <span class="src">prefetch_controller.py:79, :537</span></li>
+        <li><b>Shadow L1s</b> (views of a peer’s memory, capacity 0) are skipped: a view costs no local bytes. <span class="src">prefetch_controller.py:1275</span></li>
       </ul>
-      <div class="callout"><b>Reading a stuck queue</b><p>Locked chunks vLLM has not read hold the queue until it reads them or the read TTL expires. A growing <code>pending_queue_size</code> with idle adapters usually means exactly this.</p></div>
+      <div class="callout"><b>Reading a stuck queue</b><p>Locked chunks vLLM has not read count as prefetch-locked and hold the queue until vLLM reads them or the read TTL expires. A growing <code>pending_queue_size</code> with idle adapters usually means exactly this.</p></div>
     </section>
 
-    <section class="sec" id="prefetch-eviction">
-      <h2>Locks protect chunks from eviction, but do not refresh their recency</h2>
-      <figure class="fig"><div class="stage">
+    <section class="sec" id="prefetch-eviction"><h2>Keeping the prefix alive: locks, recency and TTLs</h2>
+      <p>L1 has its own eviction loop, separate from prefetch. Every second it checks memory use; past <code>--eviction-trigger-watermark</code> (0.8) it asks the eviction policy for <code>--eviction-ratio</code> (0.2) of the tracked keys, a count of keys, not bytes, least recently used first, and skips any key that is locked. <a class="fref" href="#prefetch-evict-fig">Figure 7</a> shows both halves of this section. <span class="src">distributed/storage_controllers/eviction_controller.py:160 · distributed/eviction_policy/lru.py:168</span></p>
+      <p>A read lock is what keeps R’s c1, c2 and c3 safe until vLLM reads them. But a lock says nothing about <b>recency</b>, the order LRU evicts in. Once vLLM has read the chunks and the locks are gone, which one should go first?</p>
+      <p>Not c1. A prefix is only useful from its start: if c1 were evicted, a later request would miss at c1 and could not use c2 or c3 even though they are still in L1. So the end of a prefix should go first. Finish therefore touches the hit in <b>chunk order</b>, and the LRU policy applies a list of touched keys in reverse, so the first chunk ends up most recently used. <span class="src">prefetch_controller.py:144, :1839 · distributed/eviction_policy/lru.py:107</span></p>
+      <p>With several rows, the order is chunk-major: every row’s c1, then every row’s c2, and so on. Row by row would put a whole object group at the old end of the list, and eviction would take one group’s chunks while leaving the others, which breaks every prefix at once. The lookup handler touches the covered prefix (c0 for R) the same way. <span class="src">multiprocess/modules/lookup.py:508</span></p>
+      <figure class="fig" id="prefetch-evict-fig"><div class="stage">
         <svg class="dk" viewBox="0 0 860 250" role="img" aria-label="An LRU list of ten keys; eviction takes int of 0.2 times ten, two keys, oldest first, skipping a locked key. Below, finish touches a hit in reverse chunk order so the first chunk ends most recent">
           <text class="b" x="20" y="26">Every 1 s, if L1 usage ≥ 0.8: evict int(0.2 × tracked keys), oldest first, skipping locked keys</text>
           <text class="sm" x="20" y="58">oldest</text><text class="sm" x="840" y="58" text-anchor="end">newest</text>
@@ -702,74 +787,22 @@ free - lookup reserve &gt;= request</code></pre>
 </svg></div>
         <figcaption>The L1 eviction loop wakes every second; past <code>--eviction-trigger-watermark</code> 0.8 it asks the LRU policy for <code>--eviction-ratio</code> 0.2 of the <em>tracked keys</em> (a key count, not bytes), oldest first, passing a filter that skips locked keys. <span class="src">distributed/storage_controllers/eviction_controller.py:160 · distributed/eviction_policy/lru.py:168, :107</span></figcaption>
       </figure>
-      <div class="cards">
-        <div class="card"><h3>Locks are not recency</h3><p>Locking does not refresh LRU. Finish touches the hit in chunk-major order across all rows, so eviction drops trailing chunks first.</p></div>
-        <div class="card"><h3>Protected until read</h3><p>A read lock lasts until the retrieve or <code>--l1-read-ttl-seconds</code> (300). Staging lasts until <code>--l1-write-ttl-seconds</code> (600); after that it can be reclaimed and the load fails.</p></div>
-        <div class="card"><h3>Room to load into</h3><p>The free-space rule relies on normal L1 eviction to make room. <span class="src">distributed/config.py:1223</span></p></div>
-        <div class="card"><h3>L2 pins vary by adapter</h3><p>The filesystem adapter keeps no pins. A delete between lookup and load turns the load into a miss. <span class="src">distributed/l2_adapters/fs_l2_adapter.py:388</span></p></div>
-        <div class="card"><h3>One affinity L1 per adapter</h3><p>Each adapter is bound at startup to the first L1 whose memory tags match its preference list, by default local DRAM then local CXL. Loads always land there, even if the request may not read that L1. <span class="src">distributed/storage_controllers/utils.py:414</span></p></div>
-      </div>
-    </section>
-
-    <section class="sec" id="prefetch-unfull">
-      <h2>Unfull chunks are probed in L1 only</h2>
-      <p>With <code>lmcache.mp.save_unfull_chunk</code>, a hit can end with a partial chunk. These live in a separate DRAM pool sized by <code>--unfull-chunk-l1-size-gb</code> (default 0, which stores none) and are never written to L2. <span class="src">distributed/api.py:884</span></p>
-      <p>Once the full-chunk hit is known, the server probes for the partial chunk with an L1-only prefetch, longest candidate first. <span class="src">multiprocess/modules/lookup.py:1075</span></p>
-    </section>
-
-    <section class="sec" id="prefetch-wait">
-      <h2>vLLM polls each step; it never waits on L2</h2>
-      <figure class="fig"><div class="stage">
-        <svg class="dk" viewBox="0 0 860 230" role="img" aria-label="Timeline: the scheduler sends LOOKUP, skips the request while the prefetch runs, then gets n tokens and the worker retrieves from locked L1">
-          <text class="b" x="10" y="44">vLLM scheduler</text>
-          <text class="b" x="10" y="164">LMCache server</text>
-          <path class="ln soft" d="M150 40H850"/><path class="ln soft" d="M150 160H850"/>
-          <rect class="bx l2" x="190" y="146" width="380" height="28" rx="5"/><text class="sm" x="200" y="165">prefetch running: lock, L2 lookup, load</text>
-          <rect class="bx l1 on" x="570" y="146" width="260" height="28" rx="5"/><text class="sm" x="580" y="165">published, chunks locked in L1</text>
-          <g><circle class="fink" cx="180" cy="40" r="5"/><text class="sm" x="180" y="24" text-anchor="middle">step 1</text>
-          <circle class="fink" cx="360" cy="40" r="5"/><text class="sm" x="360" y="24" text-anchor="middle">step 2</text>
-          <circle class="fink" cx="540" cy="40" r="5"/><text class="sm" x="540" y="24" text-anchor="middle">step 3</text>
-          <circle class="facc" cx="680" cy="40" r="5"/><text class="sm" x="680" y="24" text-anchor="middle">step 4</text></g>
-          <path class="ln" d="M180 46L196 146" marker-end="url(#ar)"/><text class="sm" x="198" y="112">LOOKUP</text>
-          <path class="ln dash" d="M360 46V146" marker-end="url(#ar)"/><text class="sm" x="366" y="112">QUERY: not yet</text>
-          <path class="ln dash" d="M540 46V146" marker-end="url(#ar)"/><text class="sm" x="546" y="112">QUERY: not yet</text>
-          <path class="ln on" d="M680 146V46" marker-end="url(#ar)"/><text class="sm" x="686" y="124">n tokens</text>
-          <text class="sm" x="192" y="68">(None, True): skip</text><text class="sm" x="368" y="68">skip</text><text class="sm" x="548" y="68">skip</text>
-          <text class="sm" x="690" y="68">WAITING_FOR_REMOTE_KVS,</text><text class="sm" x="690" y="84">blocks allocated</text>
-          <text class="sm" x="700" y="220" text-anchor="middle">worker RETRIEVE copies locked L1 to GPU</text>
-          <path class="ln" d="M700 174V204" marker-end="url(#ar)"/>
-        </svg>
-<svg class="ph" viewBox="0 0 360 410" role="img" aria-label="Timeline: the scheduler sends LOOKUP, skips the request while the prefetch runs, then gets n tokens and the worker retrieves from locked L1">
-          <text class="b" x="10" y="20">vLLM scheduler</text>
-          <text class="b" x="350" y="20" text-anchor="end">LMCache server</text>
-          <path class="ln soft" d="M60 34V300"/>
-          <rect class="bx l2" x="226" y="48" width="124" height="222" rx="5"/><text class="sm" x="236" y="70">prefetch running:</text><text class="sm" x="236" y="86">lock, L2 lookup,</text><text class="sm" x="236" y="102">load</text>
-          <rect class="bx l1 on" x="226" y="270" width="124" height="70" rx="5"/><text class="sm" x="236" y="298">published, chunks</text><text class="sm" x="236" y="314">locked in L1</text>
-          <g><circle class="fink" cx="60" cy="60" r="5"/><text class="sm" x="50" y="64" text-anchor="end">step 1</text>
-          <circle class="fink" cx="60" cy="140" r="5"/><text class="sm" x="50" y="144" text-anchor="end">step 2</text>
-          <circle class="fink" cx="60" cy="220" r="5"/><text class="sm" x="50" y="224" text-anchor="end">step 3</text>
-          <circle class="facc" cx="60" cy="294" r="5"/><text class="sm" x="50" y="298" text-anchor="end">step 4</text></g>
-          <path class="ln" d="M66 60H226" marker-end="url(#ar)"/><text class="sm" x="74" y="52">LOOKUP</text><text class="sm" x="74" y="76">(None, True): skip</text>
-          <path class="ln dash" d="M66 140H226" marker-end="url(#ar)"/><text class="sm" x="74" y="132">QUERY: not yet</text><text class="sm" x="74" y="156">skip</text>
-          <path class="ln dash" d="M66 220H226" marker-end="url(#ar)"/><text class="sm" x="74" y="212">QUERY: not yet</text><text class="sm" x="74" y="236">skip</text>
-          <path class="ln on" d="M226 294H66" marker-end="url(#ar)"/><text class="sm" x="74" y="286">n tokens</text><text class="sm" x="10" y="322">WAITING_FOR_REMOTE_KVS,</text><text class="sm" x="10" y="338">blocks allocated</text>
-          <path class="ln" d="M288 340V366" marker-end="url(#ar)"/>
-          <text class="sm" x="350" y="384" text-anchor="end">worker RETRIEVE copies</text><text class="sm" x="350" y="400" text-anchor="end">locked L1 to GPU</text>
-        </svg></div>
-        <figcaption>Until the result arrives, <code>get_num_new_matched_tokens</code> returns <code>(None, True)</code> and the scheduler skips the request for this step. With <code>n</code> tokens it moves the request to <code>WAITING_FOR_REMOTE_KVS</code> and allocates blocks. <span class="src">vllm/v1/core/sched/scheduler.py:1300, :1732</span></figcaption>
-      </figure>
+      <p>Locks do not last forever. A read lock expires after <code>--l1-read-ttl-seconds</code> (300), so a client that never reads cannot pin L1 for good. A staging buffer’s write lock expires after <code>--l1-write-ttl-seconds</code> (600); after that the buffer can be reclaimed and the load fails. <span class="src">distributed/config.py:1196, :1202</span> <a href="l1.html#l1-locks">Chapter 6</a> covers L1 locks and TTLs.</p>
+      <p>Two more limits apply on the L2 side:</p>
       <ul>
-        <li><b>Polling.</b> The scheduler-side <code>LookupState</code> sends <code>QUERY_PREFETCH_STATUS</code> to each server once that server acks LOOKUP, at most once per scheduler check. With <code>lmcache.mp.nonblocking_lookup_status</code> (default true) the check does not wait for replies. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:929</span></li>
-        <li><b>Blocking variant.</b> The server also offers <code>WAIT_PREFETCH_STATUS</code>, which blocks until the result is published. The vLLM connector does not use it. <span class="src">multiprocess/modules/lookup.py:645</span></li>
-        <li><b>Timeouts are per RPC.</b> A LOOKUP or status RPC unanswered within <code>lmcache.mp.mq_timeout</code> (300 s) marks the server unhealthy and lookups return 0. There is no per-request deadline on the server, so a hung adapter keeps its request in flight, holding staging.</li>
-        <li><b>Unread results.</b> If a request ends before vLLM reads its result, session teardown abandons the prefetch. A finished one hands its locks back for release, unless they are older than the read TTL. One still running publishes nothing and releases its own locks when it finishes. <span class="src">multiprocess/modules/lookup.py:1173 · prefetch_controller.py:1873</span></li>
+        <li><b>L2 pins vary by adapter.</b> The filesystem adapter keeps no pins at all. A file deleted between lookup and load turns that load into a miss, and the hit gets shorter. <span class="src">distributed/l2_adapters/fs_l2_adapter.py:388</span></li>
+        <li><b>One affinity L1 per adapter.</b> Each adapter is bound at startup to the first L1 whose memory tags match its preference list, by default local DRAM then local CXL. Loads always land there, even if the request may not read that L1. <span class="src">distributed/storage_controllers/utils.py:414</span></li>
       </ul>
-      <p>See <a href="scheduler.html">Chapter 2</a> for how the scheduler handles <code>WAITING_FOR_REMOTE_KVS</code>, and <a href="l1.html">Chapter 6</a> for L1 read locks and TTLs.</p>
     </section>
 
-    <section class="sec" id="prefetch-warm">
-      <h2>Warm a node's L1 ahead of time through the coordinator</h2>
-      <p>An operator who knows a node will soon serve a prompt can load its chunks from L2 into L1 first. The coordinator forwards the request to one MP server. <span class="src">mp_coordinator/http_apis/cache_api.py:42</span></p>
+    <section class="sec" id="prefetch-unfull"><h2>Tails: unfull chunks are probed in L1 only</h2>
+      <p>R’s 120-token tail is never looked up, because by default LMCache stores only full chunks. With <code>lmcache.mp.save_unfull_chunk</code>, a hit can end with a partial chunk. Those live in a separate DRAM pool sized by <code>--unfull-chunk-l1-size-gb</code> (default 0, which stores none) and are never written to L2. <span class="src">distributed/api.py:884</span></p>
+      <p>Since a tail can only be in L1, there is nothing to prefetch. Once the full-chunk hit is known, the server probes for the partial chunk with an L1-only prefetch, longest candidate first. <span class="src">multiprocess/modules/lookup.py:1075</span></p>
+    </section>
+
+    <section class="sec" id="prefetch-warm"><h2>Warming a node’s L1 ahead of time</h2>
+      <p>Everything so far starts when a request arrives. An operator who knows a node will soon serve a prompt can do better: load its chunks from L2 into that node’s L1 first, so the real lookup finds them in L1. That is warm prefetch. It goes through the coordinator, which forwards the request to one MP server. <span class="src">mp_coordinator/http_apis/cache_api.py:42</span></p>
+      <p>On the server, a warm is an ordinary prefetch with two settings changed. It uses <code>"full"</code>, because it wants every chunk L2 has, not only a prefix, and <code>NO_LOCK</code>, because no reader will come for it. It goes through the same queue and watermark. <a class="fref" href="#prefetch-warmsc">Figure 8</a> follows one warm.</p>
       <figure class="scene" id="prefetch-warmsc" aria-label="Warm prefetch through the coordinator" data-pace="4000">
         <div class="stage">
           <svg class="dk" viewBox="0 0 780 300" role="img" aria-label="An operator posts to the coordinator, which forwards to one MP server; the server loads L2 chunks into L1 unlocked; the operator polls until completed">
@@ -842,17 +875,19 @@ free - lookup reserve &gt;= request</code></pre>
           <li><span>The client polls <code>GET /cache/prefetches/{instance_id}/{request_id}</code> until <code>"completed"</code>, which reports <code>found_keys</code> and <code>total_keys</code>.</span></li>
           <li><span>The first poll that sees completion drops the job, so later polls get 404.</span></li>
         </ol>
+        <figcaption>A warm prefetch: the coordinator forwards it to one server, which runs it as a <code>"full"</code>, <code>NO_LOCK</code> prefetch while the client polls.</figcaption>
       </figure>
+      <p>The request names its chunks in one of two forms, and they differ for sliding-window models:</p>
       <div class="compare">
         <div><h3>Keys form</h3><p>Clears sliding windows, so it can warm a chunk in the middle of a prompt.</p></div>
         <div><h3>Tokens form</h3><p>Keeps the windows, so for a sliding-window model <code>"full"</code> plans nothing.</p></div>
       </div>
       <p>One <code>instance_id</code> is one node: a model spread across nodes needs one warm per node. <span class="src">multiprocess/warm_prefetch.py:89 · prefetch_controller.py:1677</span></p>
-      <div class="callout warn"><b>Not confirmed</b><p>Read from code, not run: <code>warm_prefetch.py</code> says an abandoned (never polled) job "lingers until a later cleanup", but no sweeper was found. An unpolled job holds no L1, only a table entry.</p></div>
+      <div class="callout warn"><b>Not confirmed</b><p>Read from code, not run: <code>warm_prefetch.py</code> says an abandoned (never polled) job “lingers until a later cleanup”, but no sweeper was found. An unpolled job holds no L1, only a table entry.</p></div>
     </section>
 
-    <section class="sec" id="prefetch-watch">
-      <h2>Watch the queue, the loads and the failure reasons</h2>
+    <section class="sec" id="prefetch-watch"><h2>Watching it run: the queue, the loads and the failure reasons</h2>
+      <p>Each phase above has a counter or a gauge, so a slow or short hit can be traced to the phase that caused it:</p>
       <table>
         <tr><th>Where</th><th>What</th></tr>
         <tr><td><code>GET /status</code> → <code>storage_manager.prefetch_controller</code></td><td><code>pending_queue_size</code>, <code>high_priority_queue_size</code>, <code>in_flight_request_count</code>, <code>lookup_phase_count</code>, <code>load_phase_count</code>, <code>inflight_watermark</code>, <code>num_active_adapters</code>, <code>num_draining_adapters</code> <span class="src">prefetch_controller.py:843</span></td></tr>
@@ -861,12 +896,34 @@ free - lookup reserve &gt;= request</code></pre>
         <tr><td>Logs</td><td>INFO <code>Prefetch request completed (L1+L2): N/M retained keys (a L1, b L2)</code> <span class="src">distributed/storage_manager.py:626</span>; WARNING <code>... L1 reservations failed with out-of-memory</code>; INFO <code>Warm prefetch ... completed</code></td></tr>
       </table>
       <div class="cards">
-        <div class="card"><span class="tag">Symptom</span><h3>Frequent <code>l1_oom</code></h3><p>L1 is too small for the prefetch load.</p></div>
-        <div class="card"><span class="tag">Symptom</span><h3>Queue grows, adapters idle</h3><p>Locked chunks wait for vLLM to read them, or for the read TTL to expire.</p></div>
+        <div class="card"><span class="tag">Symptom</span><h3>Frequent <code>l1_oom</code></h3><p>Staging fails for lack of L1, so hits come back short. L1 is too small for the prefetch load.</p></div>
+        <div class="card"><span class="tag">Symptom</span><h3>Queue grows, adapters idle</h3><p>Locked chunks wait for vLLM to read them, or for the read TTL to expire, and hold the watermark.</p></div>
       </div>
-      <div class="callout warn"><b>Not confirmed</b><p>Read from code, not run. Operator CRD field names for these flags could not be checked (the operator repo was not available), so they are left out. The design doc <code>prefetch_controller.md</code> still lists "one L1 manager" as a limitation; the code supports several.</p></div>
+      <div class="callout warn"><b>Not confirmed</b><p>Read from code, not run. Operator CRD field names for these flags could not be checked (the operator repo was not available), so they are left out. The design doc <code>prefetch_controller.md</code> still lists “one L1 manager” as a limitation; the code supports several.</p></div>
       <p>Where loaded chunks go next: the store side and L2 adapters are in <a href="l2-storage.html">Chapter 7</a>.</p>
     </section>
+
+<section class="sec end" id="prefetch-summary"><h2>Summary</h2>
+<ul>
+<li>A lookup is a promise. The server read-locks the L1 hits, loads L2-only chunks into L1 and locks them, and publishes the hit only then. vLLM sends LOOKUP, gets “not yet” each step, and never waits on L2.</li>
+<li>The <code>PrefetchController</code> sees a request as a grid of (object group, KV rank) rows by chunks. Every lock and reservation is a bitmap over that grid, so any error is undone by returning what the maps record and publishing zero hits.</li>
+<li>The plan serves each needed cell from L1 if possible, else from the lowest-indexed L2 adapter that has it, not the fastest. For R: c1 from L1, c2 and c3 from fs, and a hit of 1,024 tokens.</li>
+<li>The fetching policy decides which found cells are worth loading: <code>"prefix"</code> cuts where any group first misses, <code>"full"</code> loads every found cell, and <code>"whole_chunk"</code> loads a chunk only if every group has it. Re-plans after staging and after loads drop cells a hole made useless.</li>
+<li><code>LOCK</code> holds loaded chunks until vLLM reads them; <code>NO_LOCK</code>, used by warm prefetch, releases them at finish. The prefetch policy decides whether loaded chunks stay in L1 after the read: <code>default</code> keeps them, <code>skip_l1</code> deletes them.</li>
+<li>Admission caps prefetch at a fraction of L1, the watermark (default 0.5), counting staging, lookup reserve, prefetch-locked bytes and the new request at its worst case. The queue is FIFO and only the head is checked.</li>
+<li>Locks keep chunks from eviction but do not refresh recency, so finish touches the hit in chunk-major order and eviction drops the end of a prefix first. Read locks expire after 300 s.</li>
+</ul>
+</section>
+
+<section class="sec end" id="prefetch-check"><h2>Check yourself</h2>
+<p>Try to answer each question before you open it.</p>
+<details class="q"><summary>Why does the server not answer R’s lookup as soon as fs says it has c2 and c3?</summary><p>The hit is a promise that vLLM can read every chunk without touching L2. Until c2 and c3 are loaded into L1 and read-locked, a retrieve would wait on the disk, or find a chunk deleted in the meantime. <a href="#prefetch-why">The problem</a></p></details>
+<details class="q"><summary>fs also has c1, and c1 is in L1. Which copy serves R, and what happens to the other?</summary><p>L1’s copy: the plan takes L1 before any L2 adapter. fs’s pin on c1 is outside the plan, so it is released. <a href="#prefetch-policy">Who serves a chunk</a></p></details>
+<details class="q"><summary>In the two-adapter example, adapter 1 also has c2 and answers first. Which adapter serves c2?</summary><p>Adapter 0. The plan is made after every adapter has answered, and the lowest-indexed adapter that has a chunk serves it, whatever order the answers arrived in. <a href="#prefetch-policy">Who serves a chunk</a></p></details>
+<details class="q"><summary>Suppose fs had c2 and c4 but not c3. Under <code>"prefix"</code>, how many tokens would vLLM hear, and is c4 loaded?</summary><p>The prefix stops at the first miss, c3, so the hit is c0 to c2: 3 × 256 = 768 tokens, of which vLLM loads 512. c4 is outside the prefix, so it is not loaded and its pin is released. <a href="#prefetch-fetching">Which found cells are worth loading</a></p></details>
+<details class="q"><summary>R will stage only 64 MiB. Why does admission count it as 128 MiB?</summary><p>Admission runs before the L2 lookup, so nobody knows yet which cells will be loaded. It assumes the worst case, all 4 cells from L2 at 32 MiB each, and keeps counting that as lookup reserve until R’s lookups end. <a href="#prefetch-admission">Admission</a></p></details>
+<details class="q"><summary>After vLLM reads R’s chunks, L1 fills up. Which of c1, c2 and c3 is evicted first, and why that one?</summary><p>c3. Finish touched the hit in chunk order and LRU applies it in reverse, so c1 is the most recent. Evicting c1 first would make c2 and c3 useless to any later prefix match. <a href="#prefetch-eviction">Keeping the prefix alive</a></p></details>
+</section>
 
   </div></div>
 

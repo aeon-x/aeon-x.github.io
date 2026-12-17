@@ -27,7 +27,7 @@ if (top) {
 <a class="brand" href="${ROOT}"><i></i><span>${esc(NAV.site)}</span></a>
 <nav id="tabs" aria-label="Guides">${NAV.guides.map(g => `<a href="${abs(g.href)}"${g === guide ? ' aria-current="true"' : ''}>${esc(g.tab || g.title)}</a>`).join('')}</nav>
 <button class="tb" id="themebtn" type="button" aria-label="Switch between light and dark">${icon('<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>')}</button>
-${NAV.github ? `<a class="tb" href="${NAV.github}" aria-label="Source on GitHub">${icon('<path d="M9 19c-4 1.5-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12 12 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/>')}</a>` : ''}`;
+<i id="progress" aria-hidden="true"></i>${NAV.github ? `<a class="tb" href="${NAV.github}" aria-label="Source on GitHub">${icon('<path d="M9 19c-4 1.5-4-2-6-2.5M15 21v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12 12 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/>')}</a>` : ''}`;
   document.getElementById('themebtn').onclick = () => {
     const d = document.documentElement;
     const dark = d.dataset.theme ? d.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
@@ -38,8 +38,12 @@ ${NAV.github ? `<a class="tb" href="${NAV.github}" aria-label="Source on GitHub"
 
 /* ---- sections of this page */
 const secs = [...document.querySelectorAll('main .sec[id]')].filter(s => s.querySelector(':scope>h2'));
-const secTitle = s => s.querySelector(':scope>h2').textContent.trim();
-document.querySelectorAll('.onpage').forEach(op => { op.innerHTML = secs.map(s => `<a href="#${s.id}">${esc(secTitle(s))}</a>`).join(''); });
+const secTitles = new Map(secs.map(s => [s, s.querySelector(':scope>h2').textContent.trim()]));
+const secTitle = s => secTitles.get(s);
+/* numbered sections; .sec.end (Summary, Check yourself) are not numbered */
+const secNum = new Map(); { let n = 0; secs.forEach(s => { if (!s.classList.contains('end')) secNum.set(s, ++n); }); }
+secs.forEach(s => { if (secNum.has(s)) s.querySelector(':scope>h2').insertAdjacentHTML('afterbegin', `<span class="sn">${secNum.get(s)}.</span>`); });
+document.querySelectorAll('.onpage').forEach(op => { op.hidden = !secs.length; op.innerHTML = `<b>Contents</b><ol>${secs.map(s => `<li${secNum.has(s) ? '' : ' class="end"'}><a href="#${s.id}">${esc(secTitle(s))}</a></li>`).join('')}</ol>`; });
 
 /* ---- sidebar */
 const sb = document.getElementById('sb');
@@ -86,18 +90,48 @@ ${guide.parts.map((p, pi) => {
   addEventListener('keydown', e => { if (e.key === 'Escape' && document.body.classList.contains('sb-open')) { setOpen(false); document.getElementById('navbtn')?.focus(); } });
   wide.addEventListener('change', () => setOpen(false));
   sb.querySelector('[aria-current]')?.scrollIntoView({ block: 'center' });
-  /* highlight the section being read */
-  const links = new Map([...sb.querySelectorAll('.secs a')].map(a => [a.getAttribute('href').slice(1), a]));
-  if (links.size) {
-    let last = null;
-    const spy = () => {
-      const y = innerHeight * 0.3; let on = secs[0];
-      for (const s of secs) { if (s.getBoundingClientRect().top <= y) on = s; else break; }
-      if (on && on.id !== last) { last = on.id; links.forEach((a, id) => a.classList.toggle('on', id === on.id)); }
-    };
-    addEventListener('scroll', spy, { passive: true }); spy();
-  }
 } else if (sb) { sb.remove(); document.body.classList.remove('has-sb'); }
+
+/* ---- chapter meta row: part, reading time */
+const kick = document.querySelector('main .kicker');
+if (kick && cur && !cur.overview) {
+  const words = (document.querySelector('main').innerText.match(/\S+/g) || []).length;
+  const row = document.createElement('div'); row.className = 'ameta';
+  kick.replaceWith(row); row.append(kick);
+  row.insertAdjacentHTML('beforeend', `<span>${esc(guide.parts[cur.part].title)}</span><span>·</span><span>${Math.max(1, Math.round(words / 220))} min read</span>`);
+}
+
+/* ---- right rail: on this page */
+if (secs.length > 1 && document.querySelector('.shell')) {
+  const rail = document.createElement('aside'); rail.id = 'rail'; rail.setAttribute('aria-label', 'On this page');
+  rail.innerHTML = `<b>On this page</b><ol>${secs.map(s => `<li><a href="#${s.id}">${secNum.has(s) ? secNum.get(s) + '. ' : ''}${esc(secTitle(s))}</a></li>`).join('')}</ol>`;
+  document.querySelector('.shell').append(rail);
+  if (document.body.classList.contains('has-sb')) document.body.classList.add('has-rail');
+}
+const spyLinks = [...document.querySelectorAll('#sb .secs a, #rail a')];
+if (spyLinks.length) {
+  let last = null;
+  const spy = () => {
+    const y = innerHeight * 0.3; let on = secs[0];
+    for (const s of secs) { if (s.getBoundingClientRect().top <= y) on = s; else break; }
+    if (on && on.id !== last) { last = on.id; spyLinks.forEach(a => a.classList.toggle('on', a.getAttribute('href') === '#' + on.id)); }
+  };
+  addEventListener('scroll', spy, { passive: true }); spy();
+}
+
+/* ---- reading progress and back to top */
+{
+  const bar = document.getElementById('progress');
+  const up = document.createElement('button'); up.id = 'totop'; up.type = 'button'; up.setAttribute('aria-label', 'Back to top');
+  up.innerHTML = icon('<path d="M12 19V5M5 12l7-7 7 7"/>'); document.body.append(up);
+  up.onclick = () => scrollTo({ top: 0, behavior: RM ? 'auto' : 'smooth' });
+  const onScroll = () => {
+    const h = document.documentElement.scrollHeight - innerHeight;
+    if (bar) bar.style.width = (h > 0 ? Math.min(100, scrollY / h * 100) : 0) + '%';
+    up.classList.toggle('show', scrollY > innerHeight);
+  };
+  addEventListener('scroll', onScroll, { passive: true }); onScroll();
+}
 
 /* ---- guide overview: chapter cards per part; site home: guide cards */
 document.querySelectorAll('.toc[data-part]').forEach(t => {
@@ -175,6 +209,17 @@ class Scene {
   }
   stop() { clearTimeout(this.timer); this.timer = 0; this.pb.textContent = 'Play' }
 }
+/* ---- figure numbers: a figure with a figcaption is "Figure N"; a.fref links to it get that number */
+{
+  let n = 0; const num = {};
+  document.querySelectorAll('main figure').forEach(f => {
+    const c = f.querySelector(':scope>figcaption'); if (!c) return;
+    n++; if (f.id) num[f.id] = n;
+    const b = document.createElement('b'); b.className = 'fnum'; b.textContent = 'Figure ' + n + '.'; c.prepend(b, ' ');
+  });
+  document.querySelectorAll('main a.fref').forEach(a => { const id = (a.getAttribute('href') || '').slice(1); if (num[id]) a.textContent = 'Figure ' + num[id] });
+}
+
 const scenes = [...document.querySelectorAll('figure.scene')].map(f => new Scene(f));
 scenes.forEach(sc => sc.f.addEventListener('keydown', e => {
   if (e.target.closest('input,textarea')) return;
