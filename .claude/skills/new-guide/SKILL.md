@@ -91,43 +91,31 @@ blue accent, one reading column, numbered sections, a contents box under the led
 page" rail. Don't add dark bands, oversized type or decorative colour to a page. Domain colours
 (`--c1/--c2/--c3`) are for diagrams and the matching chips only.
 
-**Teach, don't show.** A chapter is read like a good engineering blog post (the vLLM blog is the
-model), not scanned like a reference card. `lmcache/sglang-radix.html` is the worked example.
-- Header: the lede says what the reader will be able to do afterwards; then a `.tldr` box with
-  4 to 5 bullets; then the contents box.
-- Each section opens with the question it answers and why it matters, starts from the naive
-  approach, and builds up to the real design, saying why each piece exists.
-- Define each term at first use, and connect it to what the reader already knows (a
-  `.callout.new` "Coming from vLLM" box where the difference matters).
-- Work the running example through with real numbers ("1,100 tokens need ⌈1,100 ÷ 16⌉ = 69 pages").
-- Prose comes before its figure, and the text points at it: `<a class="fref" href="#fig-id">Figure 2</a>`.
-  Give every figure a `<figcaption>` (last child of a scene); JS numbers them and fixes the links.
-- Tables and card grids are for reference after the explanation, not a replacement for it.
+**Teach, concisely.** Explain why each piece exists, but say it once and briefly.
+`lmcache/sglang-radix.html` is the model, in length as well as style.
+- Header: kicker, h1, a one-sentence lede, the contents box. No TL;DR, no summary or quiz sections.
+- Each section: the problem in a sentence or two, then the design and its reason, worked with the
+  running example's real numbers ("⌈1,100 ÷ 16⌉ = 69 pages").
+- One to three sentences per paragraph. Never restate what a figure, table, earlier section or other
+  chapter already says: link to it. No "naive approach" detours unless they explain the design.
+- Prose before its figure, pointing at it: `<a class="fref" href="#fig-id">Figure 2</a>`. Every
+  figure has a short `<figcaption>` (last child of a scene); JS numbers them and fixes the links.
+- A table is for facts the prose would only list; don't repeat them in prose.
 - Keep `path:line` in `.src` at the end of the sentence that it backs. Don't refer to sections by
   number in the text: link the section's title.
 
-Every chapter ends with two unnumbered sections, after its last numbered one:
-- `<section class="sec end" id="<page>-summary"><h2>Summary</h2>`: 5 to 7 bullets, the chapter's key
-  takeaways as findings, in teaching order.
-- `<section class="sec end" id="<page>-check"><h2>Check yourself</h2>`: 5 or 6
-  `<details class="q"><summary>question</summary><p>answer <a href="#section-id">section</a></p></details>`.
-  Questions test why and what-if, using the running example; each answer is 1 to 3 sentences and
-  links to the section that explains it. Use only what the chapter says.
-
 **Writing**, as in LMCache:
-- Headings state the finding, not the topic: "A hit parks the request; it does not hold up the batch",
-  not "Request parking". Sentence case.
-- Short, plain, present-tense sentences. No hype, no "simply", no "powerful". Name the actual class,
-  function, flag and default. Numbers with thousands separators (1,400).
+- Headings are short and name what the section explains: "Locks and eviction". Sentence case.
+- Short, plain, present-tense sentences; cut every word that adds nothing. No hype, no "simply",
+  no "powerful". Name the actual class, function, flag and default. Numbers with thousands separators (1,400).
 - Code names in `<code>`; options as the user types them (`--eviction-policy LRU`).
-- Per hop, the four cards: Where / What moves / Who runs it / What can go wrong.
 - Useful closers: "What if the scenario changes" cards, a recap table, a timeline,
   "Not confirmed" callouts, and links between chapters (`<a href="other.html#section-id">`).
 
 **Components** (all demonstrated in the template): `.callout` (`.new`, `.warn`), `.cards>.card` with
 `.tag`, `table`, `pre>code` (gets a Copy button), `ol.flow`, `.compare` (`.pick` = recommended),
-`.big` (headline numbers), `.bars`, `.two` (two columns), `.tldr`, `figure.fig` (static) and
-`figure.scene`, `details.q`.
+`.big` (headline numbers), `.bars`, `.two` (two columns), `figure.fig` (static) and
+`figure.scene`.
 
 **Scenes** (`figure.scene`): the step-through diagrams that make these guides.
 - One `<li>` in `ol.caps` per step; captions are one or two sentences and say which chapter explains it.

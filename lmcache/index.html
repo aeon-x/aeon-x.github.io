@@ -24,7 +24,7 @@
 <div class="band"><div class="wrap hero">
 <div>
 <h1>How LMCache keeps, moves and reloads the KV cache</h1>
-<p class="lede">A guided tour of LMCache multiprocess mode, the setup where the inference engine hands its KV cache to a separate LMCache server. Part 1 follows one vLLM request through the whole system, then takes each hop in the order the request meets it. Part 2 does the same for SGLang, which plugs LMCache into its radix cache instead of using a connector. Every chapter is built around diagrams you can step through.</p>
+<p class="lede">LMCache multiprocess mode, where the inference engine hands its KV cache to a separate LMCache server, followed one request at a time: with vLLM in Part 1, with SGLang in Part 2.</p>
 <div class="chips">
 <span class="chip"><b style="background:var(--gpu)"></b>GPU memory</span>
 <span class="chip"><b style="background:var(--l1)"></b>L1: host memory</span>
@@ -108,21 +108,21 @@
 
 </div>
 <ol class="caps">
-<li>The scheduler asks the server how many tokens of the prompt are already cached. Chapter 2.</li>
-<li>The lookup also starts a prefetch: chunks found only in L2 are read back into L1. Chapter 3.</li>
-<li>The worker sends block numbers, not bytes. The server copies the cached chunks straight into the GPU blocks over CUDA IPC. Chapters 4 and 5.</li>
-<li>After the forward pass, the worker asks the server to save the new KV. The server copies it from the GPU into L1. Chapters 5 and 6.</li>
-<li>In the background, the store controller writes L1 objects to L2. Eviction frees L1 space. Chapter 7.</li>
+<li>The scheduler asks the server how much of the prompt is cached. Chapter 2.</li>
+<li>The lookup prefetches chunks found only in L2 into L1. Chapter 3.</li>
+<li>The worker sends block numbers; the server copies cached chunks into the GPU blocks over CUDA IPC. Chapters 4 and 5.</li>
+<li>After the forward pass, the server copies the new KV from the GPU into L1. Chapters 5 and 6.</li>
+<li>In the background, the store controller writes L1 objects to L2; eviction frees L1. Chapter 7.</li>
 </ol>
 </figure>
 </div></div>
 
 <div class="band"><div class="wrap">
 <div class="parthead"><h2>Part 1 · LMCache with vLLM</h2><span>Chapters 1 to 8</span></div>
-<p>Chapter 1 follows one request end to end. Chapters 2 to 7 zoom into each hop in turn: the scheduler's lookup, the prefetch from L2, the GPU handles, the copy, L1, then L2. Chapter 8 steps back to the design patterns, for when you want to change the code.</p>
+<p>Chapter 1 follows one request end to end; chapters 2 to 7 take one hop each; Chapter 8 covers the design patterns.</p>
 <div class="toc" data-part="0"></div>
 <div class="parthead"><h2>Part 2 · LMCache with SGLang</h2><span>Chapters 9 to 12</span></div>
-<p>SGLang has no connector: one subclass of its radix tree answers the hooks of SGLang's own tiered cache. Chapter 9 follows one request; chapters 10 to 12 take the radix tree, the integration and the choice between HiCache and LMCache. Start with the <a href="sglang.html">SGLang overview</a> if you are new to SGLang.</p>
+<p>SGLang has no connector: a subclass of its radix tree answers the hooks of SGLang's tiered cache. New to SGLang? Start with the <a href="sglang.html">SGLang overview</a>.</p>
 <div class="toc" data-part="1"></div>
 </div></div>
 
@@ -130,13 +130,13 @@
 <h2>Words you'll meet</h2>
 <dl class="gloss">
 <div><dt>Chunk</dt><dd>256 tokens of KV cache by default. LMCache stores, finds and moves whole chunks.</dd></div>
-<div><dt>Unfull chunk</dt><dd>The tail of a prompt, shorter than a chunk. It is stored only in its own L1, if you configure one.</dd></div>
+<div><dt>Unfull chunk</dt><dd>A prompt's tail, shorter than a chunk. Stored only in its own L1, if configured.</dd></div>
 <div><dt>L1</dt><dd>Host-side memory the server owns: DRAM, Device-DAX or GPUDirect Storage.</dd></div>
 <div><dt>L2</dt><dd>Anything behind an L2 adapter: files, block devices, S3, Valkey, other LMCache servers.</dd></div>
 <div><dt>ObjectKey</dt><dd>The name of one chunk for one rank: model, world size, rank, chunk hash.</dd></div>
 <div><dt>Connector</dt><dd><code>LMCacheMPConnector</code>, the class vLLM loads to talk to the LMCache server.</dd></div>
-<div><dt>CUDA IPC</dt><dd>Lets one process map another process's GPU memory, so KV is copied without going through gRPC.</dd></div>
-<div><dt>Two-phase write</dt><dd><code>reserve_write</code> then <code>finish_write</code>. Readers never see an object half written.</dd></div>
+<div><dt>CUDA IPC</dt><dd>Lets one process map another's GPU memory, so KV is copied without gRPC.</dd></div>
+<div><dt>Two-phase write</dt><dd><code>reserve_write</code>, then <code>finish_write</code>: readers never see half an object.</dd></div>
 <div><dt>Prefetch</dt><dd>Reading chunks from L2 into L1 before the GPU needs them.</dd></div>
 <div><dt>Coordinator</dt><dd>An optional process that tracks a fleet of LMCache servers.</dd></div>
 </dl>
