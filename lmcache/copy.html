@@ -34,7 +34,7 @@
     <section class="sec" id="copy-scope">
       <h2>Pages and chunks</h2>
       <p>R needs two copies (<a href="journey.html">Chapter 1</a>): chunks c1 to c3 (tokens 256 to 1,024) from L1 into GPU memory before it runs, and its new chunk c4 (tokens 1,024 to 1,280) into L1 after prefill.</p>
-      <p>vLLM keeps KV in 16-token <b>pages</b> (vLLM calls them blocks) scattered over one GPU allocation; a request’s <b>block table</b> lists their <b>block ids</b>, ⌈1,400 ÷ 16⌉ = 88 for R. L1 keeps each 256-token <b>chunk</b> as one contiguous <b>object</b> in pinned host memory (<a href="l1.html">Chapter 6</a>). So each copy gathers 16 pages into one object, or scatters one back.</p>
+      <p>vLLM keeps KV in 16-token <b>pages</b> (vLLM calls them blocks) scattered over one GPU allocation; a request’s <b>block table</b> lists their <b>block ids</b>, ⌈1,400 ÷ 16⌉ = 88 for R. L1 keeps each 256-token <b>chunk</b> as one contiguous <b>object</b> in pinned host memory (<a href="l1.html">Chapter 10</a>). So each copy gathers 16 pages into one object, or scatters one back.</p>
       <p>In the default <code>lmcache_driven</code> mode the server does the copy, not vLLM’s worker, so it stays out of vLLM’s step. The worker shares its KV memory once (<a href="ipc.html">Chapter 4</a>); after that a STORE or RETRIEVE carries only block ids and an <b>event handle</b> (<a class="fref" href="#copy-hero">Figure 1</a>). <code>engine_driven</code> (PREPARE / COMMIT) has the worker copy instead; <code>auto</code> enables both. <span class="src">multiprocess/config.py:111-117</span></p>
       <p><b>Example.</b> R: a 1,400-token prompt, 256-token chunks, TP 1. Assume 32 layers, 8 KV heads of 128, bf16, 16-token pages; the code reads the real values from the registered tensors. Paths are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>, <code>csrc/</code>, <code>docs/</code> or <code>vllm/</code>.</p>
     <figure class="scene" id="copy-hero" aria-label="Gather on store, scatter on retrieve" data-pace="3800">
@@ -196,7 +196,7 @@
       <ol class="caps">
         <li>STORE carries c4’s 16 block ids and an event handle, no KV bytes.</li>
         <li>The copy stream waits on vLLM’s event, so it reads the pages only after the forward pass wrote them.</li>
-        <li><code>reserve_write</code> returns an empty, write-locked L1 object (<a href="l1.html">Chapter 6</a>).</li>
+        <li><code>reserve_write</code> returns an empty, write-locked L1 object (<a href="l1.html">Chapter 10</a>).</li>
         <li>One gather reads every layer: block-table entry <i>i</i> fills tokens 16<i>i</i> to 16<i>i</i>+15.</li>
         <li>Bytes land in pinned memory, directly or through a GPU staging slot.</li>
         <li>A callback runs <code>finish_write</code>; the server replies with its done event. vLLM keeps the pages until it fires.</li>
@@ -529,7 +529,7 @@
         <li>The kernel checks blocks per object × block size = chunk. <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:449-452</span></li>
       </ul>
       <h3>The unfull tail</h3>
-      <p>R’s 120-token tail is stored only with <code>lmcache.mp.save_unfull_chunk</code> and an unfull-chunk L1 (<a href="l1.html">Chapter 6</a>). A tail object keeps the full layout: its block list is cut to the real blocks and front-padded with copies of the first, which the kernel’s <code>skip_prefix_n_blocks</code> skips. <span class="src">object_group_transfer/unfull_chunk.py:146, :213-216</span> A sliding-window tail may add one lead block, at the end of the object and the start of staging. <span class="src">unfull_chunk.py:29, :223</span> <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:747-748</span></p>
+      <p>R’s 120-token tail is stored only with <code>lmcache.mp.save_unfull_chunk</code> and an unfull-chunk L1 (<a href="l1.html">Chapter 10</a>). A tail object keeps the full layout: its block list is cut to the real blocks and front-padded with copies of the first, which the kernel’s <code>skip_prefix_n_blocks</code> skips. <span class="src">object_group_transfer/unfull_chunk.py:146, :213-216</span> A sliding-window tail may add one lead block, at the end of the object and the start of staging. <span class="src">unfull_chunk.py:29, :223</span> <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:747-748</span></p>
     </section>
 
     <section class="sec" id="copy-address">
@@ -732,7 +732,7 @@
 
     <section class="sec" id="copy-store">
       <h2>Storing c4</h2>
-      <p>The hard part is timing. Prefill writes c4 on vLLM’s compute stream and nothing orders two streams, so the copy stream waits on an event the worker records after the forward pass. <span class="src">modules/lmcache_driven_transfer.py:1151-1159</span> <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1334-1336</span> Lookups cannot see the object until <code>finish_write</code> (<a href="l1.html">Chapter 6</a>). <span class="src">modules/lmcache_driven_transfer.py:1220</span></p>
+      <p>The hard part is timing. Prefill writes c4 on vLLM’s compute stream and nothing orders two streams, so the copy stream waits on an event the worker records after the forward pass. <span class="src">modules/lmcache_driven_transfer.py:1151-1159</span> <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1334-1336</span> Lookups cannot see the object until <code>finish_write</code> (<a href="l1.html">Chapter 10</a>). <span class="src">modules/lmcache_driven_transfer.py:1220</span></p>
       <ol class="flow">
         <li><div><b>Request.</b> <code>StoreRequest</code>: IPC key (tokens 1,024 to 1,280, request id), instance id, one block-id list per kernel group (16 ids for c4), event handle. <span class="src">transport/grpc/protos/cache_server/client/lmcache_driven_service.proto:41</span></div></li>
         <li><div><b>Keys and checks.</b> One ObjectKey per chunk per object group: one for c4. If any group sent fewer than chunks × blocks-per-chunk ids (1 × 16), skip the store, or the kernel would read out of bounds. <span class="src">modules/lmcache_driven_transfer.py:1075, :1106-1131</span></div></li>
@@ -865,7 +865,7 @@
 
     <section class="sec" id="copy-tp">
       <h2>Tensor parallelism</h2>
-      <p>At TP 4 each rank holds 2 of the 8 KV heads and copies its own shard: its own registration, instance id, requests and cache context (mapping, stream, slots, id buffer). <span class="src">platform/devices/cuda/cache_context.py:440-488</span> A chunk becomes one object per rank, same hash, different rank (<a href="l2-storage.html">Chapter 7</a>). <span class="src">distributed/api.py:63-93</span></p>
+      <p>At TP 4 each rank holds 2 of the 8 KV heads and copies its own shard: its own registration, instance id, requests and cache context (mapping, stream, slots, id buffer). <span class="src">platform/devices/cuda/cache_context.py:440-488</span> A chunk becomes one object per rank, same hash, different rank (<a href="l2-storage.html">Chapter 11</a>). <span class="src">distributed/api.py:63-93</span></p>
       <p><b>Per rank:</b> a token in a layer is 2 × 256 × 2 bytes = 1 KiB, a page 16 KiB, c4 8 MiB (4 × 8 = 32 MiB in all). 16 KiB is under the 32 KiB floor, so every rank uses the kernel path. <span class="src">direct_copy.py:41-45</span></p>
       <p>A group every rank holds whole, such as MLA’s latent cache, is stored once, keyed by the first replica rank; the others skip the STORE and read it. <span class="src">common/group_view.py:115-135</span> <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:2009-2016</span> Each rank’s STORE commits or aborts on its own. <span class="src">modules/lmcache_driven_transfer.py:1274-1290</span></p>
       <div class="callout warn"><b>Not confirmed</b><p>A lookup asks for every rank’s key (<span class="src">distributed/api.py:77-81</span>); how a chunk stored by only some ranks counts was not traced.</p></div>

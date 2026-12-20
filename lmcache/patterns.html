@@ -22,9 +22,9 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 8</div>
+      <div class="kicker">Chapter 13</div>
       <h1>Design patterns in LMCache MP</h1>
-      <p class="lede">Why the code has its shape, and where a new backend, policy or server feature plugs in, followed with R’s chunk c4.</p>
+      <p class="lede">Why the code has its shape, and where a new backend, policy or server feature plugs in, followed with chunk c4 of R, the request from Chapter 1.</p>
       <nav class="onpage" aria-label="On this page"></nav>
     </div>
   </div></div>
@@ -183,8 +183,8 @@
         <tr><th>Part</th><th>What it does</th><th>Where new code plugs in</th></tr>
         <tr><td>Server modules</td><td>Answer gRPC requests</td><td><code>DiscoverableModule</code>: <a href="#patterns-plugin">Adding a server feature</a></td></tr>
         <tr><td><code>StorageManager</code></td><td>Owns the L1 managers and L2 adapters <span class="src">distributed/storage_manager.py:127</span></td><td>Nothing; it is the facade</td></tr>
-        <tr><td>L1 managers</td><td>CPU-side memory: DRAM, Device-DAX or GDS (<a href="l1.html">Chapter 6</a>)</td><td><code>BaseL1Manager</code>: <a href="#patterns-twophase">The two-phase write</a></td></tr>
-        <tr><td>L2 adapters</td><td>Disk, object stores, key-value stores or peers (<a href="l2-storage.html">Chapter 7</a>)</td><td><code>L2AdapterInterface</code>: <a href="#patterns-adapter">Adding a backend</a></td></tr>
+        <tr><td>L1 managers</td><td>CPU-side memory: DRAM, Device-DAX or GDS (<a href="l1.html">Chapter 10</a>)</td><td><code>BaseL1Manager</code>: <a href="#patterns-twophase">The two-phase write</a></td></tr>
+        <tr><td>L2 adapters</td><td>Disk, object stores, key-value stores or peers (<a href="l2-storage.html">Chapter 11</a>)</td><td><code>L2AdapterInterface</code>: <a href="#patterns-adapter">Adding a backend</a></td></tr>
         <tr><td>Controllers</td><td>Store, prefetch and eviction controllers move data between tiers (<a href="prefetch.html">Chapter 3</a>)</td><td>Policies: <a href="#patterns-strategy">Changing a decision</a></td></tr>
         <tr><td>Coordinator (optional)</td><td>A FastAPI process tracking a fleet: registration, heartbeats, quotas, fleet-wide eviction, a key directory, warm prefetch <span class="src">lmcache/v1/mp_coordinator/</span></td><td><code>DurableComponent</code> for state that survives a restart</td></tr>
       </table>
@@ -675,7 +675,7 @@
         </ol>
         <figcaption>Staging is per tag and invisible to readers; admission makes one copy resident.</figcaption>
       </figure>
-      <p>The state machine lives in <code>BaseL1Manager</code>. A medium subclass such as <code>DramL1Manager</code> supplies its memory pool, <code>backend_type</code> and <code>get_memory_tags</code>, close to a <b>template method</b>; <code>DevDaxL1Manager</code>, <code>GdsL1Manager</code> and <code>ShadowL1Manager</code> do the same. <span class="src">distributed/l1_manager/base.py:149 · l1_manager/dram.py:16 · l1_manager/shadow.py:44</span> <a href="l1.html">Chapter 6</a> has the full state machine.</p>
+      <p>The state machine lives in <code>BaseL1Manager</code>. A medium subclass such as <code>DramL1Manager</code> supplies its memory pool, <code>backend_type</code> and <code>get_memory_tags</code>, close to a <b>template method</b>; <code>DevDaxL1Manager</code>, <code>GdsL1Manager</code> and <code>ShadowL1Manager</code> do the same. <span class="src">distributed/l1_manager/base.py:149 · l1_manager/dram.py:16 · l1_manager/shadow.py:44</span> <a href="l1.html">Chapter 10</a> has the full state machine.</p>
     </section>
 
     <section class="sec" id="patterns-threads"><h2>Who calls your code</h2>
@@ -699,7 +699,7 @@
         <div><b>≥ 2</b>threads call each L2 adapter, so it must be thread-safe</div>
       </div>
       <p><span class="src">distributed/storage_manager.py:238, :256 · distributed/l2_adapters/base.py:121</span></p>
-      <p>More: gRPC in <a href="ipc.html">Chapter 4</a>; the poll loops in <a href="l2-storage.html">Chapter 7</a> and <a href="prefetch.html">Chapter 3</a>.</p>
+      <p>More: gRPC in <a href="ipc.html">Chapter 4</a>; the poll loops in <a href="l2-storage.html">Chapter 11</a> and <a href="prefetch.html">Chapter 3</a>.</p>
     </section>
 
     <section class="sec" id="patterns-uneven"><h2>Where the patterns are uneven</h2>

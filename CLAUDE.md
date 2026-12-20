@@ -8,8 +8,9 @@ Plain static HTML, no build step. `.nojekyll` means every file is served as-is.
   folding sidebar with a filter, on-page links, prev/next, light/dark) and the guide components
   (step-through scenes, copy buttons, tables, phone fit).
 - `assets/nav.js`: the site map. Guides, their parts (sidebar groups) and pages. Add every new page here.
-- `lmcache/`: "LMCache explained". `index.html` is the overview; one file per chapter. Chapters 1 to 8
-  cover vLLM, 9 to 12 (`sglang-*.html`) cover SGLang. Pages are 15 to 100 KB: grep them and read line ranges.
+- `lmcache/`: "LMCache explained". `index.html` is the overview; one file per chapter, in four parts: chapters
+  1 to 5 cover vLLM, 6 to 9 (`sglang-*.html`) SGLang, 10 to 12 (`l1`, `l2-storage`, `gds`) storage backends,
+  13 (`patterns`) code, design and interfaces. Pages are 15 to 100 KB: grep them and read line ranges.
 - `sglang-lmcache/index.html`: redirect stub for the old SGLang guide URL (now part 2 of `lmcache/`).
 - `.claude/skills/new-guide/`: the `/new-guide` skill (study-buddy workflow), `template.html` (a chapter
   page with every component), `template-overview.html` and `check.cjs` (Playwright QA).

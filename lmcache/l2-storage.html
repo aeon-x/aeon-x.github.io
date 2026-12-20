@@ -22,9 +22,9 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 7</div>
+      <div class="kicker">Chapter 11</div>
       <h1>How LMCache keeps KV in L2 storage</h1>
-      <p class="lede">How LMCache names, writes, bounds and protects KV below host memory, followed with request R’s chunks c2 to c4 on local disk.</p>
+      <p class="lede">How LMCache names, writes, bounds and protects KV below host memory, followed with chunks c2 to c4 of R, the request from Chapter 1, on local disk.</p>
       <nav class="onpage" aria-label="On this page"></nav>
     </div>
   </div></div>
@@ -32,7 +32,7 @@
   <div class="band"><div class="wrap">
 
     <section class="sec" id="l2-storage-object"><h2>Naming a chunk</h2>
-      <p><b>L2</b> is the tier below L1 (<a href="l1.html">Chapter 6</a>): a local disk, an object store, a key-value server or a peer. R’s setup has one L2 backend, <code>fs</code>, which writes files to a local directory (<a href="journey.html#journey-scenario">the scenario</a>).</p>
+      <p><b>L2</b> is the tier below L1 (<a href="l1.html">Chapter 10</a>): a local disk, an object store, a key-value server or a peer. R’s setup has one L2 backend, <code>fs</code>, which writes files to a local directory (<a href="journey.html#journey-scenario">the scenario</a>).</p>
       <p>Any server must find a chunk from the prompt alone, so there is no index: the name is a function of the chunk’s <b><code>ObjectKey</code></b> (L1’s key). Each field separates KV that cannot be shared:</p>
       <ul>
         <li><code>chunk_hash</code>: blake3 by default, chained over every earlier 256-token chunk, since KV depends on the whole prefix. <span class="src">multiprocess/config.py:52, :81 · multiprocess/modules/lookup.py:109</span></li>
@@ -528,8 +528,8 @@
 
       <h3>Why stores have a budget</h3>
       <p>Read-locked objects cannot be evicted; if stores locked all of L1, eviction could free nothing. So the controller submits only while in-flight stores lock under <code>trigger_watermark × (1 − eviction_ratio)</code> of L1: 0.8 × (1 − 0.2) = 0.64 by default. <span class="src">store_controller.py:692</span></p>
-      <p>With equal-size objects, 64% is also where an L1 pass stops (80% minus a fifth of the keys, <a href="l1.html#l1-evict">Chapter 6</a>), which suggests the budget leaves each pass enough unlocked objects.</p>
-      <p><b>Work it out</b> for <a href="l1.html">Chapter 6</a>’s example 20 GiB L1: 0.64 × 20 GiB = 12.8 GiB, about 409 chunks of 32 MiB in flight. Past it, groups queue unlocked; one that L1 evicts first is skipped.</p>
+      <p>With equal-size objects, 64% is also where an L1 pass stops (80% minus a fifth of the keys, <a href="l1.html#l1-evict">Chapter 10</a>), which suggests the budget leaves each pass enough unlocked objects.</p>
+      <p><b>Work it out</b> for <a href="l1.html">Chapter 10</a>’s example 20 GiB L1: 0.64 × 20 GiB = 12.8 GiB, about 409 chunks of 32 MiB in flight. Past it, groups queue unlocked; one that L1 evicts first is skipped.</p>
       <ul>
         <li>With nothing in flight, one group goes even if larger than the budget. <span class="src">store_controller.py:696</span></li>
         <li>With the <code>noop</code> L1 eviction policy there is no budget.</li>

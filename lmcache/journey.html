@@ -115,7 +115,7 @@
         <li><b>A hit is a prefix.</b> vLLM asks for one number of leading tokens, so chunks are checked in order up to the first miss. With c1, c2 and c4 but not c3, the hit ends after c2.</li>
         <li><b>The tail is left out.</b> 1,400 = 5 × 256 + 120. The 120-token <b>unfull chunk</b> is not looked up or stored by default (<code>save_unfull_chunk</code> off), so vLLM always computes it. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:660</span></li>
       </ul>
-      <p>A chunk is 256 × 128 KiB = 32 MiB. Its <code>ObjectKey</code> also carries the model, TP world size and rank (<a href="l2-storage.html#l2-storage-object">Chapter 7</a>).</p>
+      <p>A chunk is 256 × 128 KiB = 32 MiB. Its <code>ObjectKey</code> also carries the model, TP world size and rank (<a href="l2-storage.html#l2-storage-object">Chapter 11</a>).</p>
     </section>
 
     <section class="sec" id="journey-scenario"><h2>The example</h2>
@@ -417,14 +417,14 @@
         <li>A lookup handler hashes the chunks, touches c0 for LRU without locking it, and hands the PrefetchController a "prefix", LOCK request for c1 to c4. <a href="prefetch.html">Chapter 3</a></li>
         <li>Under the 0.5 watermark, the controller read-locks c1, the one chunk in L1, so it cannot be evicted. <a href="prefetch.html">Chapter 3</a></li>
         <li>fs has c1, c2 and c3. Plan: c1 from L1, c2 and c3 from fs. c4 is nowhere, so the prefix stops there. <a href="prefetch.html">Chapter 3</a></li>
-        <li>fs reads c2 and c3 into staged L1 space on its own thread; they become cached, read-locked objects. The hit is published: 1,024. <a href="l2-storage.html">Chapter 7</a></li>
+        <li>fs reads c2 and c3 into staged L1 space on its own thread; they become cached, read-locked objects. The hit is published: 1,024. <a href="l2-storage.html">Chapter 11</a></li>
         <li>The next poll gets 1,024; 768 tokens load asynchronously. Blocks are allocated, R is parked as WAITING_FOR_REMOTE_KVS, and the plan carries a RETRIEVE. <a href="scheduler.html">Chapter 2</a></li>
         <li>After the forward pass for other requests launches, the worker sends Retrieve with block IDs and an 81-byte event handle. The server copies c1 to c3 into R's blocks, then releases the read locks. <a href="ipc.html">Chapter 4</a>, <a href="copy.html">Chapter 5</a></li>
         <li>The load is reported done. The blocks join vLLM's prefix cache and R runs with 376 tokens left: c4 and the tail. <a href="scheduler.html">Chapter 2</a></li>
         <li>The forward pass prefills c4 and the tail and samples the first token. Only c4 is stored; the tail is not, by default. <a href="scheduler.html">Chapter 2</a></li>
-        <li>wait_for_save sends Store for c4 and returns. The server waits on the worker's event, stages an L1 buffer, copies c4, and finish_write admits it. <a href="l1.html">Chapter 6</a>, <a href="copy.html">Chapter 5</a></li>
-        <li>The StoreController read-locks c4; the default store policy sends it to fs, which writes a temp file and renames it. c4 stays in L1. <a href="l2-storage.html">Chapter 7</a></li>
-        <li>Later, past 0.8 L1 usage, an eviction pass drops 20% of the tracked keys, least recently used first, skipping locked ones. What leaves L1 is still in fs. <a href="l1.html">Chapter 6</a></li>
+        <li>wait_for_save sends Store for c4 and returns. The server waits on the worker's event, stages an L1 buffer, copies c4, and finish_write admits it. <a href="l1.html">Chapter 10</a>, <a href="copy.html">Chapter 5</a></li>
+        <li>The StoreController read-locks c4; the default store policy sends it to fs, which writes a temp file and renames it. c4 stays in L1. <a href="l2-storage.html">Chapter 11</a></li>
+        <li>Later, past 0.8 L1 usage, an eviction pass drops 20% of the tracked keys, least recently used first, skipping locked ones. What leaves L1 is still in fs. <a href="l1.html">Chapter 10</a></li>
       </ol>
       <figcaption>R's whole journey on one map.</figcaption>
       </figure>
@@ -585,7 +585,7 @@
         </ol>
         <figcaption>The prefetch job for R. A dot marks a read lock held for R.</figcaption>
       </figure>
-      <p>The prefetch controller is <a href="prefetch.html">Chapter 3</a>; fs's file layout is <a href="l2-storage.html">Chapter 7</a>.</p>
+      <p>The prefetch controller is <a href="prefetch.html">Chapter 3</a>; fs's file layout is <a href="l2-storage.html">Chapter 11</a>.</p>
     </section>
 
     <section class="sec" id="journey-park"><h2>Parking</h2>
@@ -807,7 +807,7 @@
         </ol>
         <figcaption>The STORE of c4, invisible to readers until <code>finish_write</code>.</figcaption>
       </figure>
-      <p>L1's states and listeners are <a href="l1.html">Chapter 6</a>; gathering blocks into a chunk is <a href="copy.html">Chapter 5</a>.</p>
+      <p>L1's states and listeners are <a href="l1.html">Chapter 10</a>; gathering blocks into a chunk is <a href="copy.html">Chapter 5</a>.</p>
     </section>
 
     <section class="sec" id="journey-l2"><h2>Write-through to fs</h2>
@@ -877,12 +877,12 @@
         </svg></div>
         <figcaption>Write-through of c4: the finished L1 write is the only trigger; nothing filters by expected reuse. <span class="src">distributed/storage_controllers/store_controller.py:643, :692 · distributed/storage_controllers/store_policy.py:128 · distributed/l2_adapters/fs_l2_adapter.py:649, :684</span></figcaption>
       </figure>
-      <p>Store policies, adapters and the file layout are <a href="l2-storage.html">Chapter 7</a>.</p>
+      <p>Store policies, adapters and the file layout are <a href="l2-storage.html">Chapter 11</a>.</p>
     </section>
 
     <section class="sec" id="journey-later"><h2>Later: L1 forgets, fs remembers</h2>
       <p>After R, L1 and fs both hold c1 to c4. The <code>L1EvictionController</code> thread wakes every second; past 0.8 usage, a pass deletes 20% of the tracked keys, least recently used first, skipping locked ones. fs declares no capacity, so it grows unless per-tenant <code>IsolatedLRU</code> quotas cap it.</p>
-      <p>If the prompt returns with c1 to c4 gone from L1, the prefetch reads all four from fs, the hit is 1,280, and only the 120-token tail is computed, as every time. L1 eviction is <a href="l1.html">Chapter 6</a>; L2 capacity is <a href="l2-storage.html">Chapter 7</a>.</p>
+      <p>If the prompt returns with c1 to c4 gone from L1, the prefetch reads all four from fs, the hit is 1,280, and only the 120-token tail is computed, as every time. L1 eviction is <a href="l1.html">Chapter 10</a>; L2 capacity is <a href="l2-storage.html">Chapter 11</a>.</p>
     </section>
 
     <section class="sec" id="journey-timeline"><h2>Timeline</h2>
@@ -1049,13 +1049,13 @@
       <table>
         <tr><th>Hop</th><th>What happened to R</th><th>Chapter</th></tr>
         <tr><td><a href="#journey-arrive">Arrival</a></td><td>APC hit 256, LOOKUP for 256 to 1,280, skipped</td><td><a href="scheduler.html">2</a></td></tr>
-        <tr><td><a href="#journey-lookup">Lookup</a></td><td>c1 locked in L1; c2, c3 loaded from fs; hit 1,024</td><td><a href="prefetch.html">3</a>, <a href="l2-storage.html">7</a></td></tr>
+        <tr><td><a href="#journey-lookup">Lookup</a></td><td>c1 locked in L1; c2, c3 loaded from fs; hit 1,024</td><td><a href="prefetch.html">3</a>, <a href="l2-storage.html">11</a></td></tr>
         <tr><td><a href="#journey-park">Parking</a></td><td>WAITING_FOR_REMOTE_KVS, blocks held, RETRIEVE planned</td><td><a href="scheduler.html">2</a></td></tr>
         <tr><td><a href="#journey-load">Load</a></td><td>c1 to c3 copied L1 to GPU over CUDA IPC</td><td><a href="ipc.html">4</a>, <a href="copy.html">5</a></td></tr>
         <tr><td><a href="#journey-prefill">Prefill</a></td><td>376 tokens computed, first token sampled</td><td><a href="scheduler.html">2</a></td></tr>
-        <tr><td><a href="#journey-save">Save</a></td><td>c4 copied GPU to L1; tail not stored</td><td><a href="l1.html">6</a>, <a href="copy.html">5</a></td></tr>
-        <tr><td><a href="#journey-l2">Write-through</a></td><td>c4 written to fs in the background</td><td><a href="l2-storage.html">7</a></td></tr>
-        <tr><td><a href="#journey-later">Later</a></td><td>L1 may evict; fs keeps c1 to c4</td><td><a href="l1.html">6</a>, <a href="l2-storage.html">7</a></td></tr>
+        <tr><td><a href="#journey-save">Save</a></td><td>c4 copied GPU to L1; tail not stored</td><td><a href="l1.html">10</a>, <a href="copy.html">5</a></td></tr>
+        <tr><td><a href="#journey-l2">Write-through</a></td><td>c4 written to fs in the background</td><td><a href="l2-storage.html">11</a></td></tr>
+        <tr><td><a href="#journey-later">Later</a></td><td>L1 may evict; fs keeps c1 to c4</td><td><a href="l1.html">10</a>, <a href="l2-storage.html">11</a></td></tr>
       </table>
     </section>
 
