@@ -22,7 +22,7 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 11</div>
+      <div class="kicker">Chapter 8</div>
       <h1>LMCache inside SGLang</h1>
       <p class="lede">How the LMCache subclass answers each SGLang tree hook, and how the ranks stay in step when something fails.</p>
       <nav class="onpage" aria-label="On this page"></nav>
@@ -32,7 +32,7 @@
   <div class="band"><div class="wrap">
 
     <section class="sec" id="integration-setup"><h2>Plugging in: <code>--enable-lmcache</code></h2>
-      <p>SGLang has no KV-connector API like vLLM's (<a href="scheduler.html#scheduler-hooks">Chapter 2</a>), but its tree base class has the hooks HiCache needs: look up, load, store, keep pages alive (<a href="sglang-radix.html#radix-hooks">Chapter 10</a>). So LMCache plugs in as a tree.</p>
+      <p>SGLang has no KV-connector API like vLLM's (<a href="scheduler.html#scheduler-hooks">Chapter 2</a>), but its tree base class has the hooks HiCache needs: look up, load, store, keep pages alive (<a href="sglang-radix.html#radix-hooks">Chapter 7</a>). So LMCache plugs in as a tree.</p>
       <p>With <code>--enable-lmcache</code>, the tree factory checks that flag first and builds <code>LMCacheUnifiedRadixCache</code>, a subclass of the default <code>UnifiedRadixCache</code>, given the TP rank and size, config file and forward stream. <span class="src">mem_cache/registry.py:104, :123</span> Two classes split the work:</p>
       <ul>
         <li><b><code>LMCacheUnifiedRadixCache</code></b>, in SGLang, decides <i>what</i> to look up, load, store and lock. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:51</span></li>
@@ -52,11 +52,11 @@ python -m sglang.launch_server --model-path MODEL \
       </table>
       <p class="src">lmcache/v1/client/client_config.py:19, :38 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:49, :289, :298 · mem_cache/storage/lmcache/example_config_mp.yaml:1</p>
       <p>At startup the connector registers SGLang's KV tensors with the server (<a href="ipc.html#ipc-channels">Chapter 4</a>) and blocks for the chunk size, rounded up to a multiple of every KV group's page size: 256 with 16-token pages, 288 with 96. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:378, :390, :469, :484</span></p>
-      <p>Features the subclass cannot run with are refused at startup (<a href="sglang-choose.html#choose-support">Chapter 12</a>). <span class="src">arg_groups/kv_cache_hook.py:648</span></p>
+      <p>Features the subclass cannot run with are refused at startup (<a href="sglang-choose.html#choose-support">Chapter 9</a>). <span class="src">arg_groups/kv_cache_hook.py:648</span></p>
     </section>
 
     <section class="sec" id="integration-hooks"><h2>Every action is a tree hook</h2>
-      <p>Beyond conditions shared with HiCache storage (<code>enable_hicache_storage or enable_lmcache</code>) and one idle check, the scheduler has no LMCache code. <span class="src">managers/scheduler.py:4447, :5005, :5598, :7078</span> The hooks, in the order R meets them (<a href="sglang-radix.html#radix-loop">Chapter 10</a>):</p>
+      <p>Beyond conditions shared with HiCache storage (<code>enable_hicache_storage or enable_lmcache</code>) and one idle check, the scheduler has no LMCache code. <span class="src">managers/scheduler.py:4447, :5005, :5598, :7078</span> The hooks, in the order R meets them (<a href="sglang-radix.html#radix-loop">Chapter 7</a>):</p>
       <ol class="flow">
         <li><p><b><code>prefetch_from_storage</code></b>, at arrival. HiCache: start a storage read. LMCache: LOOKUP, create R's flow. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:181</span></p></li>
         <li><p><b><code>check_prefetch_progress</code></b>, each admission pass. HiCache: stop policy. LMCache: poll (False skips R); on the answer, free locks the GPU covers and record the hit. <span class="src">:232</span></p></li>
@@ -122,7 +122,7 @@ python -m sglang.launch_server --model-path MODEL \
     </section>
 
     <section class="sec" id="integration-store"><h2>Store: whole chunks from tree pages</h2>
-      <p>The subclass stores right after each checkpoint's insert (<a href="sglang-radix.html#radix-checkpoint">Chapter 10</a>). R after prefill, <code>up_to</code> = 1,100: <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:892</span></p>
+      <p>The subclass stores right after each checkpoint's insert (<a href="sglang-radix.html#radix-checkpoint">Chapter 7</a>). R after prefill, <code>up_to</code> = 1,100: <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:892</span></p>
       <ol class="flow">
         <li><p><b>Range.</b> Cut to pages, then whole chunks: 1,100 → 1,088 → 1,024. <span class="src">:893, :898</span></p></li>
         <li><p><b>Resident.</b> MIN across ranks of the GPU match, floored: 1,024. Same range on all ranks keeps their queues in order. <span class="src">:906, :913</span></p></li>
@@ -135,7 +135,7 @@ python -m sglang.launch_server --model-path MODEL \
     </section>
 
     <section class="sec" id="integration-tp"><h2>Tensor parallelism: MIN across ranks</h2>
-      <p>TP ranks run each forward together, so they must admit R with the same prefix, yet each has its own scheduler and tree (<a href="sglang-radix.html#radix-procs">Chapter 10</a>) that can differ. So each local answer is reduced over the CPU TP group, then PP, and all act on the MIN: a hit or store counts only where every rank has it. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:594</span> <a class="fref" href="#integration-tp-scene">Figure 2</a> shows R's load at TP=2 when one rank cannot allocate.</p>
+      <p>TP ranks run each forward together, so they must admit R with the same prefix, yet each has its own scheduler and tree (<a href="sglang-radix.html#radix-procs">Chapter 7</a>) that can differ. So each local answer is reduced over the CPU TP group, then PP, and all act on the MIN: a hit or store counts only where every rank has it. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:594</span> <a class="fref" href="#integration-tp-scene">Figure 2</a> shows R's load at TP=2 when one rank cannot allocate.</p>
       <figure class="scene narrow" id="integration-tp-scene" aria-label="Two ranks agree on a load" data-pace="3600">
         <div class="stage">
           <svg viewBox="0 0 480 220" role="img" aria-label="Two TP ranks each try to allocate 384 slots. Rank 0 succeeds and rank 1 fails; the MIN is 0, so both free their slots and prefill instead.">
@@ -168,7 +168,7 @@ python -m sglang.launch_server --model-path MODEL \
     </section>
 
     <section class="sec" id="integration-hybrid"><h2>Hybrid models: Mamba and sliding window</h2>
-      <p>The adapter maps each tree component (<a href="sglang-radix.html#radix-hybrid">Chapter 10</a>) to an LMCache engine group; Mamba state is a <code>recurrent_state</code> group whose block is one checkpoint interval. <span class="src">lmcache/integration/sglang/unified_kv_adapter.py:68, :110, :131</span></p>
+      <p>The adapter maps each tree component (<a href="sglang-radix.html#radix-hybrid">Chapter 7</a>) to an LMCache engine group; Mamba state is a <code>recurrent_state</code> group whose block is one checkpoint interval. <span class="src">lmcache/integration/sglang/unified_kv_adapter.py:68, :110, :131</span></p>
       <div class="two">
         <div>
           <h3>Mamba</h3>

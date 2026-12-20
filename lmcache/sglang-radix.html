@@ -22,7 +22,7 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 10</div>
+      <div class="kicker">Chapter 7</div>
       <h1>How SGLang's radix cache works</h1>
       <p class="lede">How SGLang finds a cached prefix, shares it, keeps it alive and evicts it, followed with request R.</p>
       <nav class="onpage" aria-label="On this page"></nav>
@@ -141,7 +141,7 @@
       <p>Only leaves go: removing an inner node would make every longer prefix below it unreachable. So shared prefixes, such as a system prompt, live longest.</p>
       <p>In step 5, Q's branch is the only unlocked leaf and goes first. It also stays older than R's branch: R's match touched it before the split, but R's later checkpoints touch R's branch again. <span class="src">mem_cache/radix_cache.py:750</span></p>
       <div class="callout"><b>Why LMCache locks before it allocates</b>
-        <p>Allocating R's 24 load pages can evict. The LMCache subclass locks its anchor node first so R's 384-token match survives (<a href="sglang-journey.html#journey-load">Chapter 9</a>).</p>
+        <p>Allocating R's 24 load pages can evict. The LMCache subclass locks its anchor node first so R's 384-token match survives (<a href="sglang-journey.html#journey-load">Chapter 6</a>).</p>
       </div>
     </section>
 
@@ -160,12 +160,12 @@
         <tr><td>After a prefill that did not finish</td><td>End of the extend: 1,100</td><td><span class="src">managers/scheduler_components/batch_result_processor.py:583</span></td></tr>
         <tr><td>At finish, in <code>release_kv_cache</code></td><td>All owned KV: 1,150</td><td><span class="src">mem_cache/common.py:484</span></td></tr>
       </table>
-      <p>R finishes with 1,100 + 50 output tokens = 1,150. The tree takes 1,136, split at the prompt end so output can be evicted without the prompt; the last 14 slots are freed and R unlocks. Each call is also an LMCache store point (<a href="sglang-integration.html#integration-store">Chapter 11</a>). <span class="src">mem_cache/radix_cache.py:570</span></p>
+      <p>R finishes with 1,100 + 50 output tokens = 1,150. The tree takes 1,136, split at the prompt end so output can be evicted without the prompt; the last 14 slots are freed and R unlocks. Each call is also an LMCache store point (<a href="sglang-integration.html#integration-store">Chapter 8</a>). <span class="src">mem_cache/radix_cache.py:570</span></p>
     </section>
 
     <section class="sec" id="radix-procs"><h2>One scheduler process per GPU</h2>
       <p>The HTTP server, engine and <code>TokenizerManager</code> run in the main process; the scheduler and <code>DetokenizerManager</code> are subprocesses linked by ZMQ. Each TP rank has one scheduler process with the model worker inside it. <span class="src">entrypoints/engine.py:270 · managers/scheduler.py:1412</span></p>
-      <p>So tree, batch and forward share one thread per rank: tree operations never race. Each rank has its own tree, which is why the LMCache integration takes the MIN across ranks (<a href="sglang-integration.html#integration-tp">Chapter 11</a>).</p>
+      <p>So tree, batch and forward share one thread per rank: tree operations never race. Each rank has its own tree, which is why the LMCache integration takes the MIN across ranks (<a href="sglang-integration.html#integration-tp">Chapter 8</a>).</p>
       <figure class="scene narrow" id="radix-loop" aria-label="One scheduler step and where the LMCache hooks fire" data-pace="3600">
         <div class="stage">
           <svg viewBox="0 0 480 300" role="img" aria-label="Five stages of a scheduler step stacked top to bottom, each with the LMCache work that happens in it.">

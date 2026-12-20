@@ -308,7 +308,7 @@
         <li><p><b>Record.</b> R's forward pass writes c4's 16 blocks; <code>wait_for_save</code> records on the same stream, so the slot reads 7 once the pass is done.</p></li>
         <li><p><b>Send.</b> <code>Store</code> carries 16 block IDs and the 81-byte handle; the worker does not wait for the GPU.</p></li>
         <li><p><b>Wait.</b> The server imports the handle (its buffer mapping is cached) and its copy stream waits for 7.</p></li>
-        <li><p><b>Copy</b> c4's 16 blocks into one 32 MiB L1 object (<a href="copy.html">Chapter 5</a>, <a href="l1.html">Chapter 6</a>).</p></li>
+        <li><p><b>Copy</b> c4's 16 blocks into one 32 MiB L1 object (<a href="copy.html">Chapter 5</a>, <a href="l1.html">Chapter 10</a>).</p></li>
         <li><p><b>Reply.</b> The server records on its copy stream (slot 4 after the copy) and returns that handle; the worker waits on it before c4's blocks are reused.</p></li>
       </ol>
       <p>gRPC carried 16 block IDs and two 81-byte handles. The KV and both semaphore buffers were opened through the driver.</p>

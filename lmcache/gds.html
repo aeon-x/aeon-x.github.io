@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How the GDS L1 keeps KV on NVMe · LMCache explained</title>
+<meta name="description" content="How LMCache's GDS L1 keeps chunks in an NVMe slab file and moves them straight to and from GPU memory with cuFile: the layers, the NVMe DMA engine, slot streams, the pipeline thread, overlapped retrieves, stores and failures, worked through with one request.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="has-sb" data-guide="lmcache">
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk-a" d="M0 0L10 5L0 10z"/></marker>
+</defs></svg>
+<header id="top"></header>
+<div class="shell">
+<aside id="sb" aria-label="Guide pages"></aside>
+<main id="main">
+<div class="ch-hero band"><div class="wrap">
+    <div>
+      <div class="kicker">Chapter 12</div>
+      <h1>How the GDS L1 keeps KV on NVMe</h1>
+      <p class="lede">How an L1 on an NVMe file serves R’s chunks: cuFile reads them straight into GPU memory on four streams while the request handler moves on.</p>
+      <nav class="onpage" aria-label="On this page"></nav>
+    </div>
+    <figure class="scene" id="gds-hero" aria-label="One retrieve from the GDS slab" data-pace="4000">
+      <div class="stage">
+        <svg class="dk" viewBox="0 0 900 400" role="img" aria-label="vLLM sends a retrieve to the handler, which queues it for the pipeline thread; four chunks are read from the NVMe slab into four GPU slots, scattered into vLLM's pages, and a done event is recorded that vLLM waits on">
+          <rect class="bx gpu" data-hi="1,5" x="20" y="20" width="220" height="96" rx="8"/>
+          <text class="b" x="36" y="44">vLLM worker</text><text class="sm" x="36" y="64">RETRIEVE for c1–c4:</text><text class="sm" x="36" y="82">64 block ids and an event</text>
+          <rect class="bx" data-hi="2" x="20" y="146" width="220" height="56" rx="8"/>
+          <text class="b" x="36" y="170">RETRIEVE handler</text><text class="sm" x="36" y="188">queues the run, returns</text>
+          <rect class="bx" data-hi="3-4" x="20" y="232" width="220" height="56" rx="8"/>
+          <text class="b" x="36" y="256">pipeline thread</text><text class="sm" x="36" y="274">one per cache context</text>
+          <rect class="bx" data-hi="5" x="20" y="318" width="220" height="62" rx="8"/>
+          <text class="b" x="36" y="342">done event</text><text class="sm" x="36" y="362">main stream, after scatters</text>
+
+          <rect class="bx l1" data-hi="3" x="300" y="20" width="580" height="96" rx="8"/>
+          <text class="b" x="316" y="42">GDS slab on NVMe</text><text class="sm" x="316" y="60">400 GiB file, cleared at startup</text>
+          <g class="fl1"><rect x="336" y="72" width="72" height="30" rx="4"/><rect x="480" y="72" width="72" height="30" rx="4"/><rect x="624" y="72" width="72" height="30" rx="4"/><rect x="768" y="72" width="72" height="30" rx="4"/></g>
+          <g class="mono" text-anchor="middle"><text class="w" x="372" y="92">c1</text><text class="w" x="516" y="92">c2</text><text class="w" x="660" y="92">c3</text><text class="w" x="804" y="92">c4</text></g>
+
+          <rect class="bx gpu" data-hi="3-4" x="308" y="170" width="128" height="64" rx="7"/><text class="b" x="320" y="194">slot 0</text><text class="sm" x="320" y="214">stream 0</text>
+          <rect class="bx gpu" data-hi="3-4" x="452" y="170" width="128" height="64" rx="7"/><text class="b" x="464" y="194">slot 1</text><text class="sm" x="464" y="214">stream 1</text>
+          <rect class="bx gpu" data-hi="3-4" x="596" y="170" width="128" height="64" rx="7"/><text class="b" x="608" y="194">slot 2</text><text class="sm" x="608" y="214">stream 2</text>
+          <rect class="bx gpu" data-hi="3-4" x="740" y="170" width="128" height="64" rx="7"/><text class="b" x="752" y="194">slot 3</text><text class="sm" x="752" y="214">stream 3</text>
+          <g class="fl1" data-show="3-4"><rect x="392" y="184" width="32" height="36" rx="3"/><rect x="536" y="184" width="32" height="36" rx="3"/><rect x="680" y="184" width="32" height="36" rx="3"/><rect x="824" y="184" width="32" height="36" rx="3"/></g>
+
+          <rect class="bx gpu" data-hi="4" x="300" y="300" width="580" height="80" rx="8"/>
+          <text class="b" x="316" y="322">vLLM KV pages</text><text class="sm" x="436" y="322">16 pages per chunk, 64 in all</text>
+          <g class="ln soft"><rect x="326" y="340" width="20" height="20" rx="3"/><rect x="350" y="340" width="20" height="20" rx="3"/><rect x="374" y="340" width="20" height="20" rx="3"/><rect x="398" y="340" width="20" height="20" rx="3"/><rect x="470" y="340" width="20" height="20" rx="3"/><rect x="494" y="340" width="20" height="20" rx="3"/><rect x="518" y="340" width="20" height="20" rx="3"/><rect x="542" y="340" width="20" height="20" rx="3"/><rect x="614" y="340" width="20" height="20" rx="3"/><rect x="638" y="340" width="20" height="20" rx="3"/><rect x="662" y="340" width="20" height="20" rx="3"/><rect x="686" y="340" width="20" height="20" rx="3"/><rect x="758" y="340" width="20" height="20" rx="3"/><rect x="782" y="340" width="20" height="20" rx="3"/><rect x="806" y="340" width="20" height="20" rx="3"/><rect x="830" y="340" width="20" height="20" rx="3"/></g>
+          <g class="fgpu" data-show="4-"><rect x="326" y="340" width="20" height="20" rx="3"/><rect x="350" y="340" width="20" height="20" rx="3"/><rect x="374" y="340" width="20" height="20" rx="3"/><rect x="398" y="340" width="20" height="20" rx="3"/><rect x="470" y="340" width="20" height="20" rx="3"/><rect x="494" y="340" width="20" height="20" rx="3"/><rect x="518" y="340" width="20" height="20" rx="3"/><rect x="542" y="340" width="20" height="20" rx="3"/><rect x="614" y="340" width="20" height="20" rx="3"/><rect x="638" y="340" width="20" height="20" rx="3"/><rect x="662" y="340" width="20" height="20" rx="3"/><rect x="686" y="340" width="20" height="20" rx="3"/><rect x="758" y="340" width="20" height="20" rx="3"/><rect x="782" y="340" width="20" height="20" rx="3"/><rect x="806" y="340" width="20" height="20" rx="3"/><rect x="830" y="340" width="20" height="20" rx="3"/></g>
+
+          <path id="gh-req" class="ln" data-hi="1" d="M130 116V146" marker-end="url(#ar)"/>
+          <path id="gh-job" class="ln" data-hi="2" d="M130 202V232" marker-end="url(#ar)"/>
+          <path id="gh-drive" class="ln dash" data-hi="3" d="M240 260H272V202H308" marker-end="url(#ar)"/>
+          <path id="gh-r0" class="ln" data-hi="3" d="M372 102V170" marker-end="url(#ar)"/>
+          <path id="gh-r1" class="ln" data-hi="3" d="M516 102V170" marker-end="url(#ar)"/>
+          <path id="gh-r2" class="ln" data-hi="3" d="M660 102V170" marker-end="url(#ar)"/>
+          <path id="gh-r3" class="ln" data-hi="3" d="M804 102V170" marker-end="url(#ar)"/>
+          <path id="gh-s0" class="ln" data-hi="4" d="M372 234V300" marker-end="url(#ar)"/>
+          <path id="gh-s1" class="ln" data-hi="4" d="M516 234V300" marker-end="url(#ar)"/>
+          <path id="gh-s2" class="ln" data-hi="4" d="M660 234V300" marker-end="url(#ar)"/>
+          <path id="gh-s3" class="ln" data-hi="4" d="M804 234V300" marker-end="url(#ar)"/>
+          <path id="gh-done" class="ln" data-hi="5" d="M300 349H240" marker-end="url(#ar)"/>
+          <path id="gh-wait" class="ln dash" data-hi="5" d="M20 349H10V68H20" marker-end="url(#ar)"/>
+          <text class="sm" x="380" y="140" data-show="3">cuFile read</text><text class="sm" x="380" y="156" data-show="3">2 × 16 MiB</text>
+          <text class="sm" x="380" y="272" data-show="4">scatter kernel</text>
+
+          <circle class="tok" r="8" data-path="gh-req" data-step="1"/>
+          <circle class="tok" r="8" data-path="gh-job" data-step="2"/>
+          <circle class="tok" r="7" data-path="gh-drive" data-step="3" data-dur="900"/>
+          <circle class="tok l1" r="8" data-path="gh-r0" data-step="3" data-delay="300"/>
+          <circle class="tok l1" r="8" data-path="gh-r1" data-step="3" data-delay="450"/>
+          <circle class="tok l1" r="8" data-path="gh-r2" data-step="3" data-delay="600"/>
+          <circle class="tok l1" r="8" data-path="gh-r3" data-step="3" data-delay="750"/>
+          <circle class="tok l1" r="8" data-path="gh-s0" data-step="4"/>
+          <circle class="tok l1" r="8" data-path="gh-s1" data-step="4" data-delay="200"/>
+          <circle class="tok l1" r="8" data-path="gh-s2" data-step="4" data-delay="400"/>
+          <circle class="tok l1" r="8" data-path="gh-s3" data-step="4" data-delay="600"/>
+          <circle class="tok" r="8" data-path="gh-done" data-step="5" data-dur="700"/>
+          <circle class="tok" r="8" data-path="gh-wait" data-step="5" data-delay="700"/>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 540" role="img" aria-label="vLLM sends a retrieve to the handler, which queues it for the pipeline thread; four chunks are read from the NVMe slab into four GPU slots, scattered into vLLM's pages, and a done event is recorded that vLLM waits on">
+          <rect class="bx gpu" data-hi="1,5" x="10" y="10" width="340" height="56" rx="8"/>
+          <text class="b" x="22" y="32">vLLM worker</text><text class="sm" x="22" y="52">RETRIEVE c1–c4: 64 block ids, event</text>
+          <rect class="bx" data-hi="2" x="10" y="86" width="150" height="56" rx="8"/>
+          <text class="b" x="22" y="108">RETRIEVE handler</text><text class="sm" x="22" y="128">queues, returns</text>
+          <rect class="bx" data-hi="3-4" x="200" y="86" width="150" height="56" rx="8"/>
+          <text class="b" x="212" y="108">pipeline thread</text><text class="sm" x="212" y="128">one per context</text>
+
+          <rect class="bx l1" data-hi="3" x="10" y="166" width="340" height="80" rx="8"/>
+          <text class="b" x="22" y="188">GDS slab on NVMe</text><text class="sm" x="176" y="188">400 GiB, cleared at start</text>
+          <g class="fl1"><rect x="24" y="202" width="56" height="28" rx="4"/><rect x="108" y="202" width="56" height="28" rx="4"/><rect x="192" y="202" width="56" height="28" rx="4"/><rect x="276" y="202" width="56" height="28" rx="4"/></g>
+          <g class="mono" text-anchor="middle"><text class="w" x="52" y="221">c1</text><text class="w" x="136" y="221">c2</text><text class="w" x="220" y="221">c3</text><text class="w" x="304" y="221">c4</text></g>
+
+          <rect class="bx gpu" data-hi="3-4" x="14" y="286" width="76" height="56" rx="7"/><text class="b" x="24" y="308">slot 0</text><text class="sm" x="24" y="328">stream 0</text>
+          <rect class="bx gpu" data-hi="3-4" x="98" y="286" width="76" height="56" rx="7"/><text class="b" x="108" y="308">slot 1</text><text class="sm" x="108" y="328">stream 1</text>
+          <rect class="bx gpu" data-hi="3-4" x="182" y="286" width="76" height="56" rx="7"/><text class="b" x="192" y="308">slot 2</text><text class="sm" x="192" y="328">stream 2</text>
+          <rect class="bx gpu" data-hi="3-4" x="266" y="286" width="76" height="56" rx="7"/><text class="b" x="276" y="308">slot 3</text><text class="sm" x="276" y="328">stream 3</text>
+
+          <rect class="bx gpu" data-hi="4" x="10" y="378" width="340" height="80" rx="8"/>
+          <g class="ln soft"><rect x="18" y="392" width="14" height="18" rx="2"/><rect x="36" y="392" width="14" height="18" rx="2"/><rect x="54" y="392" width="14" height="18" rx="2"/><rect x="72" y="392" width="14" height="18" rx="2"/><rect x="102" y="392" width="14" height="18" rx="2"/><rect x="120" y="392" width="14" height="18" rx="2"/><rect x="138" y="392" width="14" height="18" rx="2"/><rect x="156" y="392" width="14" height="18" rx="2"/><rect x="186" y="392" width="14" height="18" rx="2"/><rect x="204" y="392" width="14" height="18" rx="2"/><rect x="222" y="392" width="14" height="18" rx="2"/><rect x="240" y="392" width="14" height="18" rx="2"/><rect x="270" y="392" width="14" height="18" rx="2"/><rect x="288" y="392" width="14" height="18" rx="2"/><rect x="306" y="392" width="14" height="18" rx="2"/><rect x="324" y="392" width="14" height="18" rx="2"/></g>
+          <g class="fgpu" data-show="4-"><rect x="18" y="392" width="14" height="18" rx="2"/><rect x="36" y="392" width="14" height="18" rx="2"/><rect x="54" y="392" width="14" height="18" rx="2"/><rect x="72" y="392" width="14" height="18" rx="2"/><rect x="102" y="392" width="14" height="18" rx="2"/><rect x="120" y="392" width="14" height="18" rx="2"/><rect x="138" y="392" width="14" height="18" rx="2"/><rect x="156" y="392" width="14" height="18" rx="2"/><rect x="186" y="392" width="14" height="18" rx="2"/><rect x="204" y="392" width="14" height="18" rx="2"/><rect x="222" y="392" width="14" height="18" rx="2"/><rect x="240" y="392" width="14" height="18" rx="2"/><rect x="270" y="392" width="14" height="18" rx="2"/><rect x="288" y="392" width="14" height="18" rx="2"/><rect x="306" y="392" width="14" height="18" rx="2"/><rect x="324" y="392" width="14" height="18" rx="2"/></g>
+          <text class="b" x="22" y="440">vLLM KV pages</text><text class="sm" x="146" y="440">16 per chunk, 64 in all</text>
+
+          <rect class="bx" data-hi="5" x="10" y="478" width="340" height="50" rx="8"/>
+          <text class="b" x="22" y="500">done event</text><text class="sm" x="22" y="518">main stream, after the scatters</text>
+
+          <path id="gh-req-m" class="ln" data-hi="1" d="M85 66V86" marker-end="url(#ar)"/>
+          <path id="gh-job-m" class="ln" data-hi="2" d="M160 114H200" marker-end="url(#ar)"/>
+          <path id="gh-r0-m" class="ln" data-hi="3" d="M52 230V286" marker-end="url(#ar)"/>
+          <path id="gh-r1-m" class="ln" data-hi="3" d="M136 230V286" marker-end="url(#ar)"/>
+          <path id="gh-r2-m" class="ln" data-hi="3" d="M220 230V286" marker-end="url(#ar)"/>
+          <path id="gh-r3-m" class="ln" data-hi="3" d="M304 230V286" marker-end="url(#ar)"/>
+          <path id="gh-s0-m" class="ln" data-hi="4" d="M52 342V378" marker-end="url(#ar)"/>
+          <path id="gh-s1-m" class="ln" data-hi="4" d="M136 342V378" marker-end="url(#ar)"/>
+          <path id="gh-s2-m" class="ln" data-hi="4" d="M220 342V378" marker-end="url(#ar)"/>
+          <path id="gh-s3-m" class="ln" data-hi="4" d="M304 342V378" marker-end="url(#ar)"/>
+          <path id="gh-done-m" class="ln" data-hi="5" d="M180 458V478" marker-end="url(#ar)"/>
+          <path id="gh-wait-m" class="ln dash" data-hi="5" d="M350 503H356V38H350" marker-end="url(#ar)"/>
+          <text class="sm" x="60" y="262" data-show="3">2 × 16 MiB</text>
+          <text class="sm" x="60" y="364" data-show="4">scatter</text>
+
+          <circle class="tok" r="7" data-path="gh-req-m" data-step="1"/>
+          <circle class="tok" r="7" data-path="gh-job-m" data-step="2"/>
+          <circle class="tok l1" r="7" data-path="gh-r0-m" data-step="3"/>
+          <circle class="tok l1" r="7" data-path="gh-r1-m" data-step="3" data-delay="150"/>
+          <circle class="tok l1" r="7" data-path="gh-r2-m" data-step="3" data-delay="300"/>
+          <circle class="tok l1" r="7" data-path="gh-r3-m" data-step="3" data-delay="450"/>
+          <circle class="tok l1" r="7" data-path="gh-s0-m" data-step="4"/>
+          <circle class="tok l1" r="7" data-path="gh-s1-m" data-step="4" data-delay="200"/>
+          <circle class="tok l1" r="7" data-path="gh-s2-m" data-step="4" data-delay="400"/>
+          <circle class="tok l1" r="7" data-path="gh-s3-m" data-step="4" data-delay="600"/>
+          <circle class="tok" r="7" data-path="gh-done-m" data-step="5" data-dur="700"/>
+          <circle class="tok" r="7" data-path="gh-wait-m" data-step="5" data-delay="700"/>
+        </svg>
+      </div>
+      <ol class="caps">
+        <li>vLLM sends RETRIEVE for c1 to c4: 64 block ids and an event its forward pass records (<a href="ipc.html#ipc-legs">Chapter 4</a>).</li>
+        <li>The handler queues the four chunks for the pipeline thread and returns a pending reply, so the client’s next request can start (<a href="#gds-load">Loading c1 to c4</a>).</li>
+        <li>The pipeline thread puts one chunk on each slot stream; cuFile reads each 32 MiB chunk from the slab into its GPU slot, no host memory in between.</li>
+        <li>The thread checks each read’s byte count, then queues a kernel that scatters the slot into vLLM’s 16 pages for that chunk (<a href="copy.html#copy-engines">Chapter 5</a>).</li>
+        <li>Behind the four scatters, the server records the done event, releases the read locks and replies. vLLM waits on the event before attention.</li>
+      </ol>
+      <figcaption>R’s retrieve from a GDS L1 with <code>io_concurrency</code> 4.</figcaption>
+    </figure>
+  </div></div>
+
+  <div class="band"><div class="wrap">
+
+    <section class="sec" id="gds-why"><h2>Why an NVMe L1</h2>
+      <p>DRAM L1 holds what host RAM allows (<a href="l1.html">Chapter 10</a>); an NVMe drive holds terabytes. A GDS L1 keeps chunks in one preallocated file and moves them with GPUDirect Storage: NVIDIA’s cuFile (<code>libcufile.so</code>) DMAs between the drive and GPU memory, with no copy through host memory. <span class="src">distributed/l1_manager/gds.py:23 · gpu_connector/gds_backends/cufile.py:2, :84</span></p>
+      <p>It is a cache, not a store: the file <code>lmcache_gds_slab.bin</code> is truncated and preallocated at startup, so nothing survives a restart. <span class="src">gpu_connector/gds_context.py:10 · gpu_connector/gds_backends/_file.py:13, :41-45</span></p>
+      <p><b>Example.</b> R is the 1,400-token prompt of <a href="journey.html#journey-scenario">Chapter 1</a>: c0 to c4 of 256 tokens, 32 MiB each, then a 120-token tail. This server’s only L1 is a 400 GiB GDS slab, room for 400 GiB ÷ 32 MiB = 12,800 chunks. c0 is in vLLM’s prefix cache, c1 to c4 are in the slab, and the tail is computed (no tail L1, <a href="l1.html#l1-place">Chapter 10</a>).</p>
+<pre><code>lmcache server --chunk-size 256 --eviction-policy LRU \
+  --l1-manager '{"type":"GDS","tag":"gds","size_gb":400,
+                 "path":"/mnt/nvme/lmcache","io_concurrency":4}'</code></pre>
+      <table>
+        <tr><th>Field</th><th>Here</th><th>Meaning</th></tr>
+        <tr><td><code>path</code></td><td><code>/mnt/nvme/lmcache</code></td><td>Directory of the slab file. <span class="src">distributed/config.py:56, :742</span></td></tr>
+        <tr><td><code>size_gb</code></td><td>400</td><td>Slab size, rounded up to 4 KiB. <span class="src">gpu_connector/gds_context.py:214</span></td></tr>
+        <tr><td><code>io_concurrency</code></td><td>4</td><td>Chunks a GPU worker overlaps, 0 to 4; default 0 keeps them in order. <span class="src">distributed/config.py:465-472</span></td></tr>
+        <tr><td><code>direct_io</code></td><td>true (default)</td><td>Opens the file <code>O_DIRECT</code>; overlap needs it. <span class="src">distributed/config.py:449 · gpu_connector/gds_context.py:232</span></td></tr>
+        <tr><td><code>backend</code></td><td><code>auto</code> (default)</td><td>cuFile on CUDA; hipFile, muFile, NDS and others elsewhere. <span class="src">distributed/config.py:453</span></td></tr>
+      </table>
+      <p>Make GDS the only L1 or the first: the default write policy sends every full chunk to the first L1, so a GDS L1 after DRAM is never written. <span class="src">distributed/storage_controllers/write_policy.py:104, :125</span> One GDS slab per process; the legacy flags (<code>--l1-size-gb</code>, <code>--gds-l1-path</code>, <code>--gds-l1-io-concurrency</code>) can’t be mixed with <code>--l1-manager</code>. <span class="src">distributed/config.py:923-924, :1381-1388</span></p>
+      <p>The path is the same with SGLang: its connector builds its transfer context with the same factory as vLLM’s and sends the same RETRIEVE and STORE (<a href="sglang-integration.html#integration-load">Chapter 8</a>), and nothing in the server’s NVMe path reads the engine type. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:656-663 · client/worker_transfer.py:1730</span></p>
+      <p class="meta">Checked against LMCache <code>dev</code> at <code>c44fcd0</code>, 20 December 2026; it includes PR #7304 (squash commit <code>21946b9</code>), which moved overlapped NVMe retrieves off the request handler. Read from code, not run. Paths are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code> or <code>docs/</code>; <code>modules/</code>, <code>object_group_transfer/</code>, <code>deferred.py</code> and <code>affinity_pool.py</code> are under <code>multiprocess/</code>.</p>
+    </section>
+
+    <section class="sec" id="gds-layers"><h2>From reserve_write to a file offset</h2>
+      <p>A store reserves space through the same calls as for DRAM; only the bottom layers differ (<a class="fref" href="#gds-layers-fig">Figure 2</a>). What L1 hands out is not memory but a range of the file.</p>
+      <figure class="fig narrow" id="gds-layers-fig">
+        <svg viewBox="0 0 480 456" role="img" aria-label="Six layers from top to bottom: StorageManager.reserve_write, GdsL1Manager, GDSL1MemoryManager with an AddressManager over slab offsets, GDSMemoryObject holding an offset and a size, GDSContext, and the slab file on NVMe reached through cuFile">
+          <rect class="bx" x="16" y="16" width="448" height="52" rx="8"/><text class="b" x="30" y="38">StorageManager.reserve_write</text><text class="sm" x="30" y="56">write policy picks the L1: here the slab</text>
+          <rect class="bx l1" x="16" y="90" width="448" height="52" rx="8"/><text class="b" x="30" y="112">GdsL1Manager</text><text class="sm" x="30" y="130">BaseL1Manager.reserve_write; tags (GDS, LOCAL)</text>
+          <rect class="bx l1" x="16" y="164" width="448" height="52" rx="8"/><text class="b" x="30" y="186">GDSL1MemoryManager.allocate</text><text class="sm" x="30" y="204">AddressManager over file offsets, 4 KiB aligned</text>
+          <rect class="bx" x="16" y="238" width="448" height="52" rx="8"/><text class="b" x="30" y="260">GDSMemoryObject</text><text class="sm" x="30" y="278">only an offset and a size; no tensor, no bytes</text>
+          <rect class="bx" x="16" y="312" width="448" height="52" rx="8"/><text class="b" x="30" y="334">GDSContext</text><text class="sm" x="30" y="352">one per process: file handle, registered buffers, streams</text>
+          <rect class="bx l1" x="16" y="386" width="448" height="52" rx="8"/><text class="b" x="30" y="408">lmcache_gds_slab.bin on NVMe</text><text class="sm" x="30" y="426">read and written by cuFile, O_DIRECT</text>
+          <g class="ln"><path d="M240 68V90" marker-end="url(#ar)"/><path d="M240 142V164" marker-end="url(#ar)"/><path d="M240 216V238" marker-end="url(#ar)"/><path d="M240 290V312" marker-end="url(#ar)"/><path d="M240 364V386" marker-end="url(#ar)"/></g>
+        </svg>
+        <figcaption>The layers under a store’s reservation; the bottom three are GDS only.</figcaption>
+      </figure>
+      <table>
+        <tr><th>Layer</th><th>What it does here</th><th>Source</th></tr>
+        <tr><td><code>StorageManager.reserve_write</code></td><td>Asks the write policy which L1 takes each key (<a href="l1.html#l1-place">Chapter 10</a>).</td><td><span class="src">distributed/storage_manager.py:283</span></td></tr>
+        <tr><td><code>BaseL1Manager.reserve_write</code></td><td>The two-phase write, as for DRAM (<a href="l1.html#l1-life">Chapter 10</a>); allocates through its memory manager.</td><td><span class="src">distributed/l1_manager/base.py:487, :568</span></td></tr>
+        <tr><td><code>GdsL1Manager</code></td><td>Opens the slab and reports tags <code>(GDS, LOCAL)</code>.</td><td><span class="src">distributed/l1_manager/gds.py:23, :50, :66</span></td></tr>
+        <tr><td><code>GDSL1MemoryManager</code></td><td>An <code>AddressManager</code> over the file’s byte offsets; no host buffer for L2 adapters to register.</td><td><span class="src">distributed/memory_manager/gds_l1_memory_manager.py:27, :55, :120-127</span></td></tr>
+        <tr><td><code>GDSMemoryObject</code></td><td><code>slab_offset</code> and size; the bytes stay in the file.</td><td><span class="src">memory_management.py:703, :717</span></td></tr>
+        <tr><td><code>GDSContext</code></td><td>Opens the file, registers GPU buffers and streams with cuFile, submits reads and writes in pieces of at most 16 MiB.</td><td><span class="src">gpu_connector/gds_context.py:167, :36-39</span></td></tr>
+      </table>
+      <p>Offsets and sizes are multiples of 4 KiB, the alignment cuFile and <code>O_DIRECT</code> need. A 32 MiB chunk is already a multiple, so it needs no padding. <span class="src">gpu_connector/gds_context.py:35 · distributed/config.py:744-745</span></p>
+    </section>
+
+    <section class="sec" id="gds-engine"><h2>Which engine moves a chunk</h2>
+      <p>The server picks a transfer <b>engine</b> per chunk from its L1’s memory tags, not from the object’s class. <code>select_engine</code> reads the object’s owner and looks its tags up in <code>ENGINE_BY_MEMORY_TAGS</code>. <span class="src">object_group_transfer/engines.py:63, :86</span></p>
+      <table>
+        <tr><th>L1 memory tags</th><th>Engine</th><th>How bytes reach GPU memory</th></tr>
+        <tr><td><code>(DRAM, LOCAL)</code>, <code>(CXL, LOCAL)</code>, <code>(CXL, SHADOW)</code></td><td><code>GPU_DMA</code></td><td>Host-to-GPU copy (<a href="copy.html#copy-engines">Chapter 5</a>)</td></tr>
+        <tr><td><code>(GDS, LOCAL)</code></td><td><code>NVME_DMA</code></td><td>File read into a GPU slot</td></tr>
+        <tr><td><code>(DRAM, SHADOW)</code></td><td><code>NIC_DMA</code></td><td>Read from a peer server</td></tr>
+      </table>
+      <p>An engine (<code>DMAEngine</code>) only moves bytes between objects and staging regions: one method, <code>stage</code>. Its <b>DMA context</b> (<code>DMAContext</code>) owns everything stateful for one GPU worker: slots, streams, threads, and how a run of chunks is moved and reported. <span class="src">object_group_transfer/base_dma.py:15, :22 · object_group_transfer/dma_context.py:53</span></p>
+      <table>
+        <tr><th></th><th>Cache context</th><th>DMA context</th></tr>
+        <tr><td>Is</td><td>The server’s view of one vLLM worker’s KV: tensors, main stream, 4 staging slots (<a href="copy.html#copy-engines">Chapter 5</a>).</td><td>One engine’s side of a cache context: <code>GpuDmaContext</code>, <code>NvmeDmaContext</code>, <code>NicDmaContext</code>.</td></tr>
+        <tr><td>How many</td><td>One per registered GPU worker. <span class="src">modules/lmcache_driven_transfer.py:739</span></td><td>GPU DMA plus one per engine the configured L1s select: here GPU and NVMe. <span class="src">object_group_transfer/engines.py:149, :167-182</span></td></tr>
+        <tr><td>Built</td><td>At <code>register_kv_cache</code></td><td>Right after, by <code>build_dma_contexts</code>. <span class="src">modules/lmcache_driven_transfer.py:887</span></td></tr>
+        <tr><td>Methods</td><td>Layouts, slots, <code>create_dma_stream</code>, <code>allocate_dma_staging</code></td><td><code>maybe_execute_bulky_transfer</code>, <code>run_step</code>, <code>flush</code>, <code>settle</code>, <code>requests_may_overlap</code>, <code>close</code>. <span class="src">object_group_transfer/dma_context.py:82-146</span></td></tr>
+      </table>
+      <p>A group’s chunks are split into runs of one engine. Each run is first offered whole to its context (<code>maybe_execute_bulky_transfer</code>); if that declines, it is staged batch by batch through <code>run_step</code>. <span class="src">object_group_transfer/dispatch.py:63, :75, :77</span> R’s c1 to c4 are one NVMe run.</p>
+    </section>
+
+    <section class="sec" id="gds-slots"><h2>Slots and slot streams</h2>
+      <p>cuFile reads into registered GPU buffers only, and in parallel only on separate streams. So each <code>NvmeDmaContext</code> has its own slots and streams (<a class="fref" href="#gds-slots-fig">Figure 3</a>). <span class="src">object_group_transfer/nvme_dma.py:547</span></p>
+      <ol class="flow">
+        <li><p><b>Slots.</b> It asks the cache context for <code>max_batch_size</code> slots, 4 on CUDA, each object group starting on a 64 KiB boundary, and registers each slot with cuFile as its own buffer: another 4 × 32 MiB = 128 MiB of GPU memory per worker. <span class="src">object_group_transfer/nvme_dma.py:59, :574-576, :753 · platform/base/cache_context.py:217 · platform/devices/cuda/cache_context.py:476</span></p></li>
+        <li><p><b>Slot streams.</b> It opens min(slots, <code>io_concurrency</code>) = min(4, 4) = 4 streams. On CUDA each is a new stream that only this context uses, registered with <code>cuFileStreamRegister</code> flags <code>0xF</code>: offsets and sizes are page aligned. <span class="src">object_group_transfer/nvme_dma.py:578-582, :771-796 · platform/devices/cuda/cache_context.py:345, :676 · gpu_connector/gds_backends/cufile.py:67-69, :181-183</span></p></li>
+        <li><p><b>Pipeline thread.</b> One thread per context queues work on the slot streams and drains them; it starts with the first transfer. <span class="src">object_group_transfer/nvme_dma.py:163, :217, :258-260</span></p></li>
+      </ol>
+      <figure class="fig" id="gds-slots-fig"><div class="stage">
+        <svg class="dk" viewBox="0 0 900 260" role="img" aria-label="One GPU cache context with its main stream and four NVMe slots, each with its own slot stream; a host pipeline thread drives them; one 32 MiB chunk is moved as two 16 MiB cuFile submissions">
+          <rect class="bx gpu" x="16" y="16" width="600" height="228" rx="10"/>
+          <text class="b" x="32" y="40">GPU · one cache context (one vLLM worker)</text>
+          <rect class="bx" x="32" y="54" width="568" height="38" rx="6"/><text x="44" y="78">main stream: vLLM’s event, block ids, done event</text>
+          <rect class="bx gpu" x="32" y="108" width="132" height="78" rx="7"/><text class="b" x="44" y="130">slot 0</text><text class="sm" x="44" y="150">32 MiB, registered</text><text class="sm" x="44" y="170">stream 0 · 0xF</text>
+          <rect class="bx gpu" x="176" y="108" width="132" height="78" rx="7"/><text class="b" x="188" y="130">slot 1</text><text class="sm" x="188" y="150">32 MiB, registered</text><text class="sm" x="188" y="170">stream 1 · 0xF</text>
+          <rect class="bx gpu" x="320" y="108" width="132" height="78" rx="7"/><text class="b" x="332" y="130">slot 2</text><text class="sm" x="332" y="150">32 MiB, registered</text><text class="sm" x="332" y="170">stream 2 · 0xF</text>
+          <rect class="bx gpu" x="464" y="108" width="132" height="78" rx="7"/><text class="b" x="476" y="130">slot 3</text><text class="sm" x="476" y="150">32 MiB, registered</text><text class="sm" x="476" y="170">stream 3 · 0xF</text>
+          <text class="sm" x="32" y="214">NvmeDmaContext’s own slots, beside the cache context’s 4 unregistered ones.</text>
+          <text class="sm" x="32" y="232">Each slot stream has one owner: this context.</text>
+          <rect class="bx" x="640" y="16" width="244" height="104" rx="8"/>
+          <text class="b" x="656" y="40">Host</text><text x="656" y="64">pipeline thread</text><text class="sm" x="656" y="84">queues on and drains</text><text class="sm" x="656" y="102">the 4 slot streams</text>
+          <text class="b" x="656" y="150">One 32 MiB chunk</text>
+          <rect class="fl1" x="656" y="162" width="110" height="26" rx="4"/><rect class="fl1" x="770" y="162" width="110" height="26" rx="4"/>
+          <g class="mono" text-anchor="middle"><text class="w" x="711" y="180">16 MiB</text><text class="w" x="825" y="180">16 MiB</text></g>
+          <text class="sm" x="656" y="212">2 cuFile submissions:</text><text class="sm" x="656" y="230">one per 16 MiB region</text>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 500" role="img" aria-label="One GPU cache context with its main stream and four NVMe slots, each with its own slot stream; a host pipeline thread drives them; one 32 MiB chunk is moved as two 16 MiB cuFile submissions">
+          <rect class="bx gpu" x="10" y="10" width="340" height="290" rx="10"/>
+          <text class="b" x="22" y="32">GPU · one cache context</text>
+          <rect class="bx" x="22" y="44" width="316" height="34" rx="6"/><text class="sm" x="32" y="66">main stream: vLLM’s event, ids, done event</text>
+          <rect class="bx gpu" x="22" y="90" width="152" height="74" rx="7"/><text class="b" x="32" y="112">slot 0</text><text class="sm" x="32" y="132">32 MiB, registered</text><text class="sm" x="32" y="150">stream 0 · 0xF</text>
+          <rect class="bx gpu" x="186" y="90" width="152" height="74" rx="7"/><text class="b" x="196" y="112">slot 1</text><text class="sm" x="196" y="132">32 MiB, registered</text><text class="sm" x="196" y="150">stream 1 · 0xF</text>
+          <rect class="bx gpu" x="22" y="174" width="152" height="74" rx="7"/><text class="b" x="32" y="196">slot 2</text><text class="sm" x="32" y="216">32 MiB, registered</text><text class="sm" x="32" y="234">stream 2 · 0xF</text>
+          <rect class="bx gpu" x="186" y="174" width="152" height="74" rx="7"/><text class="b" x="196" y="196">slot 3</text><text class="sm" x="196" y="216">32 MiB, registered</text><text class="sm" x="196" y="234">stream 3 · 0xF</text>
+          <text class="sm" x="22" y="270">NvmeDmaContext’s own slots; each</text><text class="sm" x="22" y="286">slot stream has one owner.</text>
+          <rect class="bx" x="10" y="314" width="340" height="66" rx="8"/>
+          <text class="b" x="22" y="338">Host · pipeline thread</text><text class="sm" x="22" y="360">queues on and drains the 4 slot streams</text>
+          <text class="b" x="10" y="410">One 32 MiB chunk</text>
+          <rect class="fl1" x="10" y="422" width="168" height="26" rx="4"/><rect class="fl1" x="182" y="422" width="168" height="26" rx="4"/>
+          <g class="mono" text-anchor="middle"><text class="w" x="94" y="440">16 MiB</text><text class="w" x="266" y="440">16 MiB</text></g>
+          <text class="sm" x="10" y="472">2 cuFile submissions, one per 16 MiB</text><text class="sm" x="10" y="490">registered region</text>
+        </svg></div>
+        <figcaption>What one GPU worker gets with <code>io_concurrency</code> 4. <span class="src">gpu_connector/gds_context.py:39, :290-292, :428-435</span></figcaption>
+      </figure>
+      <p>Overlap needs aligned streams and direct IO. Only the cuFile backend has aligned streams; any other backend, or <code>direct_io</code> false, logs a warning and stays in order. <span class="src">gpu_connector/gds_context.py:232-239 · gpu_connector/gds_backends/base.py:86 · gpu_connector/gds_backends/cufile.py:177</span></p>
+    </section>
+
+    <section class="sec" id="gds-load"><h2>Loading c1 to c4</h2>
+      <p>The retrieve has to wait for disk reads, but the handler should not. So the handler only queues; the pipeline thread does the reads and reports back (<a class="fref" href="#gds-tl">Figure 4</a>).</p>
+      <ol class="flow">
+        <li><p><b>Handler.</b> <code>retrieve()</code> makes the cache context’s main stream wait on vLLM’s event, then opens <code>retrieve_dma_contexts()</code> and sends c1 to c4 to <code>NvmeDmaContext.maybe_execute_bulky_transfer</code>. <span class="src">modules/lmcache_driven_transfer.py:1427, :1547, :1581, :1653 · object_group_transfer/nvme_dma.py:596</span></p></li>
+        <li><p><b>Submit.</b> <code>_submit</code> clones the run’s block ids on the main stream, records a <b>ready</b> event behind the clones, queues one job and returns. <span class="src">object_group_transfer/nvme_dma.py:724, :741, :744, :746-748</span></p></li>
+        <li><p><b>Queue.</b> <code>_queue_chunks</code> gives the chunks the slot streams round robin. Each stream waits on the ready event, not on the whole main stream, then cuFile reads the chunk into its slot. <span class="src">object_group_transfer/nvme_dma.py:433, :441-442, :447, :456 · gpu_connector/gds_context.py:388</span></p></li>
+        <li><p><b>Retire.</b> <code>_retire_oldest</code> waits for the oldest slot stream and checks each submission’s bytes (<code>GdsIOError</code> if short), queues the scatter kernel on that stream and records a <b>scattered</b> event. The host does not wait for the scatter; the slot’s next read queues behind it. <span class="src">object_group_transfer/nvme_dma.py:462, :469-476 · gpu_connector/gds_context.py:437, :449-450</span></p></li>
+        <li><p><b>Flush.</b> When none of R’s chunks is left in the slots, <code>_answer_flushed</code> makes the main stream wait on each slot stream’s last scattered event and reports OK. <span class="src">object_group_transfer/nvme_dma.py:339-350, :682</span></p></li>
+        <li><p><b>Complete.</b> <code>_RetrieveCompletion.finish</code> records the done event on the main stream, releases R’s read locks in a stream callback behind it, and replies. <span class="src">modules/lmcache_driven_transfer.py:202, :232, :264, :277-281</span></p></li>
+      </ol>
+      <figure class="scene" id="gds-tl" aria-label="Streams and the pipeline thread during R's retrieve" data-pace="4000">
+        <div class="stage">
+          <svg class="dk" viewBox="0 0 900 304" role="img" aria-label="A timeline with lanes for the main stream, four slot streams and the pipeline thread: the main stream waits on vLLM and records ready, four reads run in parallel, the thread checks each and queues its scatter, the main stream waits on the scatters and records the done event">
+            <g class="sm"><text x="16" y="44">main stream</text><text x="16" y="100">slot stream 0</text><text x="16" y="140">slot stream 1</text><text x="16" y="180">slot stream 2</text><text x="16" y="220">slot stream 3</text><text x="16" y="272">pipeline thread</text></g>
+            <rect class="fmute" data-hi="1" x="150" y="28" width="78" height="24" rx="4"/><text class="sm" x="156" y="44">wait vLLM</text>
+            <rect class="fmute" data-hi="1" x="232" y="28" width="64" height="24" rx="4"/><text class="sm" x="238" y="44">clone ids</text>
+            <path class="ln dash soft" d="M300 20V236"/><text class="sm" data-hi="1" x="304" y="18">ready</text>
+
+            <g data-show="2-">
+              <rect class="fl1" data-hi="2" x="310" y="84" width="160" height="24" rx="4"/><text class="sm w" x="318" y="100">read c1 · 32 MiB</text>
+              <rect class="fl1" data-hi="2" x="310" y="124" width="190" height="24" rx="4"/><text class="sm w" x="318" y="140">read c2</text>
+              <rect class="fl1" data-hi="2" x="310" y="164" width="220" height="24" rx="4"/><text class="sm w" x="318" y="180">read c3</text>
+              <rect class="fl1" data-hi="2" x="310" y="204" width="250" height="24" rx="4"/><text class="sm w" x="318" y="220">read c4</text>
+              <rect class="fmute" x="304" y="256" width="48" height="24" rx="4"/><text class="sm" x="310" y="272">queue</text>
+            </g>
+            <g data-show="3-">
+              <rect class="fink" x="468" y="256" width="12" height="24" rx="2"/><rect class="fink" x="498" y="256" width="12" height="24" rx="2"/><rect class="fink" x="528" y="256" width="12" height="24" rx="2"/><rect class="fink" x="558" y="256" width="12" height="24" rx="2"/>
+              <rect class="fgpu" data-hi="3" x="486" y="84" width="60" height="24" rx="4"/><text class="sm w" x="492" y="100">scatter</text>
+              <rect class="fgpu" data-hi="3" x="516" y="124" width="60" height="24" rx="4"/><text class="sm w" x="522" y="140">scatter</text>
+              <rect class="fgpu" data-hi="3" x="546" y="164" width="60" height="24" rx="4"/><text class="sm w" x="552" y="180">scatter</text>
+              <rect class="fgpu" data-hi="3" x="576" y="204" width="60" height="24" rx="4"/><text class="sm w" x="582" y="220">scatter</text>
+              <text class="sm" x="388" y="298">check each read, queue its scatter</text>
+            </g>
+            <g data-show="4-">
+              <rect class="fmute" data-hi="4" x="650" y="256" width="60" height="24" rx="4"/><text class="sm" x="656" y="272">flush</text>
+              <path id="gds-tl-join" class="ln" data-hi="4" d="M640 204V40H720" marker-end="url(#ar)"/>
+              <rect class="fmute" data-hi="4" x="720" y="28" width="62" height="24" rx="4"/><text class="sm" x="726" y="44">wait ×4</text>
+            </g>
+            <g data-show="5">
+              <rect class="fgpu" data-hi="5" x="786" y="24" width="12" height="32" rx="2"/><text class="sm" x="760" y="18">done event</text>
+              <rect class="fmute" x="802" y="28" width="78" height="24" rx="4"/><text class="sm" x="808" y="44">unlock</text>
+              <text class="sm" x="700" y="76">vLLM waits on done</text>
+            </g>
+            <circle class="tok" r="6" data-path="gds-tl-join" data-step="4"/>
+          </svg>
+          <svg class="ph" viewBox="0 0 360 540" role="img" aria-label="A timeline running downward with columns for the main stream, four slot streams and the pipeline thread: the main stream waits on vLLM and records ready, four reads run in parallel, the thread checks each and queues its scatter, the main stream waits on the scatters and records the done event">
+            <g class="sm" text-anchor="middle"><text x="40" y="30">main</text><text x="104" y="30">s0</text><text x="152" y="30">s1</text><text x="200" y="30">s2</text><text x="248" y="30">s3</text><text x="316" y="30">thread</text></g>
+            <rect class="fmute" data-hi="1" x="12" y="44" width="56" height="48" rx="4"/><text class="sm" x="20" y="72">wait</text>
+            <rect class="fmute" data-hi="1" x="12" y="96" width="56" height="38" rx="4"/><text class="sm" x="20" y="120">clone</text>
+            <path class="ln dash soft" d="M8 138H276"/><text class="sm" data-hi="1" x="72" y="132">ready</text>
+
+            <g data-show="2-">
+              <rect class="fl1" data-hi="2" x="86" y="142" width="36" height="100" rx="4"/><text class="sm w" x="96" y="162">c1</text>
+              <rect class="fl1" data-hi="2" x="134" y="142" width="36" height="119" rx="4"/><text class="sm w" x="144" y="162">c2</text>
+              <rect class="fl1" data-hi="2" x="182" y="142" width="36" height="138" rx="4"/><text class="sm w" x="192" y="162">c3</text>
+              <rect class="fl1" data-hi="2" x="230" y="142" width="36" height="156" rx="4"/><text class="sm w" x="240" y="162">c4</text>
+              <rect class="fmute" x="290" y="142" width="52" height="28" rx="4"/><text class="sm" x="296" y="160">queue</text>
+            </g>
+            <g data-show="3-">
+              <rect class="fink" x="290" y="240" width="52" height="7" rx="2"/><rect class="fink" x="290" y="259" width="52" height="7" rx="2"/><rect class="fink" x="290" y="278" width="52" height="7" rx="2"/><rect class="fink" x="290" y="296" width="52" height="7" rx="2"/>
+              <rect class="fgpu" data-hi="3" x="86" y="252" width="36" height="37" rx="4"/>
+              <rect class="fgpu" data-hi="3" x="134" y="271" width="36" height="37" rx="4"/>
+              <rect class="fgpu" data-hi="3" x="182" y="290" width="36" height="37" rx="4"/>
+              <rect class="fgpu" data-hi="3" x="230" y="308" width="36" height="37" rx="4"/>
+            </g>
+            <g data-show="4-">
+              <rect class="fmute" data-hi="4" x="290" y="354" width="52" height="38" rx="4"/><text class="sm" x="296" y="378">flush</text>
+              <path id="gds-tl-join-m" class="ln" data-hi="4" d="M248 345V370H40V397" marker-end="url(#ar)"/>
+              <rect class="fmute" data-hi="4" x="12" y="397" width="56" height="40" rx="4"/><text class="sm" x="20" y="422">wait ×4</text>
+            </g>
+            <g data-show="5">
+              <rect class="fgpu" data-hi="5" x="8" y="440" width="64" height="8" rx="2"/><text class="sm" x="80" y="448">done event</text>
+              <rect class="fmute" x="12" y="452" width="56" height="44" rx="4"/><text class="sm" x="16" y="478">unlock</text>
+              <text class="sm" x="80" y="478">vLLM waits on done</text>
+            </g>
+            <g class="sm"><rect class="fl1" x="12" y="512" width="12" height="12" rx="2"/><text x="28" y="522">read</text><rect class="fgpu" x="72" y="512" width="12" height="12" rx="2"/><text x="88" y="522">scatter</text><rect class="fink" x="150" y="512" width="12" height="12" rx="2"/><text x="166" y="522">check</text><rect class="fmute" x="214" y="512" width="12" height="12" rx="2"/><text x="230" y="522">other work</text></g>
+            <circle class="tok" r="6" data-path="gds-tl-join-m" data-step="4"/>
+          </svg>
+        </div>
+        <ol class="caps">
+          <li>The main stream waits on vLLM’s event, clones R’s 64 block ids and records the ready event. <span class="src">modules/lmcache_driven_transfer.py:1581 · object_group_transfer/nvme_dma.py:741, :744</span></li>
+          <li>The pipeline thread queues c1 to c4 on slot streams 0 to 3; each waits on ready, then reads 32 MiB as two 16 MiB submissions. <span class="src">object_group_transfer/nvme_dma.py:442, :447, :456</span></li>
+          <li>Oldest first, the thread waits for a slot stream, checks the bytes read and queues the scatter on that stream without waiting for it. <span class="src">object_group_transfer/nvme_dma.py:469-475</span></li>
+          <li>With none of R’s chunks left in the slots, the thread makes the main stream wait on the four scattered events and reports OK. <span class="src">object_group_transfer/nvme_dma.py:341-350</span></li>
+          <li>The done event is recorded behind those waits and the read locks are released behind it. vLLM waits on done before attention (<a href="ipc.html#ipc-semaphore">Chapter 4</a>). <span class="src">modules/lmcache_driven_transfer.py:264, :277-281</span></li>
+        </ol>
+        <figcaption>R’s retrieve over time; bar lengths are illustrative, not measured.</figcaption>
+      </figure>
+      <p>The read locks were taken when R was looked up and prefetched (<a href="prefetch.html#prefetch-path">Chapter 3</a>); the handler only records each key’s owning L1 to release them. <span class="src">modules/lmcache_driven_transfer.py:1462-1464, :1616-1630</span></p>
+    </section>
+
+    <section class="sec" id="gds-overlap"><h2>Requests overlap</h2>
+      <p>The handler returns a <code>Deferred</code>, a reply set later. It calls <code>allow_overlap()</code> when every DMA context it used says <code>requests_may_overlap()</code>, which <code>NvmeDmaContext</code> does once it has a pipeline. The affinity pool then frees the client’s key, so the worker’s next request runs before R’s reply. <span class="src">modules/lmcache_driven_transfer.py:1733-1734 · deferred.py:41 · object_group_transfer/nvme_dma.py:677 · affinity_pool.py:139</span></p>
+      <p>Its chunks take the next slots as they free up (<a class="fref" href="#gds-ov-fig">Figure 5</a>), and replies can arrive out of order. <span class="src">docs/design/v1/multiprocess/lmcache_driven_transfer_copy_paths.md:157-160</span></p>
+      <figure class="fig narrow" id="gds-ov-fig">
+        <svg viewBox="0 0 480 236" role="img" aria-label="Four slot lanes: R's chunks c1 to c4 read and scatter; the next request Q's chunks q1 and q2 queue behind on slots 0 and 1 before R is answered">
+          <g class="sm"><text x="16" y="50">slot 0</text><text x="16" y="90">slot 1</text><text x="16" y="130">slot 2</text><text x="16" y="170">slot 3</text></g>
+          <rect class="fl1" x="80" y="34" width="104" height="24" rx="4"/><text class="sm w" x="88" y="50">R c1</text><rect class="fgpu" x="186" y="34" width="28" height="24" rx="3"/>
+          <rect class="fl1" x="80" y="74" width="124" height="24" rx="4"/><text class="sm w" x="88" y="90">R c2</text><rect class="fgpu" x="206" y="74" width="28" height="24" rx="3"/>
+          <rect class="fl1" x="80" y="114" width="144" height="24" rx="4"/><text class="sm w" x="88" y="130">R c3</text><rect class="fgpu" x="226" y="114" width="28" height="24" rx="3"/>
+          <rect class="fl1" x="80" y="154" width="164" height="24" rx="4"/><text class="sm w" x="88" y="170">R c4</text><rect class="fgpu" x="246" y="154" width="28" height="24" rx="3"/>
+          <rect class="bx l1" x="218" y="34" width="110" height="24" rx="4"/><text class="sm" x="226" y="50">Q q1</text><rect class="fgpu" x="330" y="34" width="28" height="24" rx="3"/>
+          <rect class="bx l1" x="238" y="74" width="110" height="24" rx="4"/><text class="sm" x="246" y="90">Q q2</text><rect class="fgpu" x="350" y="74" width="28" height="24" rx="3"/>
+          <path class="ln dash soft" d="M278 22V196"/><text class="sm" x="284" y="210">R answered</text>
+          <path class="ln dash soft" d="M382 22V196"/><text class="sm" x="388" y="210">Q answered</text>
+          <text class="sm" x="80" y="228">solid: R · outlined: Q, the worker’s next request</text>
+        </svg>
+        <figcaption>The next request Q queues behind R in the same slots; R’s reply is not awaited.</figcaption>
+      </figure>
+      <table>
+        <tr><th>Risk</th><th>What prevents it</th><th>Source</th></tr>
+        <tr><td>Q restages the block ids R still needs</td><td>Each run owns cloned block ids.</td><td><span class="src">object_group_transfer/nvme_dma.py:733-742</span></td></tr>
+        <tr><td>R’s reads wait for Q’s work on the main stream</td><td>Slots wait on the run’s ready event, not the whole stream.</td><td><span class="src">:444-447</span></td></tr>
+        <tr><td>Two threads drive one slot</td><td>Only the pipeline thread touches the slot streams.</td><td><span class="src">:163-174</span></td></tr>
+        <tr><td>A late scatter overwrites the tail chunk</td><td>If a full chunk and the unfull chunk share a block, the handler calls <code>dma_contexts.settle()</code> first.</td><td><span class="src">modules/lmcache_driven_transfer.py:1664-1673</span></td></tr>
+        <tr><td>Another chunk of the group, queued next, writes one of the run’s pages</td><td>The handler waits for the run instead of only queueing it.</td><td><span class="src">object_group_transfer/nvme_dma.py:634-643, :878</span></td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="gds-store"><h2>Storing a chunk</h2>
+      <p>An earlier request stored c1 to c4. <code>store()</code> makes the main stream wait on vLLM’s event, reserves the four keys in the slab, transfers them, then queues <code>finish_write</code> (or <code>abort_write</code>) as a stream callback behind its event. <span class="src">modules/lmcache_driven_transfer.py:1012, :1176, :1245, :1263, :1303-1314</span></p>
+      <p>On the NVMe path each chunk is one step on a slot stream: the gather kernel copies vLLM’s 16 pages into the slot, the padding past the chunk is zeroed (none for 32 MiB), cuFile writes it, and the host checks the bytes. <span class="src">object_group_transfer/nvme_dma.py:453-460 · gpu_connector/gds_context.py:422-423, :437</span></p>
+      <p>A store is not inside <code>retrieve_dma_contexts()</code>, so <code>_submit</code> waits for the pipeline and the handler answers before it returns. <span class="src">object_group_transfer/nvme_dma.py:745-751</span> Answering later was measured and dropped: stores then queued faster than the disk took them. <span class="src">docs/design/v1/multiprocess/lmcache_driven_transfer_copy_paths.md:162-165</span></p>
+      <table>
+        <tr><th></th><th>Retrieve</th><th>Store</th></tr>
+        <tr><td>Handler waits for the NVMe I/O</td><td>No (unless two chunks share a page)</td><td>Yes</td></tr>
+        <tr><td>Reply</td><td>Later, from the pipeline thread</td><td>Before the handler returns</td></tr>
+        <tr><td>Next request of the worker</td><td>Starts at once</td><td>Starts after the reply</td></tr>
+        <tr><td>Kernel</td><td>Scatter after the read</td><td>Gather before the write</td></tr>
+        <tr><td>A short transfer</td><td><code>FAILED</code> reply</td><td><code>GdsIOError</code>, store aborted</td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="gds-inorder"><h2>The in-order path</h2>
+      <p>When a run can’t overlap, <code>maybe_execute_bulky_transfer</code> returns False before any I/O, and the run is staged batch by batch on the main stream. <span class="src">object_group_transfer/nvme_dma.py:616-618, :631-633</span></p>
+      <table>
+        <tr><th>Cause</th><th>Source</th></tr>
+        <tr><td><code>io_concurrency</code> 0 (the default), a backend other than cuFile, or <code>direct_io</code> false: no slot streams</td><td><span class="src">gpu_connector/gds_context.py:232-239</span></td></tr>
+        <tr><td>The run mixes slabs or non-GDS objects, or an object isn’t page aligned or sized like its slot region</td><td><span class="src">object_group_transfer/nvme_dma.py:798-820</span></td></tr>
+        <tr><td>A retrieve whose chunks would write the same page twice, or has no host block ids</td><td><span class="src">:821-830, :859</span></td></tr>
+        <tr><td>A slot stream was abandoned after a failure</td><td><span class="src">:617</span></td></tr>
+      </table>
+      <p>Each batch is one step: <code>NvmeDmaEngine.stage</code> reads every chunk into a slot with <code>transfer_async</code>, then one kernel scatters them. For R: one batch of 4 chunks, 8 submissions, one kernel. With a pipeline the step runs on its thread after the slots drain; without one, on the handler’s thread. <span class="src">object_group_transfer/nvme_dma.py:70, :514-519, :656-662 · gpu_connector/gds_context.py:455 · object_group_transfer/dma_context.py:107-118</span></p>
+      <div class="compare">
+        <div class="pick"><h3>Overlapped (<code>io_concurrency</code> 1 to 4)</h3><p>One chunk per slot stream; each read checked; the handler returns at once.</p></div>
+        <div><h3>In order</h3><p>Reads and kernels queued on the main stream; the handler returns when they are queued. Byte counts are not compared.</p></div>
+      </div>
+    </section>
+
+    <section class="sec" id="gds-fail"><h2>When a read fails</h2>
+      <p>A flush reports a <code>DMAFlushResult</code>: <code>OK</code>, <code>FAILED</code> (the main stream waits for anything still in flight) or <code>UNCONFIRMED</code> (a DMA may still run). <span class="src">object_group_transfer/dma_context.py:41-50</span> <a class="fref" href="#gds-fail-fig">Figure 6</a> shows how the pipeline picks one.</p>
+      <figure class="fig narrow" id="gds-fail-fig">
+        <svg viewBox="0 0 480 408" role="img" aria-label="A decision chain: a short read drains the slot streams; if they drain the result is FAILED; otherwise the device is synchronized, FAILED if that works; otherwise requests wait by an event, FAILED if it can be recorded; otherwise UNCONFIRMED">
+          <rect class="bx" x="16" y="16" width="270" height="52" rx="8"/><text class="b" x="30" y="38">A read falls short</text><text class="sm" x="30" y="56">or a stream call fails</text>
+          <rect class="bx" x="16" y="96" width="270" height="52" rx="8"/><text class="b" x="30" y="118">Drain every slot stream</text><text class="sm" x="30" y="136">all requests in the slots fail</text>
+          <rect class="bx" x="16" y="176" width="270" height="52" rx="8"/><text class="b" x="30" y="198">Abandon slots, sync device</text><text class="sm" x="30" y="216">slots never reused or freed</text>
+          <rect class="bx" x="16" y="256" width="270" height="52" rx="8"/><text class="b" x="30" y="278">Wait by event</text><text class="sm" x="30" y="296">main stream waits on the slot</text>
+          <rect class="bx l1" x="16" y="336" width="270" height="56" rx="8"/><text class="b" x="30" y="358">UNCONFIRMED</text><text class="sm" x="30" y="378">read locks kept, UnconfirmedDMAError</text>
+          <rect class="bx gpu" x="336" y="96" width="132" height="52" rx="8"/><text class="b" x="348" y="118">FAILED</text><text class="sm" x="348" y="136">reply False</text>
+          <rect class="bx gpu" x="336" y="176" width="132" height="52" rx="8"/><text class="b" x="348" y="198">FAILED</text><text class="sm" x="348" y="216">reply False</text>
+          <rect class="bx gpu" x="336" y="256" width="132" height="52" rx="8"/><text class="b" x="348" y="278">FAILED</text><text class="sm" x="348" y="296">done after the DMA</text>
+          <g class="ln"><path d="M151 68V96" marker-end="url(#ar)"/><path d="M151 148V176" marker-end="url(#ar)"/><path d="M151 228V256" marker-end="url(#ar)"/><path d="M151 308V336" marker-end="url(#ar)"/>
+          <path d="M286 122H336" marker-end="url(#ar)"/><path d="M286 202H336" marker-end="url(#ar)"/><path d="M286 282H336" marker-end="url(#ar)"/></g>
+          <g class="sm"><text x="292" y="114">drained</text><text x="292" y="194">synced</text><text x="292" y="274">waits</text><text x="158" y="166">not drained</text><text x="158" y="246">sync failed</text><text x="158" y="326">no event</text></g>
+        </svg>
+        <figcaption>From a failed read to the reply. <span class="src">object_group_transfer/nvme_dma.py:367-397, :399-431</span></figcaption>
+      </figure>
+      <p><b>FAILED</b>: the read locks are released and the reply is False, so vLLM computes those tokens itself. A request whose chunks were not in the slots loses nothing. <span class="src">docs/design/v1/multiprocess/multi_l1_transfer.md:227-232 · modules/lmcache_driven_transfer.py:273-281</span></p>
+      <p><b>UNCONFIRMED</b>: the DMA may still write vLLM’s pages, so the read locks stay and the reply is an <code>UnconfirmedDMAError</code> instead of the done event. <span class="src">modules/lmcache_driven_transfer.py:275, :292-293 · object_group_transfer/nvme_dma.py:387-392</span> After a slot stream is abandoned, later requests use no slot and report FAILED. <span class="src">docs/design/v1/multiprocess/multi_l1_transfer.md:241 · object_group_transfer/nvme_dma.py:294-296</span></p>
+    </section>
+
+    <section class="sec" id="gds-limits"><h2>Limits</h2>
+      <ul>
+        <li><b>One slab per process</b>, because cuFile stream registration is process-wide. <span class="src">gpu_connector/gds_context.py:67-69 · distributed/config.py:923-924</span></li>
+        <li><b>No L2 behind a GDS-only server</b> for adapters that need a host buffer: they are rejected at startup. <span class="src">docs/design/v1/distributed/storage_manager.md:300-302 · docs/source/mp/multi_l1.rst:130-131</span></li>
+        <li><b>No overlap across workers.</b> Each GPU worker has its own slots, streams and thread; overlap across the TP ranks of one slab is not done. <span class="src">docs/design/v1/multiprocess/multi_l1_transfer.md:172</span></li>
+        <li><b>GPU memory</b>: 128 MiB of extra slots per worker. <span class="src">docs/design/v1/multiprocess/multi_l1_transfer.md:182-186</span></li>
+      </ul>
+      <div class="callout warn"><b>Not confirmed</b>
+        <p>Nothing on this page was run by us. <code>io_concurrency</code> is capped at 4 with no stated reason. <span class="src">distributed/config.py:471</span></p>
+        <p>The only numbers are LMCache’s own, in cuFile compat mode (Llama-3.1-8B, 16 clients, <code>io_concurrency</code> 4): 20.4 to 21.9 req/s and 623 to 680 ms TTFT p50 with overlapped requests, against 15.0 to 15.2 req/s and 960 to 972 ms with the reply awaited, as before PR #7304. Compat mode is not native GPUDirect DMA, and there are no native numbers. <span class="src">docs/design/v1/multiprocess/multi_l1_transfer.md:222-226 · docs/source/mp/multi_l1.rst:175-176</span></p>
+        <p>Not run with SGLang; the benchmark does not name its engine. The in-order path’s lack of a byte-count check is read from code: <code>transfer_async</code> never compares <code>bytes_done</code>. <span class="src">gpu_connector/gds_context.py:455-498, :640-649</span></p>
+      </div>
+    </section>
+
+  </div></div>
+
+<footer class="band"><div class="wrap"><p>Checked against LMCache <code>dev</code> at <code>c44fcd0</code>, 20 December 2026. File references are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code> or <code>docs/</code>. Notes marked “Not confirmed” were read from code but not run.</p></div></footer>
+</main>
+</div>
+<div id="scrim"></div>
+<script src="../assets/nav.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>

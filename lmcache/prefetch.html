@@ -591,7 +591,7 @@ free - lookup reserve &gt;= request</code></pre>
         <li><b>prefetch-locked</b>: chunks a prefetch locked, L1 hits and L2 loads alike, for a request that has not read them, minus <code>held_bytes</code>. R: c1 to c3, 96 MiB until read. <span class="src">distributed/l1_manager/base.py:1086 · prefetch_controller.py:1387, :1745</span></li>
       </ul>
       <p>The second rule checks real free memory, which the watermark ignores; L1 eviction makes the room (<a href="#prefetch-eviction">Locks, recency and TTLs</a>). <span class="src">distributed/config.py:1223</span></p>
-      <p><b>Example.</b> With <a href="l1.html">Chapter 6</a>’s 20 GiB L1 (an example, not a default), the watermark is 0.5 × 20,480 = 10,240 MiB: R fits while the other terms total at most 10,240 − 128 = 10,112 MiB and 128 MiB is free beyond the lookup reserve. A lone prefetch with nothing prefetch-locked in that L1 starts at once. <a class="fref" href="#prefetch-admit">Figure 6</a> shows a busier queue.</p>
+      <p><b>Example.</b> With <a href="l1.html">Chapter 10</a>’s 20 GiB L1 (an example, not a default), the watermark is 0.5 × 20,480 = 10,240 MiB: R fits while the other terms total at most 10,240 − 128 = 10,112 MiB and 128 MiB is free beyond the lookup reserve. A lone prefetch with nothing prefetch-locked in that L1 starts at once. <a class="fref" href="#prefetch-admit">Figure 6</a> shows a busier queue.</p>
       <figure class="scene" id="prefetch-admit" aria-label="Watermark admission with a FIFO and a HIGH queue" data-pace="4400">
         <div class="stage">
           <svg class="dk" viewBox="0 0 780 330" role="img" aria-label="Two queues feed an admission check against an L1 bar with a watermark line at half capacity">
@@ -751,7 +751,7 @@ free - lookup reserve &gt;= request</code></pre>
 </svg></div>
         <figcaption>Every second, past 0.8 of L1, LRU picks 0.2 of the tracked keys, oldest first, skipping locked ones.</figcaption>
       </figure>
-      <p>Locks expire: read locks after <code>--l1-read-ttl-seconds</code> (300), so a client that never reads cannot pin L1; staging write locks after <code>--l1-write-ttl-seconds</code> (600), when the buffer can be reclaimed and the load fails (<a href="l1.html#l1-locks">Chapter 6</a>). <span class="src">distributed/config.py:1196, :1202</span></p>
+      <p>Locks expire: read locks after <code>--l1-read-ttl-seconds</code> (300), so a client that never reads cannot pin L1; staging write locks after <code>--l1-write-ttl-seconds</code> (600), when the buffer can be reclaimed and the load fails (<a href="l1.html#l1-locks">Chapter 10</a>). <span class="src">distributed/config.py:1196, :1202</span></p>
       <ul>
         <li><b>L2 pins vary by adapter.</b> <code>fs</code> keeps none: a file deleted between lookup and load becomes a miss and shortens the hit. <span class="src">distributed/l2_adapters/fs_l2_adapter.py:388</span></li>
         <li><b>One affinity L1 per adapter</b>, bound at startup to the first L1 matching its memory-tag preferences (default local DRAM, then local CXL). Loads land there even if the request may not read it. <span class="src">distributed/storage_controllers/utils.py:414</span></li>
@@ -861,7 +861,7 @@ free - lookup reserve &gt;= request</code></pre>
         <div class="card"><span class="tag">Symptom</span><h3>Queue grows, adapters idle</h3><p>A growing <code>pending_queue_size</code>: unread locked chunks hold the watermark until vLLM reads them or the read TTL expires.</p></div>
       </div>
       <div class="callout warn"><b>Not confirmed</b><p>Operator CRD field names for these flags could not be checked, so they are left out. The design doc <code>prefetch_controller.md</code> still lists “one L1 manager” as a limitation; the code supports several.</p></div>
-      <p>Next, the store side and L2 adapters: <a href="l2-storage.html">Chapter 7</a>.</p>
+      <p>Next, the store side and L2 adapters: <a href="l2-storage.html">Chapter 11</a>.</p>
     </section>
 
 

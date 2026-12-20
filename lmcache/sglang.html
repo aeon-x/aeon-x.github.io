@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SGLang overview · LMCache explained</title>
-<meta name="description" content="How SGLang finds, loads and saves KV cache through LMCache: no connector, one radix-tree subclass answering the hooks of SGLang&#x27;s own tiered cache. Overview of chapters 9 to 12 of LMCache explained.">
+<meta name="description" content="How SGLang finds, loads and saves KV cache through LMCache: no connector, one radix-tree subclass answering the hooks of SGLang&#x27;s own tiered cache. Overview of chapters 6 to 9 of LMCache explained.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -115,20 +115,20 @@
 </svg>
 </div>
 <ol class="caps">
-<li>SGLang's GPU tree already holds 384 tokens of the prompt. Chapter 10.</li>
-<li>The LMCache subclass sends LOOKUP for tokens 0 to 1,024; the scheduler skips the request and runs others. Chapter 11.</li>
+<li>SGLang's GPU tree already holds 384 tokens of the prompt. Chapter 7.</li>
+<li>The LMCache subclass sends LOOKUP for tokens 0 to 1,024; the scheduler skips the request and runs others. Chapter 8.</li>
 <li>The server finds c0 and c1 in L1 and prefetches c2 from L2: 768 tokens.</li>
-<li>At admission, SGLang allocates 384 GPU slots and the server copies the KV straight in. Chapter 11.</li>
+<li>At admission, SGLang allocates 384 GPU slots and the server copies the KV straight in. Chapter 8.</li>
 <li>Prefill computes only the last 332 of 1,100 tokens.</li>
-<li>After prefill, the subclass stores c3, the one new full chunk, but not the tail. Chapter 11.</li>
-<li>The server writes c3 to L2 in the background, as in Chapter 7.</li>
+<li>After prefill, the subclass stores c3, the one new full chunk, but not the tail. Chapter 8.</li>
+<li>The server writes c3 to L2 in the background, as in Chapter 11.</li>
 </ol>
 </figure>
 </div></div>
 
 <div class="band"><div class="wrap">
 <h2>Four chapters</h2>
-<p>Chapter 9 follows one request end to end, 10 explains SGLang's tree, 11 the integration, and 12 compares it with HiCache. The LMCache server is the one chapters 1 to 8 explain.</p>
+<p>Chapter 6 follows one request end to end, 7 explains SGLang's tree, 8 the integration, and 9 compares it with HiCache. The LMCache server is the one Part 1 and Part 3 explain.</p>
 <div class="toc" data-part="1"></div>
 </div></div>
 

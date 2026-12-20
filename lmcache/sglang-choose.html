@@ -22,7 +22,7 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 12</div>
+      <div class="kicker">Chapter 9</div>
       <h1>HiCache or LMCache</h1>
       <p class="lede">SGLang's own tier, HiCache, against LMCache: what each keeps where, how R fares under each, and which features rule LMCache out.</p>
       <nav class="onpage" aria-label="On this page"></nav>
@@ -59,7 +59,7 @@
     </section>
 
     <section class="sec" id="choose-compare"><h2>Where they differ</h2>
-      <p>Both answer the same tree hooks (<a href="sglang-integration.html#integration-hooks">Chapter 11</a>). They differ in who owns the host tier (<a class="fref" href="#choose-hero">Figure 1</a>) and how they wait.</p>
+      <p>Both answer the same tree hooks (<a href="sglang-integration.html#integration-hooks">Chapter 8</a>). They differ in who owns the host tier (<a class="fref" href="#choose-hero">Figure 1</a>) and how they wait.</p>
       <figure class="scene narrow" id="choose-hero" aria-label="HiCache and LMCache side by side" data-pace="3800">
         <div class="stage">
           <svg viewBox="0 0 460 320" role="img" aria-label="Left, HiCache: the SGLang process holds the GPU tree and a host pool, above an L3 storage backend. Right, LMCache: the SGLang process holds the GPU tree, a separate LMCache server holds L1, above L2 storage. After a restart, the HiCache host pool is gone and the LMCache L1 remains.">
@@ -88,7 +88,7 @@
         </ol>
         <figcaption>The same three tiers, owned differently. Colours: GPU, host tier, storage tier.</figcaption>
       </figure>
-      <p>For R: LMCache keeps four chunks, 1,024 tokens, never the 76-token tail (<a href="sglang-journey.html#journey-save">Chapter 9</a>); HiCache backs up whole-page nodes, up to the tree's 1,088. If reading c2 is slow, HiCache's R waits at most 1.17 s; LMCache's waits until the server answers (<a href="sglang-journey.html#journey-wait">Chapter 9</a>). Other requests run either way.</p>
+      <p>For R: LMCache keeps four chunks, 1,024 tokens, never the 76-token tail (<a href="sglang-journey.html#journey-save">Chapter 6</a>); HiCache backs up whole-page nodes, up to the tree's 1,088. If reading c2 is slow, HiCache's R waits at most 1.17 s; LMCache's waits until the server answers (<a href="sglang-journey.html#journey-wait">Chapter 6</a>). Other requests run either way.</p>
       <table>
         <tr><th></th><th>HiCache</th><th>LMCache</th></tr>
         <tr><td>Host memory owner</td><td>The SGLang process: the host tier is private to one instance</td><td>The LMCache server process</td></tr>
@@ -96,7 +96,7 @@
         <tr><td>Shared across instances</td><td>Only through storage, if configured to span them</td><td>Any instance connected to the same server <i>(inferred, not run)</i></td></tr>
         <tr><td>Unit</td><td>Pages of <code>--page-size</code></td><td>Chunks of 256 tokens; only full chunks are stored</td></tr>
         <tr><td>Slow storage</td><td>Prefetch stops at the policy's deadline; the request proceeds with what arrived</td><td>The request waits in the queue until the server answers</td></tr>
-        <tr><td>Load into GPU</td><td>Layer by layer, overlapped with compute</td><td>One retrieve; the forward stream waits for all of it (<a href="sglang-integration.html#integration-load">Chapter 11</a>)</td></tr>
+        <tr><td>Load into GPU</td><td>Layer by layer, overlapped with compute</td><td>One retrieve; the forward stream waits for all of it (<a href="sglang-integration.html#integration-load">Chapter 8</a>)</td></tr>
         <tr><td>Storage backends</td><td>SGLang's own list</td><td>LMCache's L2 adapters: file system, S3, Valkey, Mooncake, NIXL, peer-to-peer and more</td></tr>
       </table>
       <p class="src">docs/docs/advanced_features/hicache_design.mdx:19, :61, :148 · mem_cache/storage/lmcache/README.md:32 · lmcache/v1/distributed/l2_adapters/ · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:232, :892 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1157</p>
@@ -134,15 +134,15 @@
     </section>
 
     <section class="sec" id="choose-pattern"><h2>The pattern: subclass the tree</h2>
-      <p>A <b>template method</b>: <code>BasePrefixCache</code> fixes <i>when</i> each hook is called; each tier decides <i>how</i> to answer (<a href="sglang-radix.html#radix-hooks">Chapter 10</a>). FlexKV's <code>FlexKVRadixCache</code>, on the older <code>RadixCache</code>, overrides <code>init_load_back</code>, <code>checkpoint</code>, <code>prefetch_from_storage</code> and <code>check_prefetch_progress</code>. <span class="src">mem_cache/storage/flexkv/flexkv_radix_cache.py:74, :283, :389, :497, :506</span></p>
+      <p>A <b>template method</b>: <code>BasePrefixCache</code> fixes <i>when</i> each hook is called; each tier decides <i>how</i> to answer (<a href="sglang-radix.html#radix-hooks">Chapter 7</a>). FlexKV's <code>FlexKVRadixCache</code>, on the older <code>RadixCache</code>, overrides <code>init_load_back</code>, <code>checkpoint</code>, <code>prefetch_from_storage</code> and <code>check_prefetch_progress</code>. <span class="src">mem_cache/storage/flexkv/flexkv_radix_cache.py:74, :283, :389, :497, :506</span></p>
       <p>The recipe for another external cache:</p>
       <ol class="flow">
         <li><p><b>Subclass</b> <code>UnifiedRadixCache</code> and register it with <code>register_radix_cache_backend</code> or a factory branch. <span class="src">mem_cache/registry.py:61</span></p></li>
-        <li><p><b>Never block</b> in <code>prefetch_from_storage</code> or <code>check_prefetch_progress</code>: the scheduler thread also drives the GPU (<a href="sglang-journey.html#journey-wait">Chapter 9</a>).</p></li>
-        <li><p><b>Report</b> the external hit as <code>host_hit_length</code>, so admission calls <code>init_load_back</code> with no scheduler change (<a href="sglang-integration.html#integration-lookup">Chapter 11</a>).</p></li>
-        <li><p><b>Lock before allocating</b>, load into private pages, publish at <code>checkpoint</code> (<a href="sglang-integration.html#integration-load">Chapter 11</a>).</p></li>
-        <li><p><b>Store from tree pages</b> at <code>checkpoint</code>, locked until <code>check_hicache_events</code> sees it finish (<a href="sglang-integration.html#integration-store">Chapter 11</a>).</p></li>
-        <li><p><b>Agree</b> every decision across ranks with a MIN, in the same order (<a href="sglang-integration.html#integration-tp">Chapter 11</a>).</p></li>
+        <li><p><b>Never block</b> in <code>prefetch_from_storage</code> or <code>check_prefetch_progress</code>: the scheduler thread also drives the GPU (<a href="sglang-journey.html#journey-wait">Chapter 6</a>).</p></li>
+        <li><p><b>Report</b> the external hit as <code>host_hit_length</code>, so admission calls <code>init_load_back</code> with no scheduler change (<a href="sglang-integration.html#integration-lookup">Chapter 8</a>).</p></li>
+        <li><p><b>Lock before allocating</b>, load into private pages, publish at <code>checkpoint</code> (<a href="sglang-integration.html#integration-load">Chapter 8</a>).</p></li>
+        <li><p><b>Store from tree pages</b> at <code>checkpoint</code>, locked until <code>check_hicache_events</code> sees it finish (<a href="sglang-integration.html#integration-store">Chapter 8</a>).</p></li>
+        <li><p><b>Agree</b> every decision across ranks with a MIN, in the same order (<a href="sglang-integration.html#integration-tp">Chapter 8</a>).</p></li>
         <li><p><b>Refuse</b> unhandled features in the argument checks, as <code>kv_cache_hook.py</code> does for LMCache. <span class="src">arg_groups/kv_cache_hook.py:648</span></p></li>
       </ol>
     </section>
@@ -150,8 +150,8 @@
     <section class="sec" id="choose-unconfirmed"><h2>What this guide could not check</h2>
       <p>Nothing was run (no GPU). These rest on reading alone:</p>
       <ul>
-        <li>Sliding-window-only models probably fail at startup with LMCache (<a href="sglang-integration.html#integration-hybrid">Chapter 11</a>).</li>
-        <li>What a request computes if its retrieve fails after admission (<a href="sglang-integration.html#integration-fail">Chapter 11</a>).</li>
+        <li>Sliding-window-only models probably fail at startup with LMCache (<a href="sglang-integration.html#integration-hybrid">Chapter 8</a>).</li>
+        <li>What a request computes if its retrieve fails after admission (<a href="sglang-integration.html#integration-fail">Chapter 8</a>).</li>
         <li>Whether SGLang instances sharing one LMCache server reuse each other's chunks.</li>
         <li>Pipeline parallelism on the LMCache path: the connector takes PP ranks, but no PP test was found.</li>
         <li>HiCache with DP attention: no rule refuses it; not checked further.</li>
