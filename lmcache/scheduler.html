@@ -851,8 +851,7 @@
     </section>
 
     <section class="sec" id="scheduler-practice"><h2>Latency and hit rate</h2>
-      <p>Each of these changes R’s hit or its <b>time to first token</b> (TTFT).</p>
-      <p><b>A full batch hides waiting requests from LMCache.</b> Admission stops before the lookup, so c2 and c3 leave L2 only when R reaches admission. <code>lmcache.mp.eager_prefetch</code> looks up from <code>on_new_request</code> at arrival instead (<a class="fref" href="#scheduler-practice-fig">Figure 8</a>). <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1732-1757 · vllm/v1/core/sched/scheduler.py:3468</span></p>
+      <p>A full batch stops admission before the lookup, so R’s L2 prefetch waits for a free slot unless <code>lmcache.mp.eager_prefetch</code> looks up at arrival (<a class="fref" href="#scheduler-practice-fig">Figure 8</a>).</p>
       <figure class="fig" id="scheduler-practice-fig">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 250" role="img" aria-label="Left: with a full running batch, admission stops before LMCache is asked. Right: with eager_prefetch, the lookup is sent when the request arrives">
@@ -913,9 +912,11 @@
         </div>
         <figcaption>A full batch blocks lookups for queued requests; <code>eager_prefetch</code> looks up at arrival.</figcaption>
       </figure>
-      <p><b>Waits cost TTFT, not throughput.</b> A slow lookup or load delays only its own request; slow L2 shows as high TTFT on hits, not fewer tokens per step for others.</p>
-      <p><b>A busy L1 delays lookups.</b> New L2 prefetches start only while in-flight and unread prefetch bytes stay under <code>--l2-prefetch-inflight-watermark</code> (0.5 of L1); past it, lookups answer “not yet” (<a href="prefetch.html">Chapter 3</a>). <span class="src">lmcache/v1/distributed/config.py:1275</span></p>
-      <p><b>Some requests skip LMCache.</b> vLLM forces the hit to 0 when a request wants prompt logprobs, skips the prefix cache, or had a failed load. <span class="src">vllm/v1/request.py:367</span></p>
+      <ul>
+        <li>A slow lookup or load raises only its own request’s TTFT, not other requests’ throughput.</li>
+        <li>When in-flight prefetches pass half of L1 (<code>--l2-prefetch-inflight-watermark</code>), lookups answer “not yet” (<a href="prefetch.html">Chapter 3</a>).</li>
+        <li>vLLM skips LMCache for requests that want prompt logprobs, skip the prefix cache, or had a failed load.</li>
+      </ul>
     </section>
 
     <section class="sec" id="scheduler-fail"><h2>Failures</h2>
