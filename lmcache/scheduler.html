@@ -372,16 +372,7 @@
         <p><code>get_num_new_matched_tokens</code> returns (tokens, async); LMCache sets async to <code>need_to_load &gt; 0</code>, so every hit goes through <code>WAITING_FOR_REMOTE_KVS</code>, never the synchronous path. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1730</span></p>
       </div>
       <h3>The last token is always computed</h3>
-      <p>Even a full-prompt hit leaves the last token to compute: its logits produce the first output token. Who drops it depends on the model. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1596, :1706-1728</span></p>
-      <table>
-        <thead><tr><th>Model</th><th>LMCache reports, for a P-token prompt</th></tr></thead>
-        <tbody>
-          <tr><td>Plain attention</td><td>All P; vLLM recomputes the last one. <span class="src">vllm/v1/core/sched/scheduler.py:4127</span></td></tr>
-          <tr><td>Sliding-window groups</td><td>P − 1, or only the full chunks if P − 1 would leave the last block unallocated.</td></tr>
-          <tr><td>Mamba, <code>align</code> or <code>all</code> cache mode</td><td>The lookup itself excludes the last token (<code>reserve_last_token</code>).</td></tr>
-          <tr><td>Bounded sliding-window replay</td><td>The hit floored to a chunk boundary.</td></tr>
-        </tbody>
-      </table>
+      <p>Even a full-prompt hit leaves the last token for vLLM to compute, because its output gives the first generated token; depending on the model, LMCache reports one token less or vLLM drops it.</p>
     </section>
 
     <section class="sec" id="scheduler-poll"><h2>A lookup that never blocks</h2>
