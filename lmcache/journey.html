@@ -34,7 +34,7 @@
     <section class="sec" id="journey-why"><h2>Why keep KV outside the GPU</h2>
       <p>For Llama-3.1-8B (32 layers, 8 KV heads, 128 dimensions, bf16: 2 × 8 × 128 × 2 bytes × 32 layers), each token leaves 128 KiB of <b>KV cache</b> on the GPU, so a 1,400-token prompt takes 175 MiB.
         vLLM's prefix cache (<b>APC</b>) keeps that KV only until newer requests need the space, after which a returning prompt is computed again.
-        LMCache keeps copies in host DRAM (<b>L1</b>) and in storage (<b>L2</b>, always reached through L1), and loads them back instead of recomputing.</p>
+        LMCache keeps copies in host DRAM (<b>L1</b>) and in storage (<b>L2</b>), and loads them back instead of recomputing.</p>
     </section>
 
     <section class="sec" id="journey-mp"><h2>Multiprocess mode</h2>
