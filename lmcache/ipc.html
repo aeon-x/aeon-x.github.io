@@ -47,14 +47,60 @@
     </section>
 
     <section class="sec" id="ipc-legs"><h2>Two legs: memory and event</h2>
-      <p>Every transfer between the processes uses two <b>legs</b>, each with a backend chosen by two switches, <code>isolated_ipc</code> and <code>use_vmm_api</code> (both off by default).</p>
-      <table>
-        <thead><tr><th>Leg</th><th>What it does</th><th>When</th></tr></thead>
-        <tbody>
-          <tr><td><b>Memory leg</b></td><td>Gives the server its own pointer to vLLM’s <code>kv_caches</code>: the worker calls <code>cudaIpcGetMemHandle</code>, the server <code>cudaIpcOpenMemHandle</code>.</td><td>Once, in <code>RegisterKvCache</code></td></tr>
-          <tr><td><b>Event leg</b></td><td>A GPU event each way, so the server’s copy waits for vLLM’s forward pass and vLLM waits for the copy, with no CPU sync.</td><td>Every store and retrieve</td></tr>
-        </tbody>
-      </table>
+      <p>To copy KV, the server needs two things from vLLM: a way to reach its GPU memory, and a signal for when that memory is ready (<a class="fref" href="#ipc-legs-fig">Figure 1</a>).</p>
+      <figure class="fig" id="ipc-legs-fig">
+        <div class="stage">
+        <svg class="dk" viewBox="0 0 900 340" role="img" aria-label="Memory leg: the worker sends the server a handle to its kv_caches once. Event leg: for each store, the server's copy waits for an event recorded after vLLM's forward pass, then signals its own event">
+          <text class="b" x="10" y="24">Memory leg: once, at startup</text>
+          <rect class="bx gpu" x="10" y="40" width="260" height="60" rx="7"/><text class="b" x="24" y="66">vLLM worker</text><text class="sm" x="24" y="86">kv_caches on the GPU</text>
+          <path class="ln" d="M270 70H618" marker-end="url(#ar)"/>
+          <text class="b" x="444" y="60" text-anchor="middle">64-byte handle</text>
+          <text class="mono" x="444" y="90" text-anchor="middle">cudaIpcGetMemHandle → cudaIpcOpenMemHandle</text>
+          <rect class="bx l1" x="620" y="40" width="270" height="60" rx="7"/><text class="b" x="634" y="66">LMCache server</text><text class="sm" x="634" y="86">its own pointer to the same memory</text>
+
+          <text class="b" x="10" y="150">Event leg: every store and retrieve, here R’s store of c4</text>
+          <text class="sm" x="10" y="200">vLLM stream</text>
+          <text class="sm" x="10" y="283">server copy stream</text>
+          <rect class="bx gpu" x="150" y="175" width="300" height="40" rx="7"/><text class="b" x="164" y="200">forward pass writes c4</text>
+          <rect class="bx" x="460" y="175" width="430" height="40" rx="7"/><text class="sm" x="474" y="200">later steps</text>
+          <path class="ln dash" d="M770 175V215"/>
+          <text class="sm" x="890" y="168" text-anchor="end">c4’s blocks may be reused</text>
+          <path class="ln" d="M450 215V236H490V256" marker-end="url(#ar)"/>
+          <text class="sm" x="444" y="250" text-anchor="end">event 1</text>
+          <rect class="bx l1" x="490" y="258" width="240" height="40" rx="7"/><text class="b" x="504" y="283">copy c4 GPU → L1</text>
+          <path class="ln" d="M730 258V236H770V217" marker-end="url(#ar)"/>
+          <text class="sm" x="776" y="250">event 2</text>
+          <text class="sm" x="10" y="328">No CPU waits: each stream waits on the other’s event on the GPU.</text>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 440" role="img" aria-label="Memory leg: the worker sends the server a handle to its kv_caches once. Event leg: for each store, the server's copy waits for an event recorded after vLLM's forward pass, then signals its own event">
+          <text class="b" x="4" y="18">Memory leg: once, at startup</text>
+          <rect class="bx gpu" x="4" y="30" width="352" height="44" rx="7"/><text class="b" x="16" y="57">vLLM worker: kv_caches</text>
+          <path class="ln" d="M180 74V116" marker-end="url(#ar)"/>
+          <text class="sm" x="190" y="99">64-byte handle</text>
+          <rect class="bx l1" x="4" y="118" width="352" height="44" rx="7"/><text class="b" x="16" y="145">LMCache server: own pointer</text>
+          <text class="mono" x="4" y="184">cudaIpcGetMemHandle → cudaIpcOpenMemHandle</text>
+
+          <text class="b" x="4" y="226">Event leg: every request (R’s c4)</text>
+          <text class="sm" x="4" y="265">vLLM</text>
+          <text class="sm" x="4" y="355">server</text>
+          <rect class="bx gpu" x="56" y="240" width="154" height="40" rx="7"/><text class="b" x="66" y="265">forward, c4</text>
+          <rect class="bx" x="216" y="240" width="140" height="40" rx="7"/><text class="sm" x="330" y="265" text-anchor="end">later</text>
+          <path class="ln" d="M210 280V328" marker-end="url(#ar)"/>
+          <text class="sm" x="216" y="310">event 1</text>
+          <rect class="bx l1" x="210" y="330" width="110" height="40" rx="7"/><text class="b" x="220" y="355">copy c4</text>
+          <path class="ln" d="M320 330V282" marker-end="url(#ar)"/>
+          <text class="sm" x="314" y="310" text-anchor="end">event 2</text>
+          <text class="sm" x="4" y="398">Event 2: c4’s blocks may be reused.</text>
+          <text class="sm" x="4" y="420">No CPU waits; each stream waits on the GPU.</text>
+        </svg>
+        </div>
+        <figcaption>The memory leg runs once; the event leg runs on every store and retrieve.</figcaption>
+      </figure>
+      <ul>
+        <li><b>Memory leg.</b> A GPU pointer only works in its own process, so the worker turns each <code>kv_caches</code> tensor into a 64-byte handle in <code>RegisterKvCache</code>, and the server opens it to get its own pointer.</li>
+        <li><b>Event leg.</b> When the server gets “store c4”, vLLM’s forward pass may not have written c4 yet. So the worker sends an event recorded after the forward pass; the server’s copy waits on it, then records its own event, after which c4’s blocks may be reused.</li>
+      </ul>
+      <p>Two switches, <code>isolated_ipc</code> and <code>use_vmm_api</code> (both off by default), choose how each leg is built (next section).</p>
     </section>
 
     <section class="sec" id="ipc-isolated"><h2>/dev/shm or the driver</h2>
