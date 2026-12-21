@@ -6,7 +6,7 @@
 <title>One request, every hop · LMCache explained</title>
 <meta name="description" content="Why LMCache keeps KV outside the GPU, what multiprocess mode and chunks are, and one 1,400-token vLLM request followed through every hop, from admission to its new chunk on disk. Start here.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
-<script>{const m={"journey-arrive":"scheduler.html","journey-l2":"l2-storage.html","journey-later":"l1.html","journey-ld":"ipc.html","journey-ld-cp":"ipc.html","journey-ld-cp-m":"ipc.html","journey-ld-rep":"ipc.html","journey-ld-rep-m":"ipc.html","journey-ld-req":"ipc.html","journey-ld-req-m":"ipc.html","journey-load":"ipc.html","journey-lookup":"prefetch.html","journey-park":"scheduler.html","journey-pf":"prefetch.html","journey-pf-ld":"prefetch.html","journey-pf-ld-m":"prefetch.html","journey-pf-lock":"prefetch.html","journey-pf-lock-m":"prefetch.html","journey-pf-q":"prefetch.html","journey-pf-q-m":"prefetch.html","journey-prefill":"scheduler.html","journey-range":"scheduler.html","journey-save":"l1.html","journey-sv":"l1.html","journey-sv-cp":"l1.html","journey-sv-cp-m":"l1.html","journey-sv-req":"l1.html","journey-sv-req-m":"l1.html","journey-wt":"l2-storage.html"},h=decodeURIComponent(location.hash.slice(1));if(m[h])location.replace(m[h])}</script>
+<script>{const m={"journey-arrive":"scheduler.html","journey-l2":"l2-storage.html","journey-later":"l1.html","journey-ld":"ipc.html","journey-ld-cp":"ipc.html","journey-ld-cp-m":"ipc.html","journey-ld-rep":"ipc.html","journey-ld-rep-m":"ipc.html","journey-ld-req":"ipc.html","journey-ld-req-m":"ipc.html","journey-load":"ipc.html","journey-lookup":"prefetch.html","journey-park":"scheduler.html","journey-pf":"prefetch.html","journey-pf-ld":"prefetch.html","journey-pf-ld-m":"prefetch.html","journey-pf-lock":"prefetch.html","journey-pf-lock-m":"prefetch.html","journey-pf-q":"prefetch.html","journey-pf-q-m":"prefetch.html","journey-prefill":"scheduler.html","journey-range":"scheduler.html","journey-save":"l1.html","journey-sv":"l1.html","journey-sv-cp":"l1.html","journey-sv-cp-m":"l1.html","journey-sv-req":"l1.html","journey-sv-req-m":"l1.html","journey-wt":"l2-storage.html","journey-recap":"journey.html#journey-hero","journey-recap-fig":"journey.html#journey-hero"},h=decodeURIComponent(location.hash.slice(1));if(m[h])location.replace(m[h])}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
@@ -484,88 +484,6 @@
       </div>
     </section>
 
-    <section class="sec" id="journey-recap"><h2>Recap</h2>
-      <p><a class="fref" href="#journey-recap-fig">Figure 5</a> shows where each chunk came from and which tiers hold it afterwards; the table maps each hop to its chapter.</p>
-      <figure class="fig" id="journey-recap-fig"><div class="stage">
-        <svg class="dk" viewBox="0 0 900 270" role="img" aria-label="R's tokens as a bar. c0 came from APC, c1 from L1, c2 and c3 from fs through L1, c4 and the tail were computed. Afterwards c1 to c4 are in L1 and fs; the tail is only on the GPU.">
-          <g class="mono"><text x="189" y="24" text-anchor="middle">c0 · 0–255</text><text x="328" y="24" text-anchor="middle">c1</text><text x="467" y="24" text-anchor="middle">c2</text><text x="606" y="24" text-anchor="middle">c3</text><text x="745" y="24" text-anchor="middle">c4</text><text x="847" y="24" text-anchor="middle">tail</text></g>
-          <text class="sm" x="10" y="56">came from</text>
-          <rect class="fgpu" x="120" y="36" width="137" height="32" rx="4"/>
-          <rect class="fl1" x="259" y="36" width="137" height="32" rx="4"/>
-          <rect class="fl2" x="398" y="36" width="137" height="32" rx="4"/>
-          <rect class="fl2" x="537" y="36" width="137" height="32" rx="4"/>
-          <rect class="fink" x="676" y="36" width="137" height="32" rx="4"/>
-          <rect class="fink" x="815" y="36" width="65" height="32" rx="4"/>
-          <g class="sm"><text x="189" y="88" text-anchor="middle">vLLM APC</text><text x="328" y="88" text-anchor="middle">L1 hit</text><text x="467" y="88" text-anchor="middle">fs → L1 → GPU</text><text x="606" y="88" text-anchor="middle">fs → L1 → GPU</text><text x="745" y="88" text-anchor="middle">prefilled</text><text x="847" y="88" text-anchor="middle">prefilled</text></g>
-          <text class="b" x="10" y="122">ended up in</text>
-          <text class="sm" x="10" y="150">GPU</text><text class="sm" x="10" y="176">L1</text><text class="sm" x="10" y="202">fs (L2)</text>
-          <g class="fgpu"><rect x="120" y="136" width="137" height="20" rx="3"/><rect x="259" y="136" width="137" height="20" rx="3"/><rect x="398" y="136" width="137" height="20" rx="3"/><rect x="537" y="136" width="137" height="20" rx="3"/><rect x="676" y="136" width="137" height="20" rx="3"/><rect x="815" y="136" width="65" height="20" rx="3"/></g>
-          <g class="fmute"><rect x="120" y="162" width="137" height="20" rx="3"/><rect x="120" y="188" width="137" height="20" rx="3"/><rect x="815" y="162" width="65" height="20" rx="3"/><rect x="815" y="188" width="65" height="20" rx="3"/></g>
-          <g class="fl1"><rect x="259" y="162" width="137" height="20" rx="3"/><rect x="398" y="162" width="137" height="20" rx="3"/><rect x="537" y="162" width="137" height="20" rx="3"/><rect x="676" y="162" width="137" height="20" rx="3"/></g>
-          <g class="fl2"><rect x="259" y="188" width="137" height="20" rx="3"/><rect x="398" y="188" width="137" height="20" rx="3"/><rect x="537" y="188" width="137" height="20" rx="3"/><rect x="676" y="188" width="137" height="20" rx="3"/></g>
-          <text class="sm" x="189" y="226" text-anchor="middle">not asked</text><text class="sm" x="745" y="226" text-anchor="middle">new in L1 and fs</text><text class="sm" x="847" y="226" text-anchor="middle">GPU only</text>
-          <text class="sm" x="120" y="256">256 from APC · 256 from L1 · 512 from fs · 376 computed · one new chunk written to L1 and fs</text>
-        </svg>
-        <svg class="ph" viewBox="0 0 360 346" role="img" aria-label="R's chunks as rows. c0 came from APC, c1 from L1, c2 and c3 from fs through L1, c4 and the tail were computed. Afterwards c1 to c4 are in L1 and fs; the tail is only on the GPU.">
-          <text class="sm" x="96" y="44">came from</text>
-          <text class="b" x="286" y="20" text-anchor="middle">ended up in</text>
-          <g class="sm" text-anchor="middle"><text x="248" y="44">GPU</text><text x="286" y="44">L1</text><text x="324" y="44">fs (L2)</text></g>
-          <text class="mono" x="10" y="78">c0 · 0–255</text>
-          <rect class="fgpu" x="96" y="62" width="28" height="24" rx="4"/>
-          <text class="sm" x="130" y="73">vLLM APC</text>
-          <text class="sm" x="130" y="88">not asked</text>
-          <rect class="fgpu" x="232" y="64" width="32" height="20" rx="3"/>
-          <rect class="fmute" x="270" y="64" width="32" height="20" rx="3"/>
-          <rect class="fmute" x="308" y="64" width="32" height="20" rx="3"/>
-          <text class="mono" x="10" y="118">c1</text>
-          <rect class="fl1" x="96" y="102" width="28" height="24" rx="4"/>
-          <text class="sm" x="130" y="118">L1 hit</text>
-          <rect class="fgpu" x="232" y="104" width="32" height="20" rx="3"/>
-          <rect class="fl1" x="270" y="104" width="32" height="20" rx="3"/>
-          <rect class="fl2" x="308" y="104" width="32" height="20" rx="3"/>
-          <text class="mono" x="10" y="158">c2</text>
-          <rect class="fl2" x="96" y="142" width="28" height="24" rx="4"/>
-          <text class="sm" x="130" y="158">fs → L1 → GPU</text>
-          <rect class="fgpu" x="232" y="144" width="32" height="20" rx="3"/>
-          <rect class="fl1" x="270" y="144" width="32" height="20" rx="3"/>
-          <rect class="fl2" x="308" y="144" width="32" height="20" rx="3"/>
-          <text class="mono" x="10" y="198">c3</text>
-          <rect class="fl2" x="96" y="182" width="28" height="24" rx="4"/>
-          <text class="sm" x="130" y="198">fs → L1 → GPU</text>
-          <rect class="fgpu" x="232" y="184" width="32" height="20" rx="3"/>
-          <rect class="fl1" x="270" y="184" width="32" height="20" rx="3"/>
-          <rect class="fl2" x="308" y="184" width="32" height="20" rx="3"/>
-          <text class="mono" x="10" y="238">c4</text>
-          <rect class="fink" x="96" y="222" width="28" height="24" rx="4"/>
-          <text class="sm" x="130" y="233">prefilled</text>
-          <text class="sm" x="130" y="248">new in L1 and fs</text>
-          <rect class="fgpu" x="232" y="224" width="32" height="20" rx="3"/>
-          <rect class="fl1" x="270" y="224" width="32" height="20" rx="3"/>
-          <rect class="fl2" x="308" y="224" width="32" height="20" rx="3"/>
-          <text class="mono" x="10" y="278">tail</text>
-          <rect class="fink" x="96" y="262" width="28" height="24" rx="4"/>
-          <text class="sm" x="130" y="273">prefilled</text>
-          <text class="sm" x="130" y="288">GPU only</text>
-          <rect class="fgpu" x="232" y="264" width="32" height="20" rx="3"/>
-          <rect class="fmute" x="270" y="264" width="32" height="20" rx="3"/>
-          <rect class="fmute" x="308" y="264" width="32" height="20" rx="3"/>
-          <text class="sm" x="12" y="314">256 from APC · 256 from L1 · 512 from fs</text>
-          <text class="sm" x="12" y="332">376 computed · one new chunk written to L1 and fs</text>
-        </svg></div>
-        <figcaption>Grey: LMCache not involved. c0 never left vLLM's prefix cache. c2 and c3 stay in L1: the default prefetch policy keeps reloaded chunks.</figcaption>
-      </figure>
-      <table>
-        <tr><th>Hop</th><th>What happened to R</th><th>Chapter</th></tr>
-        <tr><td>Arrival</td><td>APC hit 256, LOOKUP for 256 to 1,280, skipped</td><td><a href="scheduler.html">2</a></td></tr>
-        <tr><td>Lookup</td><td>c1 locked in L1; c2, c3 loaded from fs; hit 1,024</td><td><a href="prefetch.html">3</a>, <a href="l2-storage.html">11</a></td></tr>
-        <tr><td>Parking</td><td>WAITING_FOR_REMOTE_KVS, blocks held, RETRIEVE planned</td><td><a href="scheduler.html">2</a></td></tr>
-        <tr><td>Load</td><td>c1 to c3 copied L1 to GPU over CUDA IPC</td><td><a href="ipc.html">4</a>, <a href="copy.html">5</a></td></tr>
-        <tr><td>Prefill</td><td>376 tokens computed, first token sampled</td><td><a href="scheduler.html">2</a></td></tr>
-        <tr><td>Save</td><td>c4 copied GPU to L1; tail not stored</td><td><a href="l1.html">10</a>, <a href="copy.html">5</a></td></tr>
-        <tr><td>Write-through</td><td>c4 written to fs in the background</td><td><a href="l2-storage.html">11</a></td></tr>
-        <tr><td>Later</td><td>L1 may evict; fs keeps c1 to c4</td><td><a href="l1.html">10</a>, <a href="l2-storage.html">11</a></td></tr>
-      </table>
-    </section>
 
   </div></div>
 
