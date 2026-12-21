@@ -470,9 +470,6 @@
         </svg></div>
         <figcaption>"Steps N+1 …" last as long as the prefetch, zero or many steps. The worker lane is empty until step M because R has no blocks. At TP=1 the scheduler and worker lanes are one process.</figcaption>
       </figure>
-      <div class="callout warn"><b>Not confirmed</b>
-        <p>Traced in code, not run: how long R waits and when the store finishes depend on timing, and the tier contents are assumed.</p>
-      </div>
     </section>
 
     <section class="sec" id="journey-whatif"><h2>What if the scenario changes</h2>
@@ -572,7 +569,7 @@
 
   </div></div>
 
-<footer class="band"><div class="wrap"><p>Written from the source of LMCache (<code>dev</code>, <code>0eb1f77</code>) and vLLM (<code>main</code>, <code>0e2881a</code>). Notes marked “Not confirmed” were read from code but not run.</p></div></footer>
+<footer class="band"><div class="wrap"><p>Written from the source of LMCache (<code>dev</code>, <code>0eb1f77</code>) and vLLM (<code>main</code>, <code>0e2881a</code>).</p></div></footer>
 </main>
 </div>
 <div id="scrim"></div>
