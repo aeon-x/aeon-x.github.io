@@ -476,7 +476,7 @@
     </section>
 
     <section class="sec" id="ipc-match"><h2>Both sides must agree</h2>
-      <p>Each side reads its own switch, off by default, and they must match: the event handle is an opaque <code>bytes</code> field with no negotiation, and a 64-byte legacy handle and an 81-byte semaphore handle can't parse each other (<a class="fref" href="#ipc-handles-fig">Figure 5</a>). <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:149</span></p>
+      <p>The server’s <code>--isolated-ipc</code> and vLLM’s <code>lmcache.mp.isolated_ipc</code> must match, because a 64-byte CUDA event handle and an 81-byte semaphore handle can’t be read as each other: with only the server isolated, the worker waits out <code>mq_timeout</code> (300 s); the other way round, it fails at once (<a class="fref" href="#ipc-handles-fig">Figure 5</a>).</p>
       <figure class="fig" id="ipc-handles-fig">
         <div class="stage">
         <svg class="dk" style="min-width:640px" viewBox="0 0 900 170" role="img" aria-label="A legacy event handle is 64 bytes; a timeline-semaphore handle is 81 bytes made of version, memory handle, slot offset and sequence">
@@ -503,8 +503,6 @@
         </div>
         <figcaption>Same field, different sizes. Registration succeeds; the first event import fails.</figcaption>
       </figure>
-      <p>If only the server has <code>--isolated-ipc</code>, it can't unpack R's 64-byte handle: it logs an error and the worker waits until <code>lmcache.mp.mq_timeout</code>, 300 s by default. The other way round, the worker raises at once on the 81-byte reply. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:133 · docs/source/mp/deployment.rst:94</span></p>
-
       <h3>Turning it on</h3>
 <pre><code># LMCache server
 lmcache server --isolated-ipc --port 5555 --l1-size-gb 60 --eviction-policy LRU
@@ -514,14 +512,6 @@ vllm serve Qwen/Qwen3-14B --kv-transfer-config \
   '{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both",
     "kv_connector_extra_config":{"lmcache.mp.port":5555,
                                  "lmcache.mp.isolated_ipc":true}}'</code></pre>
-      <table>
-        <thead><tr><th>Side</th><th>What reads the switch</th><th>Where</th></tr></thead>
-        <tbody>
-          <tr><td>Server</td><td><code>--isolated-ipc</code>; the policy is set before any backend is resolved</td><td><span class="src">multiprocess/config.py:539</span> <span class="src">multiprocess/server.py:366</span></td></tr>
-          <tr><td>vLLM adapter</td><td><code>lmcache.mp.isolated_ipc</code>, default <code>False</code></td><td><span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:153, :1438</span></td></tr>
-        </tbody>
-      </table>
-      <p>Both set it early because the backend choice is cached on first use. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:146</span></p>
     </section>
 
     <section class="sec" id="ipc-vmm"><h2>When vLLM allocates KV with VMM</h2>
