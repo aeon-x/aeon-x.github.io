@@ -316,9 +316,7 @@
     </section>
 
     <section class="sec" id="scheduler-lookup"><h2>The lookup starts where APC stops</h2>
-      <p>vLLM checks its own GPU prefix cache, <b>APC</b>, first: for R it finds c0, 256 tokens. To avoid locking and prefetching chunks vLLM already has, the scheduler passes its block-aligned APC hit to <code>get_num_new_matched_tokens</code>, and the lookup starts there, floored to a chunk boundary, since LMCache keeps whole chunks. <span class="src">vllm/v1/core/sched/scheduler.py:1283-1291 · lmcache/integration/vllm/lmcache_mp_connector.py:1601</span></p>
-      <p>R’s lookup starts at 256 and ends at the prompt floored to whole chunks, 5 × 256 = 1,280: tokens 256 to 1,280, c1 to c4. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:899, :902</span></p>
-      <p>Had APC held 384, the lookup would still start at 256 (<a class="fref" href="#scheduler-lookup-fig">Figure 3</a>). Chunks below the start are only touched, to keep them recent, not locked or prefetched. <span class="src">lmcache/v1/multiprocess/modules/lookup.py:508</span> The retrieve later skips the 128 tokens APC has, so it never writes into shared blocks. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:681</span></p>
+      <p>The lookup covers only what vLLM’s own prefix cache (<b>APC</b>) lacks, in whole chunks: for R, APC has c0, so LMCache is asked for tokens 256 to 1,280, c1 to c4 (<a class="fref" href="#scheduler-lookup-fig">Figure 3</a>).</p>
       <figure class="fig" id="scheduler-lookup-fig">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 220" role="img" aria-label="A prompt bar: the APC hit is block-aligned, the lookup starts at the chunk boundary below it, the LMCache hit ends at H, the rest is computed">
