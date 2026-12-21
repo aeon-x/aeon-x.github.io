@@ -99,23 +99,7 @@
     </section>
 
     <section class="sec" id="journey-scenario"><h2>The example</h2>
-      <p>One request, R, chosen so that each chunk takes a different path.</p>
-      <div class="callout"><b>Example scenario</b>
-        <p>A 1,400-token prompt: chunks c0 to c4 and a 120-token tail. c0, a system prompt, is in vLLM's APC; c1 is in L1; c2 and c3 were evicted from L1 but are in L2; c4 and the tail are new. vLLM runs with <code>--block-size 16</code>; without it, vLLM uses 64-token blocks unless the attention backend prefers another size. <span class="src">vLLM: vllm/config/cache.py:201 · vllm/platforms/interface.py:818</span></p>
-      </div>
-      <p>The outcome: vLLM has 256 tokens, LMCache adds c1 to c3 (768) for a hit of 1,024, and c4 stops it. vLLM computes 1,400 − 1,024 = 376 tokens (47 MiB of KV); only c4, the new full chunk, is stored.</p>
-      <table>
-        <tr><th>Setting</th><th>In this scenario</th><th>Why it matters</th></tr>
-        <tr><td>vLLM</td><td>TP=1, default connector options</td><td>One rank, one object per chunk; scheduler and worker share one process. <span class="src">vllm/config/parallel.py:1407</span></td></tr>
-        <tr><td>LMCache server</td><td>One server, one DRAM L1, <code>--eviction-policy LRU</code></td><td>Each L1 has its own store and eviction controller; one prefetch controller serves all.</td></tr>
-        <tr><td>L2</td><td>One <code>fs</code> adapter, default store and prefetch policies</td><td>Every full chunk is written through; loaded chunks stay in L1.</td></tr>
-        <tr><td>IPC</td><td><code>--isolated-ipc</code> on both sides</td><td>Event handles are 81-byte timeline-semaphore handles.</td></tr>
-        <tr><td>Tails</td><td><code>save_unfull_chunk</code> off, <code>--unfull-chunk-l1-size-gb 0</code> (defaults)</td><td>The tail is never looked up or stored.</td></tr>
-      </table>
-      <div class="callout"><b>Why the prompt has a c4</b>
-        <p>Without c4, R would store nothing: the 1,024 hit tokens count as stored, and the tail is not stored by default. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1687 · lmcache/integration/vllm/lmcache_mp_metadata.py:457</span></p>
-      </div>
-      <p><a class="fref" href="#journey-hero">Figure 3</a> steps through the whole journey; the sections after it take one hop each.</p>
+      <p>Request R has 1,400 tokens: c0 is in vLLM's APC, c1 in L1, c2 and c3 in L2, and c4 and the 120-token tail are new, so LMCache supplies 768 tokens for a 1,024-token hit and vLLM computes the last 376 (<a class="fref" href="#journey-hero">Figure 3</a>).</p>
       <figure class="scene" id="journey-hero" aria-label="One request through vLLM, the LMCache server, L1 and L2" data-pace="4200">
       <div class="stage">
         <svg class="dk" viewBox="0 0 640 480" role="img" aria-label="Map of the vLLM engine core, the LMCache server with its controllers and L1, and an fs L2 adapter. Chunks c0 to c4 and a tail of request R move between them step by step.">
