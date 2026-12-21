@@ -200,17 +200,7 @@
     </section>
 
     <section class="sec" id="scheduler-step"><h2>Token budget and running slots</h2>
-      <p>Each step builds one batch under two limits. <span class="src">vllm/v1/core/sched/scheduler.py:828, :1199-1206</span> The <b>token budget</b>, <code>max_num_batched_tokens</code>, caps the tokens all requests compute; a decode costs 1, and cached tokens cost nothing. <span class="src">vllm/config/scheduler.py:48</span> The <b>running slots</b>, <code>max_num_seqs</code>, cap the <code>running</code> queue. <span class="src">vllm/config/scheduler.py:62</span> Unset, both depend on the GPU: <span class="src">vllm/engine/arg_utils.py:3087-3118</span></p>
-      <table>
-        <thead><tr><th>GPU memory</th><th>Token budget, <code>vllm serve</code></th><th>Token budget, <code>LLM</code> class</th><th>Running slots</th></tr></thead>
-        <tbody>
-          <tr><td>≥ 160 GB (B200 class)</td><td>16,384</td><td>16,384</td><td>1,024</td></tr>
-          <tr><td>≥ 70 GB, not A100 (H100 class)</td><td>8,192</td><td>16,384</td><td>1,024</td></tr>
-          <tr><td>Anything else</td><td>2,048</td><td>8,192</td><td>256</td></tr>
-        </tbody>
-      </table>
-      <p>Running requests take budget first (each capped by <code>long_prefill_token_threshold</code> if set), then waiting requests in queue order until budget or slots run out. <b>Chunked prefill</b>, on by default, lets a long prompt take what is left and continue next step. <span class="src">vllm/v1/core/sched/scheduler.py:877, :912-917 · vllm/config/scheduler.py:166</span></p>
-      <p><b>Example step</b> on the last row’s GPU: 2,048 tokens, 256 slots. Running: 40 decodes and P, mid-prefill. Waiting: R, then B (900 tokens, nothing cached), C and D (<a class="fref" href="#scheduler-budget-scene">Figure 2</a>).</p>
+      <p>Each step has a <b>token budget</b> (<code>max_num_batched_tokens</code>; a decode costs 1, cached tokens 0) and a cap on <b>running slots</b> (<code>max_num_seqs</code>). Running requests spend it first, then waiting ones in order; R, parked while its KV loads, costs neither (<a class="fref" href="#scheduler-budget-scene">Figure 2</a>).</p>
       <figure class="scene" id="scheduler-budget-scene" aria-label="Spending the token budget of one step">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 384" role="img" aria-label="A 2,048-token budget bar filled by 40 decodes, a running prefill and a new request, while R, which has an LMCache hit, parks at no token cost">
@@ -320,18 +310,9 @@
           <li>Budget spent: C and D wait. 42 of 256 slots are used, so <b>tokens</b> are the limit; with many short requests, slots are. <span class="src">scheduler.py:1203-1206</span></li>
           <li><b>Next step:</b> if R’s load is done, R is admitted before other waiting requests and computes 1,400 − 1,024 = 376 tokens. <span class="src">scheduler.py:1209-1212</span></li>
         </ol>
-        <figcaption>One step with a 2,048-token budget: R’s hit costs nothing; B fills the rest.</figcaption>
+        <figcaption>One step, 2,048-token budget and 256 slots. Running: 40 decodes and P, mid-prefill. Waiting: R, then B (900 tokens, nothing cached), C and D.</figcaption>
       </figure>
-      <p>Without LMCache, R would compute 1,400 − 256 = 1,144 tokens and hold a slot from its first step. With the hit it uses no budget or slot while loading, then 376 tokens. It still holds blocks for its first 1,024 tokens (APC’s 256 shared, 768 new), admission first checks that all 1,400 fit (<code>scheduler_reserve_full_isl</code>, on by default), and it starts at least one step later. <span class="src">vllm/v1/core/sched/scheduler.py:1643 · vllm/v1/core/kv_cache_manager.py:586 · vllm/config/scheduler.py:232</span></p>
-      <h3>What stops admission</h3>
-      <p>Admission of waiting requests ends at the first of these. The second and third stop it before LMCache is asked (<a href="#scheduler-practice">Latency and hit rate</a>).</p>
-      <ol class="flow">
-        <li><div><b>A running request was preempted this step</b> (out of KV blocks): nothing is admitted. Waiting requests never preempt running ones. <span class="src">vllm/v1/core/sched/scheduler.py:1169-1170</span></div></li>
-        <li><div><b>Running slots are full</b> (<code>len(running) ≥ max_num_active_seqs</code>, default <code>max_num_seqs</code>), checked before the lookup. <span class="src">scheduler.py:154, :1201-1206</span></div></li>
-        <li><div><b>The token budget is spent</b>, also checked before the lookup. <span class="src">scheduler.py:1203-1206</span></div></li>
-        <li><div><b>The head request cannot get KV blocks</b>; those behind it wait too. A hit must also fit beside blocks reserved by other in-flight loads, so loads cannot fill the cache and deadlock. <span class="src">scheduler.py:1629-1638, :1664-1672</span></div></li>
-        <li><div><b><code>--max-async-kv-loads-per-step</code> is reached</b> (off by default; counts LMCache loads). The request waits at the head of <code>waiting</code> and admission stops for this step. <span class="src">scheduler.py:1457-1466, :1734</span></div></li>
-      </ol>
+      <p>Admission stops when the budget or slots run out, a running request was preempted this step, or the next request can’t get KV blocks.</p>
     </section>
 
     <section class="sec" id="scheduler-lookup"><h2>The lookup starts where APC stops</h2>
