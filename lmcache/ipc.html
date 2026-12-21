@@ -103,10 +103,8 @@
       <p>Two switches, <code>isolated_ipc</code> and <code>use_vmm_api</code> (both off by default), choose how each is built (next section).</p>
     </section>
 
-    <section class="sec" id="ipc-isolated"><h2>/dev/shm or the driver</h2>
-      <p>By default the memory IPC uses PyTorch's <code>CudaIPCWrapper</code> (<code>storage._share_cuda_()</code>, <code>_new_shared_cuda()</code>) and the event IPC uses CUDA interprocess events. <span class="src">platform/devices/cuda/ipc_wrapper.py:160, :207</span></p>
-      <p>Both need a shared <code>/dev/shm</code>: PyTorch keeps its IPC refcount there, and CUDA event handles resolve only when both processes share that tmpfs (seen with driver 580, CUDA 13). <span class="src">platform/devices/cuda/ipc_wrapper.py:224 · docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:8</span> Containers get a private one, so the default needs <code>--ipc host</code> in Docker, or <code>hostIPC: true</code> or a shared mount on Kubernetes. <span class="src">docs/source/mp/deployment.rst:99</span></p>
-      <p>Plain IPC <i>memory</i> handles meet in the kernel driver instead, so they work between containers that share only the GPUs. <span class="src">platform/devices/cuda/timeline_semaphore_event_ipc.py:6</span> <b>Isolated IPC</b> builds both on them (<a class="fref" href="#ipc-shm-fig">Figure 1</a>): <code>RawCudaIPCWrapper</code> calls <code>cudaIpcGetMemHandle</code> itself, and the event becomes a timeline semaphore in shared GPU memory (<a href="#ipc-semaphore">An event built from memory</a>).</p>
+    <section class="sec" id="ipc-isolated"><h2>Default vs isolated IPC</h2>
+      <p>By default both processes need a shared <code>/dev/shm</code>, because PyTorch’s memory sharing and CUDA’s event handles depend on it; isolated IPC (<code>isolated_ipc</code>) goes through the GPU driver instead, so the two containers share only the GPUs (<a class="fref" href="#ipc-shm-fig">Figure 2</a>).</p>
       <figure class="fig" id="ipc-shm-fig">
         <div class="stage">
         <svg class="dk" style="min-width:640px" viewBox="0 0 900 300" role="img" aria-label="Legacy mode: both containers share the host's /dev/shm and the GPU. Isolated mode: each container has a private /dev/shm and they share only the GPU and its driver">
@@ -164,14 +162,11 @@
           <tr><td>Memory IPC</td><td><code>CudaIPCWrapper</code> (PyTorch storage IPC)</td><td><code>RawCudaIPCWrapper</code> (driver IPC handle + offset)</td></tr>
           <tr><td>Event IPC</td><td><code>DefaultEventIPCBackend</code>, 64-byte handles</td><td><code>TimelineSemaphoreEventIPCBackend</code>, 81-byte handles</td></tr>
           <tr><td>Needs from the host</td><td>Shared <code>/dev/shm</code> (<code>--ipc host</code> or <code>hostIPC: true</code>)</td><td>Same GPUs only</td></tr>
-          <tr><td>Selected at</td><td colspan="2"><span class="src">platform/devices/cuda/__init__.py:28</span> (events), <span class="src">:59</span> (memory)</td></tr>
         </tbody>
       </table>
 
       <h3>Memory IPC: base, offset, one mapping</h3>
-      <p>An IPC handle covers a whole allocation, and a tensor usually sits inside a larger one. So <code>RawCudaIPCWrapper</code> finds the base with <code>cuMemGetAddressRange</code>, exports it, and ships the tensor's byte offset. <span class="src">platform/devices/cuda/ipc_wrapper.py:246, :293, :303</span></p>
-      <p><code>RegisterKvCache</code> carries one wrapper per layer: 32 for Llama-3.1-8B. <span class="src">platform/kv_wrap.py:50</span> On vLLM <code>main</code> all layers share one allocation (<a href="copy.html#copy-gpu">Chapter 4</a>), so 32 wrappers name one allocation at 32 offsets. The driver maps an allocation once per process and one close unmaps it for all, so the server counts opens and unmaps on the last close. <span class="src">platform/devices/cuda/ipc_wrapper.py:366, :405 · docs/design/v1/platform/devices/cuda/ipc_wrapper.md:73</span></p>
-      <p><code>VmmCudaIPCWrapper</code> takes over when <code>use_vmm_api</code> is on (<a href="#ipc-vmm">When vLLM allocates KV with VMM</a>). The server decodes all three wire tags whatever its own policy (<a class="fref" href="#ipc-wrappers-fig">Figure 2</a>), so the memory IPC tolerates a mismatch; the event IPC does not (<a href="#ipc-match">Both sides must agree</a>).</p>
+      <p>An IPC handle covers a whole allocation, so <code>RawCudaIPCWrapper</code> exports the allocation’s base and sends each tensor’s offset: Llama-3.1-8B’s 32 per-layer tensors become one allocation at 32 offsets. A third wrapper, <code>VmmCudaIPCWrapper</code>, is used when <code>use_vmm_api</code> is on (<a class="fref" href="#ipc-wrappers-fig">Figure 3</a>).</p>
       <figure class="fig" id="ipc-wrappers-fig">
         <div class="stage">
         <svg class="dk" style="min-width:640px" viewBox="0 0 900 314" role="img" aria-label="Three KV memory wrappers: how the worker exports, the wire tag, how the server imports, and what each needs">
