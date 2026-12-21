@@ -87,7 +87,6 @@ table{border-collapse:collapse;width:100%;font-size:14.5px;line-height:1.6;backg
 th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--rule);vertical-align:top;color:var(--text)}
 th{background:var(--tint);color:var(--ink);font-weight:600;font-size:14px}
 td code,th code{overflow-wrap:normal;word-break:normal}
-caption{caption-side:top;text-align:left;font-weight:600;color:var(--ink);font-size:14.5px;padding:10px 12px 8px}
 tr:last-child td{border-bottom:0}
 .tbl{margin:20px 0;border-radius:10px;overflow:hidden;border:1px solid var(--rule)}
 pre{background:var(--tint);color:var(--ink);padding:14px 16px;border-radius:10px;border:1px solid var(--rule);margin:0;font:13.5px/1.7 var(--mono)}

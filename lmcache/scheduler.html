@@ -509,16 +509,6 @@
     </section>
 
     <section class="sec" id="scheduler-states"><h2>Parking a request with a hit</h2>
-      <table>
-        <caption>Request queues</caption>
-        <thead><tr><th>Name</th><th>Holds</th><th>Source</th></tr></thead>
-        <tbody>
-          <tr><td><code>waiting</code></td><td>New, skipped and preempted requests</td><td><span class="src">vllm/v1/core/sched/scheduler.py:262</span></td></tr>
-          <tr><td><code>kv_holding_waiting</code></td><td>Waiting requests that already hold KV blocks, such as R while its load runs. Drained first.</td><td><span class="src">:266</span></td></tr>
-          <tr><td><code>async_kv_waiting</code></td><td>Requests that may load KV asynchronously, kept apart only when one of the opt-in load limits is set (see <a href="#scheduler-unused">Scheduler options LMCache does not use</a>)</td><td><span class="src">:269, :3172</span></td></tr>
-          <tr><td><code>finished_recving_kv_req_ids</code></td><td>IDs of loads the workers reported finished (a set)</td><td><span class="src">:294</span></td></tr>
-        </tbody>
-      </table>
       <figure class="scene" id="scheduler-life" data-pace="3600" aria-label="Request states for one request with an L2 hit, from arrival to finish">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 420" role="img" aria-label="State diagram of WAITING, WAITING_FOR_REMOTE_KVS, RUNNING, PREEMPTED and FINISHED, above a bar showing which prompt tokens come from APC, LMCache and prefill">
