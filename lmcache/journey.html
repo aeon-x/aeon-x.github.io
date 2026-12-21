@@ -73,8 +73,7 @@
     </section>
 
     <section class="sec" id="journey-chunks"><h2>Chunks and chained hashes</h2>
-      <p>LMCache stores one object per <b>chunk</b>, 256 tokens by default. <span class="src">multiprocess/config.py:52</span> Per-prompt keys would miss shared prefixes; per-token keys would mean millions of tiny objects. A chunk spans 16 of vLLM's 16-token blocks here (<a href="copy.html">Chapter 5</a>). The code does not say why 256; a larger chunk means fewer keys and larger reads, but a coarser hit.</p>
-      <p>Chunk <i>i</i>'s hash is <b>chained</b>: computed from its tokens and chunk <i>i</i>−1's hash, so it names the whole prefix up to its end (<a class="fref" href="#journey-chain">Figure 2</a>). <span class="src">common/token_hasher.py:230, :246</span></p>
+      <p>LMCache stores KV in 256-token <b>chunks</b> (32 MiB each here), each keyed by a hash <b>chained</b> from the previous chunk's, so a key names the whole prefix up to its end and a hit stops at the first missing chunk (<a class="fref" href="#journey-chain">Figure 2</a>).</p>
       <figure class="fig narrow" id="journey-chain">
         <svg viewBox="0 0 480 156" role="img" aria-label="The prompt's five full chunks c0 to c4, each with a hash h0 to h4. Each hash is computed from the previous hash and the chunk's tokens. The 120-token tail has no key.">
           <g class="mono" text-anchor="middle">
@@ -97,11 +96,6 @@
         </svg>
         <figcaption>R's 1,400 tokens: five 256-token chunks and a 120-token tail. h3 names tokens 0 to 1,023, not just c3's. The tail gets no key by default.</figcaption>
       </figure>
-      <ul>
-        <li><b>A hit is a prefix.</b> vLLM asks for one number of leading tokens, so chunks are checked in order up to the first miss. With c1, c2 and c4 but not c3, the hit ends after c2.</li>
-        <li><b>The tail is left out.</b> 1,400 = 5 × 256 + 120. The 120-token <b>unfull chunk</b> is not looked up or stored by default (<code>save_unfull_chunk</code> off), so vLLM always computes it. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:660</span></li>
-      </ul>
-      <p>A chunk is 256 × 128 KiB = 32 MiB. Its <code>ObjectKey</code> also carries the model, TP world size and rank (<a href="l2-storage.html#l2-storage-object">Chapter 11</a>).</p>
     </section>
 
     <section class="sec" id="journey-scenario"><h2>The example</h2>
