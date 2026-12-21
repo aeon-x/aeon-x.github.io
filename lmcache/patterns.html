@@ -32,7 +32,7 @@
   <div class="band"><div class="wrap">
 
     <section class="sec" id="patterns-parts"><h2>What varies, what stays</h2>
-      <p>c4 went from vLLM’s GPU into L1, then in the background to an <code>fs</code> directory (<a href="journey.html#journey-save">Save</a>, <a href="journey.html#journey-l2">Write-through</a>). Another deployment changes almost every box (S3 for <code>fs</code>, Device-DAX for DRAM, CacheBlend on), but the steps stay: reserve, copy, admit, pick targets, write.</p>
+      <p>c4 went from vLLM’s GPU into L1, then in the background to an <code>fs</code> directory (<a href="journey.html#journey-hero">Save</a>, <a href="journey.html#journey-hero">Write-through</a>). Another deployment changes almost every box (S3 for <code>fs</code>, Device-DAX for DRAM, CacheBlend on), but the steps stay: reserve, copy, admit, pick targets, write.</p>
       <p>A class branching on 22 backend names would change with every backend and import every client library. So each varying part sits behind an interface that the fixed path calls. The pattern names (Gang of Four, <i>Design Patterns</i>) are this guide’s; the code does not use them.</p>
       <p>In vLLM, <code>LMCacheMPConnector</code> drives a scheduler adapter (lookups) and a worker adapter (KV transfer); vLLM prefers the copy in the installed <code>lmcache</code> package. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:630 · vllm_multi_process_adapter.py:607, :1346 · vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py:2343</span></p>
       <p>c4’s STORE then crosses the server as in <a class="fref" href="#patterns-hero">Figure 1</a>. The module that answers it, <code>LMCacheDrivenTransferModule</code>, calls only <code>reserve_write</code> and <code>finish_write</code> on the <code>StorageManager</code>, a facade over the L1 managers, L2 adapters and controllers. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:984 · distributed/storage_manager.py:127, :285, :349</span> The default write policy gives a full chunk to the first L1: R’s only one, DRAM. <span class="src">distributed/storage_controllers/write_policy.py:103</span></p>
@@ -318,7 +318,7 @@
     </section>
 
     <section class="sec" id="patterns-adapter"><h2>Adding a backend</h2>
-      <p>One controller thread drives every backend: the store controller writes c4 to <code>fs</code>, the prefetch controller loaded c2 and c3 from it (<a href="journey.html#journey-lookup">Lookup</a>). With a blocking <code>store()</code>, a slow S3 upload would hold up the <code>fs</code> write behind it.</p>
+      <p>One controller thread drives every backend: the store controller writes c4 to <code>fs</code>, the prefetch controller loaded c2 and c3 from it (<a href="journey.html#journey-hero">Lookup</a>). With a blocking <code>store()</code>, a slow S3 upload would hold up the <code>fs</code> write behind it.</p>
       <p>So the contract never blocks: <span class="src">distributed/l2_adapters/base.py:103</span></p>
       <ol class="flow">
         <li><p><b>Submit.</b> <code>submit_store_task(keys, objects)</code> returns a task id at once; <code>fs</code> does the write on its own asyncio thread. <span class="src">distributed/l2_adapters/fs_l2_adapter.py:339, :309</span></p></li>
@@ -467,7 +467,7 @@
       <p>The store controller must decide which adapters get c4 and whether L1 keeps it. Hard-coded answers would force a fork to make L1 a write buffer.</p>
       <p>Each such choice is a <b>strategy</b>, picked at startup. <code>StorePolicy.select_store_targets</code> runs when a store is submitted, <code>select_l1_deletions</code> when it succeeds. <span class="src">distributed/storage_controllers/store_policy.py:19 · store_controller.py:712, :911</span> For c4:</p>
       <ul>
-        <li>Default: <code>select_store_targets([c4], [fs])</code> returns <code>{fs: [c4]}</code>, every key to every adapter. <span class="src">distributed/storage_controllers/store_policy.py:128, :149</span> <code>select_l1_deletions</code> returns nothing, so c4 stays until evicted (<a href="journey.html#journey-later">Later</a>).</li>
+        <li>Default: <code>select_store_targets([c4], [fs])</code> returns <code>{fs: [c4]}</code>, every key to every adapter. <span class="src">distributed/storage_controllers/store_policy.py:128, :149</span> <code>select_l1_deletions</code> returns nothing, so c4 stays until evicted (<a href="journey.html#journey-hero">Later</a>).</li>
         <li><code>--l2-store-policy skip_l1</code>: <code>BufferOnlyStorePolicy</code> picks the same targets but returns <code>[c4]</code> for deletion once <code>fs</code> has it. Its docstring pairs it with the <code>noop</code> eviction policy, since L1 is then only a write buffer. <span class="src">store_policy.py:169, :197</span></li>
       </ul>
       <p>Policies are found through a <b>registry</b>: <code>register_store_policy(name, cls)</code> at import, <code>create_store_policy</code> at storage-manager build; an unknown name fails at startup. A new policy is one class and one call, imported before the storage manager is built. <span class="src">store_policy.py:82, :105</span></p>

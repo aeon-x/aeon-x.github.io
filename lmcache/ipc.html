@@ -312,7 +312,7 @@
         <li><p><b>Reply.</b> The server records on its copy stream (slot 4 after the copy) and returns that handle; the worker waits on it before c4's blocks are reused.</p></li>
       </ol>
       <p>gRPC carried 16 block IDs and two 81-byte handles. The KV and both semaphore buffers were opened through the driver.</p>
-      <p>The load of c1 to c3 runs in reverse: the worker records in <code>bind_connector_metadata</code>, before the forward pass, and sends <code>Retrieve</code> with 48 block IDs; vLLM reads them after the server's event (<a href="journey.html#journey-load">Chapter 1</a>). <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1143</span></p>
+      <p>The load of c1 to c3 runs in reverse: the worker records in <code>bind_connector_metadata</code>, before the forward pass, and sends <code>Retrieve</code> with 48 block IDs; vLLM reads them after the server's event (<a href="journey.html#journey-hero">Chapter 1</a>). <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1143</span></p>
       <figure class="scene" id="ipc-hero" data-pace="3800" aria-label="One store under isolated IPC">
       <div class="stage">
         <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="The vLLM worker sends block IDs and an event handle over gRPC; the LMCache server waits on the event in GPU memory, copies the block from the mapped KV cache into L1 and replies with its own event handle">

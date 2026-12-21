@@ -127,7 +127,7 @@
       <h3>What the object holds</h3>
       <p>The chunk’s KV exactly as L1 holds it. In <a href="copy.html#copy-object">Chapter 5</a>’s model: 256 tokens × 32 layers × 2 (K, V) × 8 heads × 128 × 2 bytes = 33,554,432 bytes, 32 MiB per file.</p>
       <p>The adapter never sees the shape: a load fills caller-sized buffers with whole objects. <span class="src">distributed/l2_adapters/base.py:319</span> Two things change the bytes: <code>raw_block</code> writes a 24-byte header (magic <code>LMCBLK01</code>, slot identity, payload length) in a 4,096-byte region per slot, <span class="src">distributed/l2_adapters/raw_block_l2_adapter.py:232 · raw_block/core.py:1602</span> and a <b>serde</b> on an adapter (<code>fp8</code>, <code>turboquant</code>, <code>aesgcm</code>) rewrites them between L1 and the adapter. <span class="src">distributed/l2_adapters/serde_wrapper.py:1</span></p>
-      <p>R’s 120-token tail never reaches L2: by default it is not saved to L1 (<a href="journey.html#journey-save">Chapter 1</a>), and where tails are saved the store controller drops them, since lookups read partial chunks from L1 only. <span class="src">distributed/api.py:884 · distributed/storage_controllers/store_controller.py:658</span></p>
+      <p>R’s 120-token tail never reaches L2: by default it is not saved to L1 (<a href="journey.html#journey-hero">Chapter 1</a>), and where tails are saved the store controller drops them, since lookups read partial chunks from L1 only. <span class="src">distributed/api.py:884 · distributed/storage_controllers/store_controller.py:658</span></p>
     </section>
 
     <section class="sec" id="l2-storage-backends"><h2>One interface, 22 backends</h2>
@@ -236,7 +236,7 @@
         <figcaption>The store side of the adapter contract.</figcaption>
       </figure>
       <p>A store succeeds or fails as a whole task; lookup-and-lock and load report per key, so a prefetch can use a partial prefix (<a href="prefetch.html#prefetch-fetching">Chapter 3</a>). The lock keeps L2 eviction off a key until its load. Adapters must be thread-safe. <span class="src">distributed/l2_adapters/base.py:85, :275, :319, :345</span></p>
-      <p><b>For R</b>: c4 is one store task to <code>fs</code>; c2 and c3 came back by lookup-and-lock, then load (<a href="journey.html#journey-lookup">Chapter 1</a>).</p>
+      <p><b>For R</b>: c4 is one store task to <code>fs</code>; c2 and c3 came back by lookup-and-lock, then load (<a href="journey.html#journey-hero">Chapter 1</a>).</p>
 
       <h3>Where the bytes go</h3>
       <p>22 adapter types are registered, including the test doubles <code>mock</code> and <code>fault_inject</code>; they differ only in where bytes go (<a class="fref" href="#l2-adapters">Figure 3</a>).</p>
@@ -621,7 +621,7 @@
     </section>
 
     <section class="sec" id="l2-storage-evict"><h2>Bounding L2</h2>
-      <p>Write-through means L2 only grows: <code>fs</code> holds R’s c1 to c4, 128 MiB (<a href="journey.html#journey-later">Chapter 1</a>); a thousand prompts with one new chunk each add 31 GiB.</p>
+      <p>Write-through means L2 only grows: <code>fs</code> holds R’s c1 to c4, 128 MiB (<a href="journey.html#journey-hero">Chapter 1</a>); a thousand prompts with one new chunk each add 31 GiB.</p>
       <p>L2 evicts only if an adapter spec has an <code>eviction</code> block: <code>LRU</code>, <code>ARC</code>, <code>FIFO</code>, <code>IsolatedLRU</code> or <code>noop</code>, with L1’s defaults (start at 0.8 full, evict 0.2). One thread checks those adapters once per second. <span class="src">distributed/l2_adapters/config.py:175 · distributed/config.py:577 · storage_controllers/eviction_controller.py:305</span></p>
       <p>Bytes are counted per adapter and per salt, <span class="src">distributed/l2_adapters/base.py:426</span> but <b>global eviction</b> needs a declared <code>max_capacity_gb</code> and skips (with a warning) adapters without one. <span class="src">eviction_controller.py:319 · distributed/storage_manager.py:1701</span> <code>fs</code> declares none, so an <code>LRU</code> block on R’s <code>fs</code> never evicts and the disk fills. <span class="src">fs_l2_adapter.py:459</span></p>
       <p><b>Per-tenant eviction</b> (<code>IsolatedLRU</code>) needs no capacity: it trims each salt to its HTTP-set quota from that salt’s LRU list. No quota means a limit of 0. <span class="src">eviction_controller.py:347, :375 · distributed/quota_manager.py:86</span> R is unsalted (<code>""</code>), so without <code>PUT /quota/_default</code> its chunks are deleted within about a second. <span class="src">multiprocess/http_apis/quota_api.py:31</span></p>
