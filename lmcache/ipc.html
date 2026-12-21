@@ -223,17 +223,7 @@
     </section>
 
     <section class="sec" id="ipc-semaphore"><h2>An event built from memory</h2>
-      <p>Under isolated IPC the event must cross through a memory handle alone. Two driver stream operations allow it: <code>cuStreamWriteValue64</code> writes a 64-bit value when the stream reaches it, and <code>cuStreamWaitValue64</code> holds a stream until a value passes a test such as ≥ <i>n</i>. On memory both processes map, that is a <b>timeline semaphore</b>: a counter that only grows, as in Vulkan and Direct3D 12. <span class="src">platform/devices/cuda/timeline_semaphore_event_ipc.py:11</span></p>
-      <p><code>TimelineSemaphoreEventIPCBackend</code> (<a class="fref" href="#ipc-sem">Figure 3</a>):</p>
-      <ol class="flow">
-        <li><p><b>Buffer.</b> One per process per GPU: 4,096 slots × 8 bytes = 32 KiB, exported once. Slot 0 is for <code>check_event_support</code>, which probes with a real write and wait at registration, because the device attribute reads 0 on drivers where the calls work. <span class="src">platform/devices/cuda/timeline_semaphore_event_ipc.py:70, :245</span></p></li>
-        <li><p><b>Record.</b> A stream gets its own slot on first record; each record bumps the slot's sequence and enqueues <code>cuStreamWriteValue64(slot, seq)</code>. <span class="src">:154, :301</span></p></li>
-        <li><p><b>Export.</b> Version, the buffer's 64-byte handle, slot offset and sequence, packed <code>!B64sQQ</code>: 1 + 64 + 8 + 8 = 81 bytes, self-contained. <span class="src">:77, :352</span></p></li>
-        <li><p><b>Import.</b> Open the peer's buffer once and cache the mapping. <span class="src">:381</span></p></li>
-        <li><p><b>Wait.</b> Enqueue <code>cuStreamWaitValue64(slot, seq, GEQ)</code> on the importer's stream. <span class="src">:194</span></p></li>
-      </ol>
-      <p><b>One slot per stream</b>, because a stream runs in order, so its slot only grows: a wait for 7 is also met by 8, correctly. A shared slot could get 9 from a fast stream before 8 from a slow one, releasing a waiter on 8 early. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:33</span></p>
-      <p><b>64 bits</b>, because at 10,000 records a second a 32-bit counter wraps after 2<sup>32</sup> ÷ 10,000 ≈ 430,000 s, about 5 days; 64 bits costs the same and lasts tens of millions of years. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:38</span></p>
+      <p>Under isolated IPC a CUDA event can’t cross, so LMCache builds one from shared GPU memory: the recording stream writes a growing number into a slot (<code>cuStreamWriteValue64</code>), and the peer’s stream waits until the slot reaches it (<code>cuStreamWaitValue64</code>), a <b>timeline semaphore</b> (<a class="fref" href="#ipc-sem">Figure 4</a>).</p>
       <figure class="scene" id="ipc-sem" data-pace="3800" aria-label="How a timeline-semaphore event is recorded, exported, imported and waited on">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 370" role="img" aria-label="The worker writes a sequence number into its slot of a GPU semaphore buffer; the handle packs the buffer's IPC handle, the slot offset and the sequence; the server maps the buffer once and waits until the slot reaches the sequence">
@@ -335,13 +325,7 @@
         </ol>
         <figcaption>One semaphore event: only the 81-byte handle crosses gRPC.</figcaption>
       </figure>
-      <p>The calls mirror CUDA events (<code>record_event</code>, <code>export_event</code>, <code>import_event</code>, <code>wait_event</code>; a never-recorded event is complete). One difference: a handle snapshots the sequence at export, but LMCache exports each event once, right after recording it. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:88</span></p>
-      <p>Blocking a CPU thread (<code>synchronize_event</code>) waits on a private stream and synchronizes it: about 20 µs on an H200, against about 10 µs for a CUDA event. <span class="src">platform/devices/cuda/timeline_semaphore_event_ipc.py:502 · docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:135</span></p>
-      <div class="bars">
-        <div><span>CUDA event</span><i style="width:50%"></i></div>
-        <div><span>Timeline semaphore</span><i class="a" style="width:100%"></i></div>
-      </div>
-      <div class="callout warn"><b>Not confirmed</b><p>The 10 µs and 20 µs figures are from the design notes, not measured here.</p></div>
+      <p>Each stream gets its own slot, so its number only grows and a wait for 7 is also met by 8.</p>
     </section>
 
     <section class="sec" id="ipc-walk"><h2>The store of c4</h2>
