@@ -519,7 +519,7 @@
           <tr><td><code>finished_recving_kv_req_ids</code></td><td>IDs of loads the workers reported finished (a set)</td><td><span class="src">:294</span></td></tr>
         </tbody>
       </table>
-      <p>On a hit, vLLM allocates R’s blocks, schedules 0 tokens and parks R as <code>WAITING_FOR_REMOTE_KVS</code> while the worker copies the KV in; when the copy finishes, R is admitted with 1,024 tokens cached and computes only the last 376 (<a class="fref" href="#scheduler-life">Figure 5</a>).</p>
+      <p>R moves from <code>waiting</code> to <code>kv_holding_waiting</code> when its load starts, and is admitted from there once its ID appears in <code>finished_recving_kv_req_ids</code> (<a class="fref" href="#scheduler-life">Figure 5</a>).</p>
       <figure class="scene" id="scheduler-life" data-pace="3600" aria-label="Request states for one request with an L2 hit, from arrival to finish">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 420" role="img" aria-label="State diagram of WAITING, WAITING_FOR_REMOTE_KVS, RUNNING, PREEMPTED and FINISHED, above a bar showing which prompt tokens come from APC, LMCache and prefill">
