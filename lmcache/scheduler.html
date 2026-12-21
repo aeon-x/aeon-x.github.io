@@ -374,10 +374,7 @@
     </section>
 
     <section class="sec" id="scheduler-poll"><h2>A lookup that never blocks</h2>
-      <p>Waiting for the reply would put a server round trip on the scheduler thread, <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:913</span> and R’s true hit depends on reading c2 and c3 from L2. So the exchange is two messages, and the scheduler waits for neither.</p>
-      <p><b>LOOKUP</b> makes the server lock what is in L1 (c1) and start a <b>prefetch job</b> for what is only in L2 (c2, c3); its reply carries no count. <span class="src">lmcache/v1/multiprocess/modules/lookup.py:349</span> <b>QUERY_PREFETCH_STATUS</b> gets <code>None</code> while the job runs, then the hit count, exactly once. <span class="src">lmcache/v1/multiprocess/modules/lookup.py:613</span></p>
-      <p>In vLLM, one <code>LookupState</code> per request runs this with every server, in callbacks off the scheduler thread, sending at most one new query per check; the hit is the minimum across servers. <span class="src">lmcache/integration/vllm/mp_lookup_state.py:69-96</span></p>
-      <p>While any server is pending, <code>check_lookup_result</code> returns <code>None</code>, <code>get_num_new_matched_tokens</code> returns <code>(None, True)</code>, and <code>skip_request</code> puts R back at the front of <code>waiting</code>; admission moves on to B (<a class="fref" href="#scheduler-poll-scene">Figure 4</a>). <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:929 · vllm/v1/core/sched/scheduler.py:1300-1305, :1828</span></p>
+      <p>vLLM checks LMCache once per step without waiting: while LMCache prefetches R’s chunks from L2 into L1, R is skipped and B goes ahead; once they are in L1, R gets its 768-token hit and is parked (<a class="fref" href="#scheduler-poll-scene">Figure 4</a>).</p>
       <figure class="scene" id="scheduler-poll-scene" data-pace="3800" aria-label="How vLLM learns about an LMCache hit across scheduler steps">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 330" role="img" aria-label="Swimlanes for the scheduler thread, background reply callbacks and the LMCache server across three scheduler steps: LOOKUP goes out, status queries return None while the prefetch runs, then the hit count arrives and the request is parked">
@@ -509,8 +506,6 @@
         </ol>
         <figcaption>R’s hit across scheduler steps. The scheduler reads only results a callback has stored; the wait lasts as long as the L2 read.</figcaption>
       </figure>
-      <p>Reporting only after the prefetch means a hit is in L1 and locked, so the RETRIEVE never waits on L2. <code>lmcache.mp.nonblocking_lookup_status</code> (default on) keeps checks from waiting; set to false, a check waits for replies in flight. <code>lmcache.mp.mq_timeout</code> defaults to 300 s. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:133-138, :929</span></p>
-      <p class="meta">Paths in this section without a prefix are under <code>lmcache/integration/vllm/</code>.</p>
     </section>
 
     <section class="sec" id="scheduler-states"><h2>Parking a request with a hit</h2>
