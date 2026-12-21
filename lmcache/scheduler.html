@@ -33,7 +33,7 @@
 
     <section class="sec" id="scheduler-why"><h2>Why the scheduler never waits for LMCache</h2>
       <p>vLLM’s scheduler plans each <b>step</b> for all running requests at once, so if it waited for LMCache, every request would stall. Loading KV from L1 or L2 takes unpredictable time, so the scheduler <a href="#scheduler-poll">asks without blocking</a>, <a href="#scheduler-states">parks a request with a hit</a>, has the worker <a href="#scheduler-hooks">copy the KV in</a> beside the forward pass, then lets the request compute only the rest.</p>
-      <p><b>Example.</b> As in <a href="journey.html#journey-scenario">Chapter 1</a>, R is a 1,400-token prompt in 256-token chunks: c0 to c4 and a 120-token tail. c0 is in vLLM’s GPU prefix cache, c1 in L1, c2 and c3 only in L2, and c4 and the tail are new: 256 on the GPU + 768 loaded + 376 computed = 1,400 (<a class="fref" href="#scheduler-hero">Figure 1</a>).</p>
+      <p><b>Example.</b> <a href="journey.html#journey-scenario">Chapter 1</a>’s R: 1,400 tokens = 256 from vLLM’s prefix cache + 768 loaded from LMCache + 376 computed (<a class="fref" href="#scheduler-hero">Figure 1</a>).</p>
       <figure class="scene" id="scheduler-hero" data-pace="3800" aria-label="One request with an LMCache hit, from the waiting queue to running">
         <div class="stage">
           <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="A request moves from waiting, through admission and an LMCache lookup, is parked in kv_holding_waiting while the worker loads its KV, then runs">
