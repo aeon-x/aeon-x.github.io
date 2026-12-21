@@ -363,7 +363,7 @@
             <rect class="bx" x="10" y="227" width="14" height="14" rx="3"/><text class="sm" x="30" y="239">prefilled by vLLM</text>
           </svg>
         </div>
-        <figcaption>APC holds 384: the lookup starts at 256, so c1 is locked though APC has its first 128 tokens; c0 is only touched. If the APC hit later shrinks below the start, LMCache looks up again from token 0. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1601, :1646</span></figcaption>
+        <figcaption>APC holds 384, but the lookup starts at the chunk boundary, 256.</figcaption>
       </figure>
       <p>LMCache counts its hit from token 0, so the connector reports 1,024 − 256 = <b>768</b> beyond APC. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1692</span></p>
       <div class="callout"><b>Every LMCache hit is an async load</b>
