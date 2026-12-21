@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Isolated IPC: how the server reaches the KV cache of vLLM · LMCache explained</title>
+<title>CUDA IPC: how the server reaches vLLM’s KV cache · LMCache explained</title>
 <meta name="description" content="How the LMCache server maps the KV cache of vLLM and orders its copies across processes, why the default setup needs a shared /dev/shm, and how isolated IPC builds both on driver memory handles so the two containers share only the GPU.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -23,7 +23,7 @@
 <div class="ch-hero band"><div class="wrap">
     <div>
       <div class="kicker">Chapter 3</div>
-      <h1>Isolated IPC: how the server reaches vLLM's KV cache</h1>
+      <h1>CUDA IPC: how the server reaches vLLM's KV cache</h1>
       <p class="lede">What crosses the wire when R stores c4, and how isolated IPC lets the server reach vLLM's KV cache when the two containers share only the GPU.</p>
       <nav class="onpage" aria-label="On this page"></nav>
     </div>

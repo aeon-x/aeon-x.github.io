@@ -30,7 +30,7 @@ window.SITE_NAV = {
       {
        "href": "lmcache/ipc.html",
        "num": 3,
-       "title": "Isolated IPC: how the server reaches vLLM's KV cache",
+       "title": "CUDA IPC: how the server reaches vLLM's KV cache",
        "blurb": "How the server maps vLLM's KV and orders copies with GPU events, with and without /dev/shm."
       },
       {
