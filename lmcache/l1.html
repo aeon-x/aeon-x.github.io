@@ -31,10 +31,10 @@
   <div class="band"><div class="wrap">
 
     <section class="sec" id="l1-new"><h2>Who touches L1</h2>
-      <p>L1 is the server’s host memory, pinned DRAM by default. Each <b>object</b> holds one chunk of KV for one rank under an <code>ObjectKey</code>; a full 256-token chunk is 32 MiB (<a href="copy.html#copy-object">Chapter 5</a>).</p>
+      <p>L1 is the server’s host memory, pinned DRAM by default. Each <b>object</b> holds one chunk of KV for one rank under an <code>ObjectKey</code>; a full 256-token chunk is 32 MiB (<a href="copy.html#copy-object">Chapter 4</a>).</p>
       <p>A dictionary behind one mutex would fail four ways:</p>
       <ul>
-        <li><b>Slow writers:</b> the GPU copy is asynchronous (<a href="copy.html#copy-store">Chapter 5</a>), so a key visible at allocation could serve half-written KV.</li>
+        <li><b>Slow writers:</b> the GPU copy is asynchronous (<a href="copy.html#copy-store">Chapter 4</a>), so a key visible at allocation could serve half-written KV.</li>
         <li><b>Long readers:</b> a retrieve or L2 write uses a buffer long after lookup; freed early, its bytes could go to a new write.</li>
         <li><b>Colliding writers:</b> two requests can store or reload the same chunk at once.</li>
         <li><b>Dead holders:</b> a crashed worker never returns its buffer.</li>
@@ -316,7 +316,7 @@
     </section>
 
     <section class="sec" id="l1-locks"><h2>Read locks and time limits</h2>
-      <p>vLLM reads c1 to c3 a step or more after R’s lookup (<a href="copy.html#copy-retrieve">Chapter 5</a>); if eviction freed c2 meanwhile, c4’s store could reuse its bytes. So readers take a counted <b>read lock</b>, and eviction skips locked objects. <code>reserve_read(keys, read_locks)</code> returns the buffer and adds to the count; <code>finish_read</code> subtracts. One call may take up to 128 per key, one per reading worker (e.g. each TP rank of an MLA model). <span class="src">distributed/l1_manager/base.py:41, :325, :410</span></p>
+      <p>vLLM reads c1 to c3 a step or more after R’s lookup (<a href="copy.html#copy-retrieve">Chapter 4</a>); if eviction freed c2 meanwhile, c4’s store could reuse its bytes. So readers take a counted <b>read lock</b>, and eviction skips locked objects. <code>reserve_read(keys, read_locks)</code> returns the buffer and adds to the count; <code>finish_read</code> subtracts. One call may take up to 128 per key, one per reading worker (e.g. each TP rank of an MLA model). <span class="src">distributed/l1_manager/base.py:41, :325, :410</span></p>
       <p>R’s lookup locks c1, and c2 and c3 are admitted locked, each with count 1; a copy-stream callback releases them after the retrieve. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:454</span> Locks never change eviction order; only a touch does (<a href="#l1-evict">Eviction</a>). <span class="src">distributed/eviction.py:191, :195</span></p>
       <p><b>Time limits.</b> For dead holders, both locks are <code>TTLLock</code>s: each <code>lock()</code> sets a deadline of now plus the TTL, after which the lock counts as free. Defaults: 300 s read, 600 s write, per L1 (<code>--l1-read-ttl-seconds</code>, <code>--l1-write-ttl-seconds</code>). <span class="src">csrc/lmcache_native/ttl_lock.h:13 · distributed/config.py:1195</span> If R’s worker died, c1 to c3 become evictable at most 300 s after the last lock. A late <code>finish_read</code> warns of possibly inconsistent data. <span class="src">distributed/l1_manager/base.py:410</span></p>
       <p><b>Abandoned writes.</b> An expired staging object may be evicted (the policy tracks keys from reservation) or inherited, with a warning, by a new writer with the same tag. <span class="src">distributed/l1_manager/base.py:568 · distributed/eviction.py:201</span> <code>is_key_evictable</code> accepts a resident object with no read lock or a staging object with an expired write lock. <span class="src">distributed/l1_manager/base.py:999</span></p>
@@ -536,7 +536,7 @@
     </section>
 
     <section class="sec" id="l1-prefetch"><h2>Reloads from L2</h2>
-      <p>R’s prefetch of c1 to c4 (<a href="prefetch.html">Chapter 3</a>), seen from L1.</p>
+      <p>R’s prefetch of c1 to c4 (<a href="prefetch.html">Chapter 5</a>), seen from L1.</p>
       <p><b>Admission.</b> A prefetch starts only if its worst case, 4 × 32 MiB = 128 MiB, fits: staging + lookup reserve + prefetch-locked bytes + 128 MiB must stay under <code>--l2-prefetch-inflight-watermark</code> (0.5) × capacity, 10 GiB here, and free bytes minus the lookup reserve must cover 128 MiB. If nothing is in flight or prefetch-locked, it is admitted anyway, so it cannot block the queue. Every bound L1 is charged. <span class="src">distributed/storage_controllers/prefetch_controller.py:1239</span></p>
       <ol class="flow">
         <li><div><b>Lock pass.</b> <code>reserve_read</code> every key in every L1 the request may read. c1 stays locked: 32 MiB prefetch-locked. <span class="src">distributed/storage_controllers/prefetch_controller.py:1350 · distributed/l1_manager/base.py:1066</span></div></li>

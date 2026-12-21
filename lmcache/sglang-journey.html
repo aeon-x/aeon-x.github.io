@@ -118,14 +118,14 @@
     </section>
 
     <section class="sec" id="journey-lookup"><h2>Lookup: the server locks c0 to c2</h2>
-      <p>The server answers as it does for vLLM (<a href="prefetch.html#prefetch-path">Chapter 3</a>):</p>
+      <p>The server answers as it does for vLLM (<a href="prefetch.html#prefetch-path">Chapter 5</a>):</p>
       <ol class="flow">
         <li><p>Tokens 0 to 1,024 become four chunk keys, checked in order.</p></li>
         <li><p>c0 and c1 are in L1: hits, locked at once.</p></li>
         <li><p>c2 is in <code>fs</code>: a prefetch reads it into L1, then locks it.</p></li>
         <li><p>c3 misses, so the prefix stops: 3 × 256 = 768 tokens.</p></li>
       </ol>
-      <p>The answer is a prefix length: a chunk is useless without every chunk before it. The locks keep c0 to c2 from eviction until SGLang copies or releases them (<a href="prefetch.html#prefetch-lock">Chapter 3</a>); a successful retrieve releases them when the copy completes. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:1432</span></p>
+      <p>The answer is a prefix length: a chunk is useless without every chunk before it. The locks keep c0 to c2 from eviction until SGLang copies or releases them (<a href="prefetch.html#prefetch-lock">Chapter 5</a>); a successful retrieve releases them when the copy completes. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:1432</span></p>
       <p>If L1 is too full to stage c2, or the <code>fs</code> read fails, the answer is 512.</p>
     </section>
 

@@ -914,7 +914,7 @@
       </figure>
       <ul>
         <li>A slow lookup or load raises only its own request’s TTFT, not other requests’ throughput.</li>
-        <li>When in-flight prefetches pass half of L1 (<code>--l2-prefetch-inflight-watermark</code>), lookups answer “not yet” (<a href="prefetch.html">Chapter 3</a>).</li>
+        <li>When in-flight prefetches pass half of L1 (<code>--l2-prefetch-inflight-watermark</code>), lookups answer “not yet” (<a href="prefetch.html">Chapter 5</a>).</li>
         <li>vLLM skips LMCache for requests that want prompt logprobs, skip the prefix cache, or had a failed load.</li>
       </ul>
     </section>
@@ -980,7 +980,7 @@
         </div>
         <figcaption>L2 errors and timeouts become smaller hits or misses. A failed GPU load goes to vLLM’s <code>kv_load_failure_policy</code>, default <code>"fail"</code>. <span class="src">vllm/config/kv_transfer.py:117; lmcache/integration/vllm/vllm_multi_process_adapter.py:310</span></figcaption>
       </figure>
-      <p>L2 reads and their failures: <a href="prefetch.html">Chapter 3</a> and <a href="l2-storage.html">Chapter 11</a>.</p>
+      <p>L2 reads and their failures: <a href="prefetch.html">Chapter 5</a> and <a href="l2-storage.html">Chapter 11</a>.</p>
     </section>
 
     <section class="sec" id="scheduler-unused"><h2>Scheduler options LMCache does not use</h2>
@@ -994,7 +994,7 @@
           <tr><td><code>supports_transfer_polling</code> <span class="src">vllm/distributed/kv_transfer/kv_connector/v1/base.py:214</span></td><td>Worker polls finished transfers between steps</td><td>LMCache leaves it False.</td></tr>
         </tbody>
       </table>
-      <p>Next: how lookup, retrieve and store messages reach the server, <a href="ipc.html">Chapter 4</a>; what it does with them, <a href="l1.html">Chapter 10</a>.</p>
+      <p>Next: how lookup, retrieve and store messages reach the server, <a href="ipc.html">Chapter 3</a>; what it does with them, <a href="l1.html">Chapter 10</a>.</p>
     </section>
 
 

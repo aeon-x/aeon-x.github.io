@@ -28,22 +28,22 @@ window.SITE_NAV = {
        "blurb": "How vLLM asks LMCache without waiting: lookup past APC, parked hits, full-chunk stores."
       },
       {
-       "href": "lmcache/prefetch.html",
-       "num": 3,
-       "title": "L2 prefetch: from lookup to locked L1",
-       "blurb": "Why a hit is reported only once every chunk is locked in L1, and how L2 loads get there."
-      },
-      {
        "href": "lmcache/ipc.html",
-       "num": 4,
+       "num": 3,
        "title": "Isolated IPC: how the server reaches vLLM's KV cache",
        "blurb": "How the server maps vLLM's KV and orders copies with GPU events, with and without /dev/shm."
       },
       {
        "href": "lmcache/copy.html",
-       "num": 5,
+       "num": 4,
        "title": "How a chunk is copied between GPU pages and L1",
        "blurb": "How scattered vLLM pages become one L1 object per chunk, and back: layouts, addresses, copy paths."
+      },
+      {
+       "href": "lmcache/prefetch.html",
+       "num": 5,
+       "title": "L2 prefetch: from lookup to locked L1",
+       "blurb": "Why a hit is reported only once every chunk is locked in L1, and how L2 loads get there."
       }
      ]
     },

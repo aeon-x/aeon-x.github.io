@@ -109,9 +109,9 @@
 </div>
 <ol class="caps">
 <li>The scheduler asks the server how much of the prompt is cached. Chapter 2.</li>
-<li>The lookup prefetches chunks found only in L2 into L1. Chapter 3.</li>
-<li>The worker sends block numbers; the server copies cached chunks into the GPU blocks over CUDA IPC. Chapters 4 and 5.</li>
-<li>After the forward pass, the server copies the new KV from the GPU into L1. Chapters 5 and 10.</li>
+<li>The lookup prefetches chunks found only in L2 into L1. Chapter 5.</li>
+<li>The worker sends block numbers; the server copies cached chunks into the GPU blocks over CUDA IPC. Chapters 3 and 4.</li>
+<li>After the forward pass, the server copies the new KV from the GPU into L1. Chapters 4 and 10.</li>
 <li>In the background, the store controller writes L1 objects to L2; eviction frees L1. Chapter 11.</li>
 </ol>
 </figure>
@@ -119,7 +119,7 @@
 
 <div class="band"><div class="wrap">
 <div class="parthead"><h2>Part 1 · LMCache with vLLM</h2><span>Chapters 1 to 5</span></div>
-<p>Chapter 1 follows one request end to end; chapters 2 to 5 take one hop each, up to the copy into L1.</p>
+<p>Chapter 1 follows one request end to end; chapters 2 to 5 take one hop each.</p>
 <div class="toc" data-part="0"></div>
 <div class="parthead"><h2>Part 2 · LMCache with SGLang</h2><span>Chapters 6 to 9</span></div>
 <p>SGLang has no connector: a subclass of its radix tree answers the hooks of SGLang's tiered cache. New to SGLang? Start with the <a href="sglang.html">SGLang overview</a>.</p>

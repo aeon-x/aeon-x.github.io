@@ -22,7 +22,7 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 4</div>
+      <div class="kicker">Chapter 3</div>
       <h1>Isolated IPC: how the server reaches vLLM's KV cache</h1>
       <p class="lede">What crosses the wire when R stores c4, and how isolated IPC lets the server reach vLLM's KV cache when the two containers share only the GPU.</p>
       <nav class="onpage" aria-label="On this page"></nav>
@@ -36,7 +36,7 @@
 
     <section class="sec" id="ipc-channels"><h2>Block IDs, not bytes</h2>
       <p>In multiprocess mode the vLLM worker and the LMCache server are separate processes on the same GPUs, often in separate containers (<a href="journey.html#journey-scenario">Chapter 1</a>). vLLM's KV cache is in the worker's GPU memory; L1 is host memory in the server.</p>
-      <p>Sending the bytes, the <b>engine-driven</b> path, costs the worker a copy per chunk, and c4 alone is 32 layers × 256 tokens × 4 KiB = 32 MiB (<a href="copy.html#copy-object">Chapter 5</a>). <span class="src">client/transfer_context/base.py:243 · lmcache/integration/vllm/vllm_multi_process_adapter.py:145</span></p>
+      <p>Sending the bytes, the <b>engine-driven</b> path, costs the worker a copy per chunk, and c4 alone is 32 layers × 256 tokens × 4 KiB = 32 MiB (<a href="copy.html#copy-object">Chapter 4</a>). <span class="src">client/transfer_context/base.py:243 · lmcache/integration/vllm/vllm_multi_process_adapter.py:145</span></p>
       <p>So the default, <code>lmcache_driven</code>, has the server copy on its own CUDA stream. A <code>StoreRequest</code> or <code>RetrieveRequest</code> carries only what the server can't know: <code>gpu_block_ids</code> and a <code>bytes event_ipc_handle</code>. <span class="src">multiprocess/config.py:536 · transport/grpc/protos/cache_server/client/lmcache_driven_service.proto:45, :56</span></p>
       <p>For R, the store of c4 carries 16 block IDs and an 81-byte handle instead of 32 MiB; the load of c1 to c3 carries 768 ÷ 16 = 48 block IDs instead of 96 MiB.</p>
       <p>Requests use gRPC only, port 5555 by default: <code>grpc://</code>, <code>grpc+unix://</code> or bare <code>host:port</code> (<code>tcp://</code> maps to <code>grpc://</code>). <span class="src">multiprocess/config.py:439, :453 · client/transport/factory.py:7, :21</span></p>
@@ -122,7 +122,7 @@
 
       <h3>The memory leg: base, offset, one mapping</h3>
       <p>An IPC handle covers a whole allocation, and a tensor usually sits inside a larger one. So <code>RawCudaIPCWrapper</code> finds the base with <code>cuMemGetAddressRange</code>, exports it, and ships the tensor's byte offset. <span class="src">platform/devices/cuda/ipc_wrapper.py:246, :293, :303</span></p>
-      <p><code>RegisterKvCache</code> carries one wrapper per layer: 32 for Llama-3.1-8B. <span class="src">platform/kv_wrap.py:50</span> On vLLM <code>main</code> all layers share one allocation (<a href="copy.html#copy-gpu">Chapter 5</a>), so 32 wrappers name one allocation at 32 offsets. The driver maps an allocation once per process and one close unmaps it for all, so the server counts opens and unmaps on the last close. <span class="src">platform/devices/cuda/ipc_wrapper.py:366, :405 · docs/design/v1/platform/devices/cuda/ipc_wrapper.md:73</span></p>
+      <p><code>RegisterKvCache</code> carries one wrapper per layer: 32 for Llama-3.1-8B. <span class="src">platform/kv_wrap.py:50</span> On vLLM <code>main</code> all layers share one allocation (<a href="copy.html#copy-gpu">Chapter 4</a>), so 32 wrappers name one allocation at 32 offsets. The driver maps an allocation once per process and one close unmaps it for all, so the server counts opens and unmaps on the last close. <span class="src">platform/devices/cuda/ipc_wrapper.py:366, :405 · docs/design/v1/platform/devices/cuda/ipc_wrapper.md:73</span></p>
       <p><code>VmmCudaIPCWrapper</code> takes over when <code>use_vmm_api</code> is on (<a href="#ipc-vmm">When vLLM allocates KV with VMM</a>). The server decodes all three wire tags whatever its own policy (<a class="fref" href="#ipc-wrappers-fig">Figure 2</a>), so the memory leg tolerates a mismatch; the event leg does not (<a href="#ipc-match">Both sides must agree</a>).</p>
       <figure class="fig" id="ipc-wrappers-fig">
         <div class="stage">
@@ -308,7 +308,7 @@
         <li><p><b>Record.</b> R's forward pass writes c4's 16 blocks; <code>wait_for_save</code> records on the same stream, so the slot reads 7 once the pass is done.</p></li>
         <li><p><b>Send.</b> <code>Store</code> carries 16 block IDs and the 81-byte handle; the worker does not wait for the GPU.</p></li>
         <li><p><b>Wait.</b> The server imports the handle (its buffer mapping is cached) and its copy stream waits for 7.</p></li>
-        <li><p><b>Copy</b> c4's 16 blocks into one 32 MiB L1 object (<a href="copy.html">Chapter 5</a>, <a href="l1.html">Chapter 10</a>).</p></li>
+        <li><p><b>Copy</b> c4's 16 blocks into one 32 MiB L1 object (<a href="copy.html">Chapter 4</a>, <a href="l1.html">Chapter 10</a>).</p></li>
         <li><p><b>Reply.</b> The server records on its copy stream (slot 4 after the copy) and returns that handle; the worker waits on it before c4's blocks are reused.</p></li>
       </ol>
       <p>gRPC carried 16 block IDs and two 81-byte handles. The KV and both semaphore buffers were opened through the driver.</p>
@@ -634,7 +634,7 @@ vllm serve Qwen/Qwen3-14B --kv-transfer-config \
         <li><b><code>cuda-python</code> on both sides.</b> Both isolated legs call the driver through <code>cuda.bindings</code>. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:126</span></li>
       </ul>
       <div class="callout warn"><b>Not confirmed</b><p>Which LMCache release first carries the context-binding fix: the checkout's history is shallow.</p></div>
-      <p>Next, <a href="copy.html">Chapter 5</a>: how the server gathers c4's 16 blocks into one L1 object.</p>
+      <p>Next, <a href="copy.html">Chapter 4</a>: how the server gathers c4's 16 blocks into one L1 object.</p>
     </section>
 
 

@@ -22,7 +22,7 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 5</div>
+      <div class="kicker">Chapter 4</div>
       <h1>How a chunk is copied between GPU pages and L1</h1>
       <p class="lede">How the server gathers request R’s scattered vLLM pages into one L1 object per chunk, and scatters them back.</p>
       <nav class="onpage" aria-label="On this page"></nav>
@@ -35,7 +35,7 @@
       <h2>Pages and chunks</h2>
       <p>R needs two copies (<a href="journey.html">Chapter 1</a>): chunks c1 to c3 (tokens 256 to 1,024) from L1 into GPU memory before it runs, and its new chunk c4 (tokens 1,024 to 1,280) into L1 after prefill.</p>
       <p>vLLM keeps KV in 16-token <b>pages</b> (vLLM calls them blocks) scattered over one GPU allocation; a request’s <b>block table</b> lists their <b>block ids</b>, ⌈1,400 ÷ 16⌉ = 88 for R. L1 keeps each 256-token <b>chunk</b> as one contiguous <b>object</b> in pinned host memory (<a href="l1.html">Chapter 10</a>). So each copy gathers 16 pages into one object, or scatters one back.</p>
-      <p>In the default <code>lmcache_driven</code> mode the server does the copy, not vLLM’s worker, so it stays out of vLLM’s step. The worker shares its KV memory once (<a href="ipc.html">Chapter 4</a>); after that a STORE or RETRIEVE carries only block ids and an <b>event handle</b> (<a class="fref" href="#copy-hero">Figure 1</a>). <code>engine_driven</code> (PREPARE / COMMIT) has the worker copy instead; <code>auto</code> enables both. <span class="src">multiprocess/config.py:111-117</span></p>
+      <p>In the default <code>lmcache_driven</code> mode the server does the copy, not vLLM’s worker, so it stays out of vLLM’s step. The worker shares its KV memory once (<a href="ipc.html">Chapter 3</a>); after that a STORE or RETRIEVE carries only block ids and an <b>event handle</b> (<a class="fref" href="#copy-hero">Figure 1</a>). <code>engine_driven</code> (PREPARE / COMMIT) has the worker copy instead; <code>auto</code> enables both. <span class="src">multiprocess/config.py:111-117</span></p>
       <p><b>Example.</b> R: a 1,400-token prompt, 256-token chunks, TP 1. Assume 32 layers, 8 KV heads of 128, bf16, 16-token pages; the code reads the real values from the registered tensors. Paths are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>, <code>csrc/</code>, <code>docs/</code> or <code>vllm/</code>.</p>
     <figure class="scene" id="copy-hero" aria-label="Gather on store, scatter on retrieve" data-pace="3800">
       <div class="stage">
@@ -216,7 +216,7 @@
       <p>The server then builds a <b>cache context</b>: per-layer pointers, a shape descriptor, an <code>EngineKVFormat</code> per <b>kernel group</b> (layers one kernel copies together) and <b>object groups</b> (kernel groups stored in one object). <span class="src">platform/devices/cuda/cache_context.py:422-469</span> <span class="src">common/kv_layer_groups.py:47-56, :283</span> The example has one of each, so a chunk is one object.</p>
       <table>
         <tr><th>Field of RegisterKvCacheRequest</th><th>What it carries</th></tr>
-        <tr><td><code>kv_cache</code></td><td>One <code>DeviceIpcWrapper</code> per layer tensor (<a href="ipc.html">Chapter 4</a>)</td></tr>
+        <tr><td><code>kv_cache</code></td><td>One <code>DeviceIpcWrapper</code> per layer tensor (<a href="ipc.html">Chapter 3</a>)</td></tr>
         <tr><td><code>model_name</code>, <code>world_size</code>, <code>engine_type</code></td><td>Cache identity; part of every ObjectKey</td></tr>
         <tr><td><code>encoded_layout_hints</code></td><td><code>kv_layout</code>: <code>NHD</code> or <code>HND</code></td></tr>
         <tr><td><code>engine_group_infos</code></td><td>Per group: layer indices, tokens per block, sliding window, recurrent state, TP replicas, DCP shards</td></tr>
@@ -750,7 +750,7 @@
     <section class="sec" id="copy-retrieve">
       <h2>Loading c1 to c3</h2>
       <p>RETRIEVE turns the risks around: L1 could evict the source, and some destination pages may be shared.</p>
-      <p><b>Source.</b> The lookup already read-locked c1 to c3 (<a href="prefetch.html">Chapter 3</a>). RETRIEVE takes no new locks and releases these behind the copy, so they last exactly as long as it. <span class="src">modules/lmcache_driven_transfer.py:1592-1602, :1614</span> <span class="src">distributed/storage_manager.py:734, :1456</span></p>
+      <p><b>Source.</b> The lookup already read-locked c1 to c3 (<a href="prefetch.html">Chapter 5</a>). RETRIEVE takes no new locks and releases these behind the copy, so they last exactly as long as it. <span class="src">modules/lmcache_driven_transfer.py:1592-1602, :1614</span> <span class="src">distributed/storage_manager.py:734, :1456</span></p>
       <p><b>Destination.</b> The server writes nothing below <code>skip_first_n_tokens</code>, the tokens vLLM’s prefix cache (APC) already holds, since other requests may be reading those pages. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:676-681</span></p>
       <p><b>For R</b>, the range starts at the APC hit floored to a chunk: 256. APC holds 256, so the skip is 0 and all 48 pages are written. Had APC held 304 tokens, the skip would be 48 and c1’s first 3 pages left alone. <span class="src">lmcache_mp_metadata.py:655-659</span></p>
       <ol class="flow">

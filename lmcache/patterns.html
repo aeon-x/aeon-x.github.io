@@ -185,7 +185,7 @@
         <tr><td><code>StorageManager</code></td><td>Owns the L1 managers and L2 adapters <span class="src">distributed/storage_manager.py:127</span></td><td>Nothing; it is the facade</td></tr>
         <tr><td>L1 managers</td><td>CPU-side memory: DRAM, Device-DAX or GDS (<a href="l1.html">Chapter 10</a>)</td><td><code>BaseL1Manager</code>: <a href="#patterns-twophase">The two-phase write</a></td></tr>
         <tr><td>L2 adapters</td><td>Disk, object stores, key-value stores or peers (<a href="l2-storage.html">Chapter 11</a>)</td><td><code>L2AdapterInterface</code>: <a href="#patterns-adapter">Adding a backend</a></td></tr>
-        <tr><td>Controllers</td><td>Store, prefetch and eviction controllers move data between tiers (<a href="prefetch.html">Chapter 3</a>)</td><td>Policies: <a href="#patterns-strategy">Changing a decision</a></td></tr>
+        <tr><td>Controllers</td><td>Store, prefetch and eviction controllers move data between tiers (<a href="prefetch.html">Chapter 5</a>)</td><td>Policies: <a href="#patterns-strategy">Changing a decision</a></td></tr>
         <tr><td>Coordinator (optional)</td><td>A FastAPI process tracking a fleet: registration, heartbeats, quotas, fleet-wide eviction, a key directory, warm prefetch <span class="src">lmcache/v1/mp_coordinator/</span></td><td><code>DurableComponent</code> for state that survives a restart</td></tr>
       </table>
       <div class="callout warn"><b>Not confirmed</b>The coordinator row comes from its design doc (<code>docs/design/v1/mp_coordinator/README.md</code>), not its code.</div>
@@ -699,7 +699,7 @@
         <div><b>≥ 2</b>threads call each L2 adapter, so it must be thread-safe</div>
       </div>
       <p><span class="src">distributed/storage_manager.py:238, :256 · distributed/l2_adapters/base.py:121</span></p>
-      <p>More: gRPC in <a href="ipc.html">Chapter 4</a>; the poll loops in <a href="l2-storage.html">Chapter 11</a> and <a href="prefetch.html">Chapter 3</a>.</p>
+      <p>More: gRPC in <a href="ipc.html">Chapter 3</a>; the poll loops in <a href="l2-storage.html">Chapter 11</a> and <a href="prefetch.html">Chapter 5</a>.</p>
     </section>
 
     <section class="sec" id="patterns-uneven"><h2>Where the patterns are uneven</h2>

@@ -51,7 +51,7 @@ python -m sglang.launch_server --model-path MODEL \
         <tr><td><code>extra_config: lmcache.mp.heartbeat_interval</code></td><td>10 s</td><td>How often health is checked.</td></tr>
       </table>
       <p class="src">lmcache/v1/client/client_config.py:19, :38 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:49, :289, :298 · mem_cache/storage/lmcache/example_config_mp.yaml:1</p>
-      <p>At startup the connector registers SGLang's KV tensors with the server (<a href="ipc.html#ipc-channels">Chapter 4</a>) and blocks for the chunk size, rounded up to a multiple of every KV group's page size: 256 with 16-token pages, 288 with 96. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:378, :390, :469, :484</span></p>
+      <p>At startup the connector registers SGLang's KV tensors with the server (<a href="ipc.html#ipc-channels">Chapter 3</a>) and blocks for the chunk size, rounded up to a multiple of every KV group's page size: 256 with 16-token pages, 288 with 96. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:378, :390, :469, :484</span></p>
       <p>Features the subclass cannot run with are refused at startup (<a href="sglang-choose.html#choose-support">Chapter 9</a>). <span class="src">arg_groups/kv_cache_hook.py:648</span></p>
     </section>
 

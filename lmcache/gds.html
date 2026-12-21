@@ -141,10 +141,10 @@
         </svg>
       </div>
       <ol class="caps">
-        <li>vLLM sends RETRIEVE for c1 to c4: 64 block ids and an event its forward pass records (<a href="ipc.html#ipc-legs">Chapter 4</a>).</li>
+        <li>vLLM sends RETRIEVE for c1 to c4: 64 block ids and an event its forward pass records (<a href="ipc.html#ipc-legs">Chapter 3</a>).</li>
         <li>The handler queues the four chunks for the pipeline thread and returns a pending reply, so the client’s next request can start (<a href="#gds-load">Loading c1 to c4</a>).</li>
         <li>The pipeline thread puts one chunk on each slot stream; cuFile reads each 32 MiB chunk from the slab into its GPU slot, no host memory in between.</li>
-        <li>The thread checks each read’s byte count, then queues a kernel that scatters the slot into vLLM’s 16 pages for that chunk (<a href="copy.html#copy-engines">Chapter 5</a>).</li>
+        <li>The thread checks each read’s byte count, then queues a kernel that scatters the slot into vLLM’s 16 pages for that chunk (<a href="copy.html#copy-engines">Chapter 4</a>).</li>
         <li>Behind the four scatters, the server records the done event, releases the read locks and replies. vLLM waits on the event before attention.</li>
       </ol>
       <figcaption>R’s retrieve from a GDS L1 with <code>io_concurrency</code> 4.</figcaption>
@@ -203,14 +203,14 @@
       <p>The server picks a transfer <b>engine</b> per chunk from its L1’s memory tags, not from the object’s class. <code>select_engine</code> reads the object’s owner and looks its tags up in <code>ENGINE_BY_MEMORY_TAGS</code>. <span class="src">object_group_transfer/engines.py:63, :86</span></p>
       <table>
         <tr><th>L1 memory tags</th><th>Engine</th><th>How bytes reach GPU memory</th></tr>
-        <tr><td><code>(DRAM, LOCAL)</code>, <code>(CXL, LOCAL)</code>, <code>(CXL, SHADOW)</code></td><td><code>GPU_DMA</code></td><td>Host-to-GPU copy (<a href="copy.html#copy-engines">Chapter 5</a>)</td></tr>
+        <tr><td><code>(DRAM, LOCAL)</code>, <code>(CXL, LOCAL)</code>, <code>(CXL, SHADOW)</code></td><td><code>GPU_DMA</code></td><td>Host-to-GPU copy (<a href="copy.html#copy-engines">Chapter 4</a>)</td></tr>
         <tr><td><code>(GDS, LOCAL)</code></td><td><code>NVME_DMA</code></td><td>File read into a GPU slot</td></tr>
         <tr><td><code>(DRAM, SHADOW)</code></td><td><code>NIC_DMA</code></td><td>Read from a peer server</td></tr>
       </table>
       <p>An engine (<code>DMAEngine</code>) only moves bytes between objects and staging regions: one method, <code>stage</code>. Its <b>DMA context</b> (<code>DMAContext</code>) owns everything stateful for one GPU worker: slots, streams, threads, and how a run of chunks is moved and reported. <span class="src">object_group_transfer/base_dma.py:15, :22 · object_group_transfer/dma_context.py:53</span></p>
       <table>
         <tr><th></th><th>Cache context</th><th>DMA context</th></tr>
-        <tr><td>Is</td><td>The server’s view of one vLLM worker’s KV: tensors, main stream, 4 staging slots (<a href="copy.html#copy-engines">Chapter 5</a>).</td><td>One engine’s side of a cache context: <code>GpuDmaContext</code>, <code>NvmeDmaContext</code>, <code>NicDmaContext</code>.</td></tr>
+        <tr><td>Is</td><td>The server’s view of one vLLM worker’s KV: tensors, main stream, 4 staging slots (<a href="copy.html#copy-engines">Chapter 4</a>).</td><td>One engine’s side of a cache context: <code>GpuDmaContext</code>, <code>NvmeDmaContext</code>, <code>NicDmaContext</code>.</td></tr>
         <tr><td>How many</td><td>One per registered GPU worker. <span class="src">modules/lmcache_driven_transfer.py:739</span></td><td>GPU DMA plus one per engine the configured L1s select: here GPU and NVMe. <span class="src">object_group_transfer/engines.py:149, :167-182</span></td></tr>
         <tr><td>Built</td><td>At <code>register_kv_cache</code></td><td>Right after, by <code>build_dma_contexts</code>. <span class="src">modules/lmcache_driven_transfer.py:887</span></td></tr>
         <tr><td>Methods</td><td>Layouts, slots, <code>create_dma_stream</code>, <code>allocate_dma_staging</code></td><td><code>maybe_execute_bulky_transfer</code>, <code>run_step</code>, <code>flush</code>, <code>settle</code>, <code>requests_may_overlap</code>, <code>close</code>. <span class="src">object_group_transfer/dma_context.py:82-146</span></td></tr>
@@ -348,11 +348,11 @@
           <li>The pipeline thread queues c1 to c4 on slot streams 0 to 3; each waits on ready, then reads 32 MiB as two 16 MiB submissions. <span class="src">object_group_transfer/nvme_dma.py:442, :447, :456</span></li>
           <li>Oldest first, the thread waits for a slot stream, checks the bytes read and queues the scatter on that stream without waiting for it. <span class="src">object_group_transfer/nvme_dma.py:469-475</span></li>
           <li>With none of R’s chunks left in the slots, the thread makes the main stream wait on the four scattered events and reports OK. <span class="src">object_group_transfer/nvme_dma.py:341-350</span></li>
-          <li>The done event is recorded behind those waits and the read locks are released behind it. vLLM waits on done before attention (<a href="ipc.html#ipc-semaphore">Chapter 4</a>). <span class="src">modules/lmcache_driven_transfer.py:264, :277-281</span></li>
+          <li>The done event is recorded behind those waits and the read locks are released behind it. vLLM waits on done before attention (<a href="ipc.html#ipc-semaphore">Chapter 3</a>). <span class="src">modules/lmcache_driven_transfer.py:264, :277-281</span></li>
         </ol>
         <figcaption>R’s retrieve over time; bar lengths are illustrative, not measured.</figcaption>
       </figure>
-      <p>The read locks were taken when R was looked up and prefetched (<a href="prefetch.html#prefetch-path">Chapter 3</a>); the handler only records each key’s owning L1 to release them. <span class="src">modules/lmcache_driven_transfer.py:1462-1464, :1616-1630</span></p>
+      <p>The read locks were taken when R was looked up and prefetched (<a href="prefetch.html#prefetch-path">Chapter 5</a>); the handler only records each key’s owning L1 to release them. <span class="src">modules/lmcache_driven_transfer.py:1462-1464, :1616-1630</span></p>
     </section>
 
     <section class="sec" id="gds-overlap"><h2>Requests overlap</h2>

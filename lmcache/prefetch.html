@@ -22,7 +22,7 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 3</div>
+      <div class="kicker">Chapter 5</div>
       <h1>L2 prefetch: from lookup to locked L1</h1>
       <p class="lede">How a lookup locks R’s L1 hits and loads its L2-only chunks into L1 before vLLM hears the hit.</p>
       <nav class="onpage" aria-label="On this page"></nav>
@@ -33,8 +33,8 @@
 
     <section class="sec" id="prefetch-why"><h2>Why a lookup prefetches</h2>
       <p>vLLM asks LMCache how many prompt tokens it can supply: too many and it reads missing KV, too few and it recomputes. L1 (host DRAM) answers at once; an L2 adapter (local files, <code>fs</code>; a remote store; another node) can take longer than a scheduler step.</p>
-      <p>Ignoring L2 wastes it; waiting on it stalls vLLM’s whole batch; counting it to read later stalls the worker mid-load, and the chunk can vanish meanwhile. So a lookup starts a <b>prefetch</b>: lock the L1 hits, load L2-only chunks into L1 and lock them, then publish the hit. vLLM’s retrieve is then a host-to-GPU copy (Chapters 4 and 5).</p>
-      <p><b>Example.</b> As in <a href="journey.html#journey-scenario">Chapter 1</a>, R is 1,400 tokens in 256-token chunks: c0 to c4 plus a 120-token tail. c0 is in vLLM’s GPU prefix cache, c1 in L1, c2 and c3 only in one <code>fs</code> adapter, c4 nowhere. A chunk is 32 MiB (<a href="copy.html">Chapter 5</a>).</p>
+      <p>Ignoring L2 wastes it; waiting on it stalls vLLM’s whole batch; counting it to read later stalls the worker mid-load, and the chunk can vanish meanwhile. So a lookup starts a <b>prefetch</b>: lock the L1 hits, load L2-only chunks into L1 and lock them, then publish the hit. vLLM’s retrieve is then a host-to-GPU copy (Chapters 3 and 4).</p>
+      <p><b>Example.</b> As in <a href="journey.html#journey-scenario">Chapter 1</a>, R is 1,400 tokens in 256-token chunks: c0 to c4 plus a 120-token tail. c0 is in vLLM’s GPU prefix cache, c1 in L1, c2 and c3 only in one <code>fs</code> adapter, c4 nowhere. A chunk is 32 MiB (<a href="copy.html">Chapter 4</a>).</p>
     </section>
 
     <section class="sec" id="prefetch-wait"><h2>LOOKUP, then poll</h2>

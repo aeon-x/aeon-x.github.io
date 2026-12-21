@@ -379,15 +379,15 @@
       <ol class="caps">
         <li>R arrives: chunks c0 to c4 and a 120-token tail. It joins vLLM's waiting queue. <a href="scheduler.html">Chapter 2</a></li>
         <li>APC holds c0. The connector floors that hit to a chunk (256) and sends LOOKUP for tokens 256 to 1,280 without waiting. No answer yet, so R is skipped and keeps its place. <a href="scheduler.html">Chapter 2</a></li>
-        <li>A lookup handler hashes the chunks, touches c0 for LRU without locking it, and hands the PrefetchController a "prefix", LOCK request for c1 to c4. <a href="prefetch.html">Chapter 3</a></li>
-        <li>Under the 0.5 watermark, the controller read-locks c1, the one chunk in L1, so it cannot be evicted. <a href="prefetch.html">Chapter 3</a></li>
-        <li>fs has c1, c2 and c3. Plan: c1 from L1, c2 and c3 from fs. c4 is nowhere, so the prefix stops there. <a href="prefetch.html">Chapter 3</a></li>
+        <li>A lookup handler hashes the chunks, touches c0 for LRU without locking it, and hands the PrefetchController a "prefix", LOCK request for c1 to c4. <a href="prefetch.html">Chapter 5</a></li>
+        <li>Under the 0.5 watermark, the controller read-locks c1, the one chunk in L1, so it cannot be evicted. <a href="prefetch.html">Chapter 5</a></li>
+        <li>fs has c1, c2 and c3. Plan: c1 from L1, c2 and c3 from fs. c4 is nowhere, so the prefix stops there. <a href="prefetch.html">Chapter 5</a></li>
         <li>fs reads c2 and c3 into staged L1 space on its own thread; they become cached, read-locked objects. The hit is published: 1,024. <a href="l2-storage.html">Chapter 11</a></li>
         <li>The next poll gets 1,024; 768 tokens load asynchronously. Blocks are allocated, R is parked as WAITING_FOR_REMOTE_KVS, and the plan carries a RETRIEVE. <a href="scheduler.html">Chapter 2</a></li>
-        <li>After the forward pass for other requests launches, the worker sends Retrieve with block IDs and an 81-byte event handle. The server copies c1 to c3 into R's blocks, then releases the read locks. <a href="ipc.html">Chapter 4</a>, <a href="copy.html">Chapter 5</a></li>
+        <li>After the forward pass for other requests launches, the worker sends Retrieve with block IDs and an 81-byte event handle. The server copies c1 to c3 into R's blocks, then releases the read locks. <a href="ipc.html">Chapter 3</a>, <a href="copy.html">Chapter 4</a></li>
         <li>The load is reported done. The blocks join vLLM's prefix cache and R runs with 376 tokens left: c4 and the tail. <a href="scheduler.html">Chapter 2</a></li>
         <li>The forward pass prefills c4 and the tail and samples the first token. Only c4 is stored; the tail is not, by default. <a href="scheduler.html">Chapter 2</a></li>
-        <li>wait_for_save sends Store for c4 and returns. The server waits on the worker's event, stages an L1 buffer, copies c4, and finish_write admits it. <a href="l1.html">Chapter 10</a>, <a href="copy.html">Chapter 5</a></li>
+        <li>wait_for_save sends Store for c4 and returns. The server waits on the worker's event, stages an L1 buffer, copies c4, and finish_write admits it. <a href="l1.html">Chapter 10</a>, <a href="copy.html">Chapter 4</a></li>
         <li>The StoreController read-locks c4; the default store policy sends it to fs, which writes a temp file and renames it. c4 stays in L1. <a href="l2-storage.html">Chapter 11</a></li>
         <li>Later, past 0.8 L1 usage, an eviction pass drops 20% of the tracked keys, least recently used first, skipping locked ones. What leaves L1 is still in fs. <a href="l1.html">Chapter 10</a></li>
       </ol>
@@ -475,9 +475,9 @@
     <section class="sec" id="journey-whatif"><h2>What if the scenario changes</h2>
       <p>Each card changes one thing; the arithmetic is as in <a href="#journey-scenario">the example</a>.</p>
       <div class="cards">
-        <div class="card"><span class="tag">L1 has everything</span><h3>c1 to c4 all in L1</h3><p>fs is never asked. Hit 1,280, load 1,024, prefill the 120-token tail. Nothing new is stored. <a href="prefetch.html">Chapter 3</a></p></div>
-        <div class="card"><span class="tag">L2 read fails</span><h3>fs cannot read c3</h3><p>c3 is deleted and counted <code>not_found</code>; finish drops its successors. Hit 768, prefill 632; c3 and c4 are stored. <a href="prefetch.html">Chapter 3</a></p></div>
-        <div class="card"><span class="tag">L1 is busy</span><h3>Prefetch would pass 0.5 of L1</h3><p>R's prefetch waits at the queue head; time to first token rises. A failed staging (<code>l1_oom</code>) shortens the hit instead. <a href="prefetch.html">Chapter 3</a></p></div>
+        <div class="card"><span class="tag">L1 has everything</span><h3>c1 to c4 all in L1</h3><p>fs is never asked. Hit 1,280, load 1,024, prefill the 120-token tail. Nothing new is stored. <a href="prefetch.html">Chapter 5</a></p></div>
+        <div class="card"><span class="tag">L2 read fails</span><h3>fs cannot read c3</h3><p>c3 is deleted and counted <code>not_found</code>; finish drops its successors. Hit 768, prefill 632; c3 and c4 are stored. <a href="prefetch.html">Chapter 5</a></p></div>
+        <div class="card"><span class="tag">L1 is busy</span><h3>Prefetch would pass 0.5 of L1</h3><p>R's prefetch waits at the queue head; time to first token rises. A failed staging (<code>l1_oom</code>) shortens the hit instead. <a href="prefetch.html">Chapter 5</a></p></div>
         <div class="card"><span class="tag">Server down</span><h3>No reply within 300 s</h3><p><code>mq_timeout</code> marks the server unhealthy; lookups return 0 and vLLM computes 1,144 tokens. The heartbeat restores it. <a href="scheduler.html">Chapter 2</a></p></div>
         <div class="card"><span class="tag">Short prompt</span><h3>200 tokens, under one chunk</h3><p>The lookup end floors to 0: nothing hits and, as a tail, nothing is stored. <a href="scheduler.html">Chapter 2</a></p></div>
         <div class="card"><span class="tag">Preempted</span><h3>R loses its blocks mid-decode</h3><p>R restarts at token 0 with a fresh lookup; c4 is now cached, so the hit can reach 1,280. Generated tokens are recomputed. <a href="scheduler.html">Chapter 2</a></p></div>
