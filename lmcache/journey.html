@@ -38,14 +38,7 @@
     </section>
 
     <section class="sec" id="journey-mp"><h2>Multiprocess mode</h2>
-      <p>vLLM can run LMCache inside vLLM's process (<code>LMCacheConnectorV1</code>) or, as in this guide, as a separate server: <b>multiprocess (MP) mode</b>, connector <code>LMCacheMPConnector</code>. <span class="src">vllm/distributed/kv_transfer/kv_connector/factory.py:197, :203</span></p>
-      <p>The <b>LMCache server</b> owns L1, the L2 adapters and the threads that move data. vLLM keeps a thin <b>connector</b> that talks gRPC, by default to <code>grpc://localhost:5555</code>. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:630, :834 · multiprocess/config.py:43, :49</span> So file I/O and eviction never run on vLLM's threads, and L1 is sized apart from vLLM.</p>
-      <p>The connector has two halves. <span class="src">vllm/distributed/kv_transfer/kv_connector/v1/base.py:7, :25</span></p>
-      <ul>
-        <li>The <b>scheduler side</b> says how many prompt tokens LMCache can supply (<code>get_num_new_matched_tokens</code>) and writes each step's plan of loads and stores (<code>build_connector_meta</code>).</li>
-        <li>The <b>worker side</b> runs the plan around each forward pass: <code>start_load_kv</code>, <code>wait_for_save</code>, and <code>get_finished</code> to report finished loads.</li>
-      </ul>
-      <p>Messages carry token IDs (LOOKUP) or vLLM's GPU <i>block IDs</i> (RETRIEVE, STORE), never KV. At registration the server maps vLLM's GPU KV memory with <b>CUDA IPC</b>, then copies blocks itself on its own CUDA stream (<a class="fref" href="#journey-mp-fig">Figure 1</a>).</p>
+      <p>In <b>multiprocess (MP) mode</b>, LMCache runs as its own server that owns L1 and L2; vLLM's thin <b>connector</b> (<code>LMCacheMPConnector</code>) sends it token and block IDs over gRPC, and the server copies KV to and from vLLM's GPU memory itself through CUDA IPC (<a class="fref" href="#journey-mp-fig">Figure 1</a>).</p>
       <figure class="fig narrow" id="journey-mp-fig">
         <svg viewBox="0 0 480 244" role="img" aria-label="The vLLM process, with scheduler, worker and GPU KV blocks, sends LOOKUP, RETRIEVE and STORE messages to the LMCache server's gRPC handlers. KV is copied directly between the server's L1 and the GPU blocks; L2 is reached only through L1.">
           <rect class="grp" x="8" y="8" width="176" height="228" rx="10"/>
@@ -77,7 +70,6 @@
         </svg>
         <figcaption>Control (top) carries token and block IDs over gRPC; the server copies KV (bottom) between L1 and vLLM's GPU blocks, mapped once with CUDA IPC. L2 is reached only through L1.</figcaption>
       </figure>
-      <p>Here vLLM runs at TP=1: one GPU, scheduler and worker in one process. <span class="src">vllm/config/parallel.py:1407</span> With more GPUs each worker is a process and the server keeps one object per chunk per rank; the hops are the same. IPC and <code>--isolated-ipc</code> are <a href="ipc.html">Chapter 4</a>.</p>
     </section>
 
     <section class="sec" id="journey-chunks"><h2>Chunks and chained hashes</h2>
