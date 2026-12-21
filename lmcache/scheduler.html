@@ -519,7 +519,6 @@
           <tr><td><code>finished_recving_kv_req_ids</code></td><td>IDs of loads the workers reported finished (a set)</td><td><span class="src">:294</span></td></tr>
         </tbody>
       </table>
-      <p>R moves from <code>waiting</code> to <code>kv_holding_waiting</code> when its load starts, and is admitted from there once its ID appears in <code>finished_recving_kv_req_ids</code> (<a class="fref" href="#scheduler-life">Figure 5</a>).</p>
       <figure class="scene" id="scheduler-life" data-pace="3600" aria-label="Request states for one request with an L2 hit, from arrival to finish">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 420" role="img" aria-label="State diagram of WAITING, WAITING_FOR_REMOTE_KVS, RUNNING, PREEMPTED and FINISHED, above a bar showing which prompt tokens come from APC, LMCache and prefill">
@@ -658,7 +657,6 @@
         </ol>
         <figcaption>R’s states and where its 1,400 tokens come from. Faint path: preemption.</figcaption>
       </figure>
-      <p>A preempted request restarts from token 0 with a fresh LMCache lookup, so its stored chunks load again.</p>
     </section>
 
     <section class="sec" id="scheduler-hooks"><h2>The connector hooks</h2>
