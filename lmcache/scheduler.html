@@ -650,8 +650,23 @@
     </section>
 
     <section class="sec" id="scheduler-hooks"><h2>The connector hooks</h2>
-      <p>The copy runs on the worker. vLLM drives external KV stores through a <b>KV connector</b>: <b>hooks</b> the scheduler and worker call at fixed points in a step. LMCache implements them in <code>LMCacheMPConnector</code>, one instance on the scheduler and one per worker. vLLM’s own copy of the class is used only if the import from <code>lmcache</code> fails or <code>LMCACHE_USE_UPSTREAM_MP</code> is set, so the installed LMCache is the code that runs. <span class="src">vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py:2317</span></p>
-      <p>For R, the step after parking: <code>build_connector_meta</code> plans a RETRIEVE for tokens 256 to 1,024, and on the worker <code>start_load_kv</code> submits it after the forward pass for the others is launched (<a class="fref" href="#scheduler-tl">Figure 6</a>).</p>
+      <table>
+        <thead><tr><th>Hook</th><th>When vLLM calls it</th><th>What LMCache does</th></tr></thead>
+        <tbody>
+          <tr><td><code>on_new_request</code> <span class="src">:1732</span></td><td>Request arrives, before it is queued <span class="src">vllm/v1/core/sched/scheduler.py:3468</span></td><td>Nothing, unless <code>lmcache.mp.eager_prefetch</code> is on: then it sends the lookup at once. Records the request if <code>lmcache.mp.request_snapshot</code> is on.</td></tr>
+          <tr><td><code>get_num_new_matched_tokens</code> <span class="src">:1525</span></td><td>Admission, after APC</td><td>Non-blocking LOOKUP from the APC chunk boundary. Returns <code>(None, True)</code> while running, <code>(0, False)</code> on a miss, <code>(n, True)</code> on a hit.</td></tr>
+          <tr><td><code>update_state_after_alloc</code> <span class="src">:1759</span></td><td>After block allocation</td><td>Records the GPU blocks; frees server locks on chunks APC covers.</td></tr>
+          <tr><td><code>build_connector_meta</code> <span class="src">:1853</span></td><td>End of planning</td><td>RETRIEVE ops for parked requests, STORE ops for new full chunks, flush flag after a preemption.</td></tr>
+          <tr><td><code>request_finished</code> <span class="src">:1943</span></td><td>Request ends</td><td>Ends the server session. Returns True only if a store was scheduled or store pins remain, so vLLM keeps those blocks until done. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:803</span></td></tr>
+          <tr><td><code>on_kv_cache_ready</code> <span class="src">:1175</span></td><td>Worker start, after KV sizing</td><td>Registers the KV caches with the server, starts the heartbeat. Older vLLM: registers at once.</td></tr>
+          <tr><td><code>bind_connector_metadata</code> <span class="src">:1121</span></td><td>Before the forward pass</td><td>Records the CUDA event that orders this step's loads. <span class="src">:1143</span></td></tr>
+          <tr><td><code>start_load_kv</code> <span class="src">:1214</span></td><td>After the forward is launched</td><td>Submits the L1-to-GPU retrieves.</td></tr>
+          <tr><td><code>wait_for_layer_load</code>, <code>save_kv_layer</code></td><td>Per layer</td><td>Nothing.</td></tr>
+          <tr><td><code>wait_for_save</code> <span class="src">:1306</span></td><td>End of each step</td><td>Submits the stores, does not wait.</td></tr>
+          <tr><td><code>get_finished</code> <span class="src">:1369</span></td><td>End of each step, via <code>get_transfer_results</code></td><td>Reports finished loads and stores; multi-group failures per request in <code>failed_recving</code> <span class="src">:1401</span>.</td></tr>
+          <tr><td><code>handle_preemptions</code> <span class="src">:1352</span></td><td>Start of each worker step</td><td>Flushes in-flight stores, only when flagged.</td></tr>
+        </tbody>
+      </table>
       <figure class="scene" id="scheduler-tl" data-pace="3800" aria-label="One engine step: the connector hooks in order on the scheduler and the worker">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 620" role="img" aria-label="Timeline of one engine step, time flowing down: scheduler hooks on the left, worker hooks on the right">
@@ -778,25 +793,7 @@
         </ol>
         <figcaption>One engine step, time flowing down.</figcaption>
       </figure>
-      <p>Synchronous loads go before the forward, which needs them; an async load is not needed until a later step, so it starts after, off the critical path. <span class="src">vllm/v1/worker/gpu/kv_connector.py:232-236, :276-284</span></p>
-      <p>The overlapping copy is safe: it waits only for GPU work before the bind event, <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1121-1143</span> it writes R’s blocks, which nothing in the batch reads, and it skips the first <code>num_vllm_hit_tokens − start</code> tokens (0 for R, 128 with APC at 384), so shared APC blocks are never overwritten. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:681</span></p>
-      <table>
-        <thead><tr><th>Hook</th><th>When vLLM calls it</th><th>What LMCache does</th></tr></thead>
-        <tbody>
-          <tr><td><code>on_new_request</code> <span class="src">:1732</span></td><td>Request arrives, before it is queued <span class="src">vllm/v1/core/sched/scheduler.py:3468</span></td><td>Nothing, unless <code>lmcache.mp.eager_prefetch</code> is on: then it sends the lookup at once. Records the request if <code>lmcache.mp.request_snapshot</code> is on.</td></tr>
-          <tr><td><code>get_num_new_matched_tokens</code> <span class="src">:1525</span></td><td>Admission, after APC</td><td>Non-blocking LOOKUP from the APC chunk boundary. Returns <code>(None, True)</code> while running, <code>(0, False)</code> on a miss, <code>(n, True)</code> on a hit.</td></tr>
-          <tr><td><code>update_state_after_alloc</code> <span class="src">:1759</span></td><td>After block allocation</td><td>Records the GPU blocks; frees server locks on chunks APC covers.</td></tr>
-          <tr><td><code>build_connector_meta</code> <span class="src">:1853</span></td><td>End of planning</td><td>RETRIEVE ops for parked requests, STORE ops for new full chunks, flush flag after a preemption.</td></tr>
-          <tr><td><code>request_finished</code> <span class="src">:1943</span></td><td>Request ends</td><td>Ends the server session. Returns True only if a store was scheduled or store pins remain, so vLLM keeps those blocks until done. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:803</span></td></tr>
-          <tr><td><code>on_kv_cache_ready</code> <span class="src">:1175</span></td><td>Worker start, after KV sizing</td><td>Registers the KV caches with the server, starts the heartbeat. Older vLLM: registers at once.</td></tr>
-          <tr><td><code>bind_connector_metadata</code> <span class="src">:1121</span></td><td>Before the forward pass</td><td>Records the CUDA event that orders this step's loads. <span class="src">:1143</span></td></tr>
-          <tr><td><code>start_load_kv</code> <span class="src">:1214</span></td><td>After the forward is launched</td><td>Submits the L1-to-GPU retrieves.</td></tr>
-          <tr><td><code>wait_for_layer_load</code>, <code>save_kv_layer</code></td><td>Per layer</td><td>Nothing.</td></tr>
-          <tr><td><code>wait_for_save</code> <span class="src">:1306</span></td><td>End of each step</td><td>Submits the stores, does not wait.</td></tr>
-          <tr><td><code>get_finished</code> <span class="src">:1369</span></td><td>End of each step, via <code>get_transfer_results</code></td><td>Reports finished loads and stores; multi-group failures per request in <code>failed_recving</code> <span class="src">:1401</span>.</td></tr>
-          <tr><td><code>handle_preemptions</code> <span class="src">:1352</span></td><td>Start of each worker step</td><td>Flushes in-flight stores, only when flagged.</td></tr>
-        </tbody>
-      </table>
+      <p>LMCache implements these hooks in <code>LMCacheMPConnector</code>, one instance on the scheduler and one per worker. For R, <code>build_connector_meta</code> plans a RETRIEVE for tokens 256 to 1,024, and <code>start_load_kv</code> submits it after the forward pass for the others is launched; the copy can overlap because it writes only R’s blocks, which nothing else in the batch reads (<a class="fref" href="#scheduler-tl">Figure 6</a>).</p>
       <p class="meta">Bare <code>:line</code> numbers are in <code>lmcache/integration/vllm/lmcache_mp_connector.py</code>.</p>
     </section>
 
