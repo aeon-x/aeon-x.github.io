@@ -35,11 +35,7 @@
     </section>
 
     <section class="sec" id="ipc-channels"><h2>Block IDs, not bytes</h2>
-      <p>In multiprocess mode the vLLM worker and the LMCache server are separate processes on the same GPUs, often in separate containers (<a href="journey.html#journey-scenario">Chapter 1</a>). vLLM's KV cache is in the worker's GPU memory; L1 is host memory in the server.</p>
-      <p>Sending the bytes, the <b>engine-driven</b> path, costs the worker a copy per chunk, and c4 alone is 32 layers × 256 tokens × 4 KiB = 32 MiB (<a href="copy.html#copy-object">Chapter 4</a>). <span class="src">client/transfer_context/base.py:243 · lmcache/integration/vllm/vllm_multi_process_adapter.py:145</span></p>
-      <p>So the default, <code>lmcache_driven</code>, has the server copy on its own CUDA stream. A <code>StoreRequest</code> or <code>RetrieveRequest</code> carries only what the server can't know: <code>gpu_block_ids</code> and a <code>bytes event_ipc_handle</code>. <span class="src">multiprocess/config.py:536 · transport/grpc/protos/cache_server/client/lmcache_driven_service.proto:45, :56</span></p>
-      <p>For R, the store of c4 carries 16 block IDs and an 81-byte handle instead of 32 MiB; the load of c1 to c3 carries 768 ÷ 16 = 48 block IDs instead of 96 MiB.</p>
-      <p>Requests use gRPC only, port 5555 by default: <code>grpc://</code>, <code>grpc+unix://</code> or bare <code>host:port</code> (<code>tcp://</code> maps to <code>grpc://</code>). <span class="src">multiprocess/config.py:439, :453 · client/transport/factory.py:7, :21</span></p>
+      <p>The vLLM worker and the LMCache server are separate processes, so a store or retrieve sends only GPU block IDs and a GPU event handle over gRPC, and the server copies the KV itself: R’s store of c4 sends 16 block IDs instead of 32 MiB.</p>
       <table>
         <thead><tr><th>Channel</th><th>What crosses it</th><th>Mechanism</th></tr></thead>
         <tbody>
