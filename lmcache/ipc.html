@@ -47,9 +47,14 @@
     </section>
 
     <section class="sec" id="ipc-legs"><h2>A mapping and an ordering</h2>
-      <p><b>Mapping.</b> A GPU pointer means nothing in another process. The owner calls <code>cudaIpcGetMemHandle</code> to get a 64-byte token; the peer opens it with <code>cudaIpcOpenMemHandle</code> and gets its own pointer to the same memory. The worker exports its KV tensors once, in <code>RegisterKvCache</code>. This is the <b>memory leg</b>.</p>
-      <p><b>Ordering.</b> When <code>Store</code> arrives, the forward pass writing c4 may still be queued; and vLLM must not reuse c4's blocks before the server's copy ends. A CPU sync would stall the thread that launches vLLM's next step, so each side passes a <b>GPU event</b> the other's stream waits on: <code>ev.record(compute_stream)</code> then <code>copy_stream.wait_event(ev)</code>, split across processes. <code>wait_for_save</code> records one as the forward pass ends; the server's copy stream waits on it, copies, and replies with its own. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1306, :1334 · client/worker_transfer.py:667 · multiprocess/modules/lmcache_driven_transfer.py:1151 · transport/futures.py:296</span> This is the <b>event leg</b>, on every store and retrieve.</p>
-      <p>A process-global policy holds two switches, <code>isolated_ipc</code> and <code>use_vmm_api</code>, both off by default; the CUDA device spec reads them to pick each leg's backend. <span class="src">platform/ipc_policy.py:11 · platform/devices/cuda/__init__.py:28, :59</span></p>
+      <p>Every transfer between the processes uses two <b>legs</b>, each with a backend chosen by two switches, <code>isolated_ipc</code> and <code>use_vmm_api</code> (both off by default).</p>
+      <table>
+        <thead><tr><th>Leg</th><th>What it does</th><th>When</th></tr></thead>
+        <tbody>
+          <tr><td><b>Memory leg</b></td><td>Gives the server its own pointer to vLLM’s <code>kv_caches</code>: the worker calls <code>cudaIpcGetMemHandle</code>, the server <code>cudaIpcOpenMemHandle</code>.</td><td>Once, in <code>RegisterKvCache</code></td></tr>
+          <tr><td><b>Event leg</b></td><td>A GPU event each way, so the server’s copy waits for vLLM’s forward pass and vLLM waits for the copy, with no CPU sync.</td><td>Every store and retrieve</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section class="sec" id="ipc-isolated"><h2>/dev/shm or the driver</h2>
