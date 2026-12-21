@@ -636,7 +636,6 @@ vllm serve Qwen/Qwen3-14B --kv-transfer-config \
         </ol>
         <figcaption>The connector's answer decides vLLM's allocator, LMCache's wrapper and how the handle travels.</figcaption>
       </figure>
-      <div class="callout warn"><b>Not confirmed</b><p>Read from code, not run. <code>docs/source/mp/deployment.rst</code> and the <code>ipc_wrapper</code> design doc say VMM is incompatible with isolated IPC; the code and <code>docs/source/mp/configuration.rst</code> say fabric VMM works. vLLM's in-tree <code>LMCacheMPConnector</code> (<span class="src">vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py:1908</span>) has the same logic; which copy loads by default was not checked.</p></div>
     </section>
 
     <section class="sec" id="ipc-support"><h2>Which clients support it</h2>
