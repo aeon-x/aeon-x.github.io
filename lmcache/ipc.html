@@ -34,7 +34,7 @@
       <p class="meta">Paths are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>, <code>operator/</code>, <code>docs/</code> (LMCache repo root) or <code>vllm/</code>.</p>
     </section>
 
-    <section class="sec" id="ipc-channels"><h2>Block IDs, not bytes</h2>
+    <section class="sec" id="ipc-channels"><h2>Two channels: gRPC and CUDA IPC</h2>
       <p>The vLLM worker and the LMCache server are separate processes, so a store or retrieve sends only GPU block IDs and a GPU event handle over gRPC, and the server copies the KV itself: R’s store of c4 sends 16 block IDs instead of 32 MiB.</p>
       <p>At startup, each worker gives the server CUDA IPC handles for its <code>kv_caches</code> tensors (one per layer, holding every block on its GPU), so the server can read and write vLLM’s GPU memory directly. Each request also carries a GPU event, so the server’s copy waits for vLLM’s earlier GPU work on those blocks.</p>
       <table>
@@ -46,7 +46,7 @@
       </table>
     </section>
 
-    <section class="sec" id="ipc-legs"><h2>A mapping and an ordering</h2>
+    <section class="sec" id="ipc-legs"><h2>Two legs: memory and event</h2>
       <p>Every transfer between the processes uses two <b>legs</b>, each with a backend chosen by two switches, <code>isolated_ipc</code> and <code>use_vmm_api</code> (both off by default).</p>
       <table>
         <thead><tr><th>Leg</th><th>What it does</th><th>When</th></tr></thead>
