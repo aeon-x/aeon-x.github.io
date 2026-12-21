@@ -798,9 +798,7 @@
     </section>
 
     <section class="sec" id="scheduler-store"><h2>What gets stored</h2>
-      <p><code>build_connector_meta</code> also offers each request’s newly complete chunks as STOREs, submitted in <code>wait_for_save</code>: of the computed, allocated and (by default) prompt tokens not yet counted as stored, as many <b>whole chunks</b> as fit. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:448-460</span></p>
-      <p>R’s 1,024 hit tokens already count as stored. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1687</span> The 376 new tokens hold one whole chunk, c4 (1,024 to 1,279); the 120-token tail stays on the GPU.</p>
-      <p>A partial chunk is not stored because lookups also end on whole chunks, so it would never be found; <code>lmcache.mp.save_unfull_chunk</code> changes both. Generated tokens are stored only with <code>lmcache.mp.save_decode_cache</code>, so after a preemption they are recomputed (<a class="fref" href="#scheduler-store-fig">Figure 7</a>). <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:899-902</span></p>
+      <p>Each step, every new whole prompt chunk is stored: for R that is c4 (tokens 1,024 to 1,279), while the 120-token tail and generated tokens stay only on the GPU (<a class="fref" href="#scheduler-store-fig">Figure 7</a>).</p>
       <figure class="fig" id="scheduler-store-fig">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 200" role="img" aria-label="A prompt of three full chunks and a partial chunk, followed by generated tokens; only the full prompt chunks are stored by default">
@@ -839,7 +837,6 @@
         </div>
         <figcaption>What is stored by default, drawn with three full chunks and a tail.</figcaption>
       </figure>
-      <p>The chunk size is the server’s <code>--chunk-size</code> (default 256) or a larger <code>lmcache.mp.chunk_size</code>, rounded up to vLLM’s block size. <span class="src">lmcache/v1/multiprocess/config.py:457 · lmcache/integration/vllm/vllm_multi_process_adapter.py:269 · lmcache/integration/vllm/lmcache_mp_metadata.py:453</span></p>
       <table>
         <thead><tr><th>Option (<code>kv_connector_extra_config</code>)</th><th>Default</th><th>Effect</th></tr></thead>
         <tbody>
