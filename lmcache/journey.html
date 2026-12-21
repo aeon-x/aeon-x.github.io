@@ -32,15 +32,9 @@
   <div class="band"><div class="wrap">
 
     <section class="sec" id="journey-why"><h2>Why keep KV outside the GPU</h2>
-      <p>Prefill computes a key and a value vector per token in every layer: the <b>KV cache</b>. A token's KV depends on every token before it, so only a <b>prefix</b> can be reused.</p>
-      <p>KV is large. In the example model (32 layers, 8 KV heads of 128 dimensions, bf16, as in <a href="copy.html">Chapter 5</a>): 2 × 8 × 128 × 2 bytes = 4 KiB per layer, 32 × 4 KiB = 128 KiB per token, and 175 MiB for a 1,400-token prompt.</p>
-      <p>vLLM's <b>automatic prefix caching (APC)</b> keeps finished requests' KV in GPU blocks, hashed per block, but those blocks are free memory: new requests take them least recently used first. <span class="src">vllm/v1/core/kv_cache_utils.py:247 · vllm/v1/core/block_pool.py:702, :786</span> Under load, a prefix that returns after enough other traffic is computed again.</p>
-      <p>GPU memory is fixed, so LMCache keeps copies in larger, cheaper <b>tiers</b> and copies a prefix back when a request needs it:</p>
-      <ul>
-        <li><b>L1</b>: host DRAM owned by the LMCache server. Fast to and from the GPU, but limited, so it evicts.</li>
-        <li><b>L2</b>: anything behind an L2 adapter (disk, object stores, other servers). Large and slower. Here: one <code>fs</code> adapter, one file per chunk.</li>
-      </ul>
-      <p>KV never moves directly between the GPU and L2; it always passes through L1. The diagrams give the GPU, L1 and L2 one colour each. Nothing here was measured, so whether loading beats recomputing is not shown.</p>
+      <p>Each token leaves 128 KiB of <b>KV cache</b> on the GPU for Llama-3.1-8B (32 layers, 8 KV heads of 128 dimensions, bf16: 2 × 8 × 128 × 2 bytes × 32 layers), so a 1,400-token prompt takes 175 MiB.
+        vLLM's prefix cache (<b>APC</b>) keeps that KV only until newer requests need the space, after which a returning prompt is computed again.
+        LMCache keeps copies in host DRAM (<b>L1</b>) and in storage (<b>L2</b>, always reached through L1), and loads them back instead of recomputing.</p>
     </section>
 
     <section class="sec" id="journey-mp"><h2>Multiprocess mode</h2>
