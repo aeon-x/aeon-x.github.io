@@ -509,14 +509,7 @@
     </section>
 
     <section class="sec" id="scheduler-states"><h2>Parking a request with a hit</h2>
-      <p>The copy takes at least one step. R needs blocks now, so the copy has a destination, but not a running slot. On a hit, admission: <span class="src">vllm/v1/core/sched/scheduler.py:1729-1756</span></p>
-      <ol class="flow">
-        <li><p>schedules 0 tokens for R and allocates blocks for its first 1,024;</p></li>
-        <li><p>sets R to <code>WAITING_FOR_REMOTE_KVS</code>, a blocked <code>RequestStatus</code>, <span class="src">vllm/v1/request.py:430</span> and its computed count to 1,024, unread until the load finishes;</p></li>
-        <li><p>skips R into <code>kv_holding_waiting</code>, the queue of waiting requests that hold blocks. <span class="src">scheduler.py:1180-1191, :1829-1830</span></p></li>
-      </ol>
-      <p><code>kv_holding_waiting</code> is drained before <code>waiting</code> every step, so a request holding blocks never sits behind one that cannot get any. <span class="src">scheduler.py:262-266, :1209-1212</span></p>
-      <p>When the load finishes, R’s ID goes into <code>finished_recving_kv_req_ids</code>. <span class="src">scheduler.py:4182-4201</span> Next pass, <code>_handle_blocked_waiting_request</code> adds the blocks to the prefix cache and sets R back to <code>WAITING</code> (or <code>PREEMPTED</code>); R is admitted with 1,024 tokens cached and computes 376 (<a class="fref" href="#scheduler-life">Figure 5</a>). <span class="src">scheduler.py:4143, :4078</span></p>
+      <p>On a hit, vLLM allocates R’s blocks, schedules 0 tokens and parks R as <code>WAITING_FOR_REMOTE_KVS</code> while the worker copies the KV in; when the copy finishes, R is admitted with 1,024 tokens cached and computes only the last 376 (<a class="fref" href="#scheduler-life">Figure 5</a>).</p>
       <figure class="scene" id="scheduler-life" data-pace="3600" aria-label="Request states for one request with an L2 hit, from arrival to finish">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 420" role="img" aria-label="State diagram of WAITING, WAITING_FOR_REMOTE_KVS, RUNNING, PREEMPTED and FINISHED, above a bar showing which prompt tokens come from APC, LMCache and prefill">
@@ -655,7 +648,7 @@
         </ol>
         <figcaption>R’s states and where its 1,400 tokens come from. Faint path: preemption.</figcaption>
       </figure>
-      <p><b>Preemption:</b> when <code>running</code> runs out of blocks, vLLM frees a running request’s blocks and puts it at the front of <code>waiting</code> to restart from token 0, with a fresh LMCache lookup and request tracker, so its stored prompt chunks can load again. <span class="src">scheduler.py:2093 · lmcache/integration/vllm/lmcache_mp_connector.py:2350</span></p>
+      <p>A preempted request restarts from token 0 with a fresh LMCache lookup, so its stored chunks load again.</p>
       <table>
         <thead><tr><th>Name</th><th>Holds</th><th>Source</th></tr></thead>
         <tbody>
