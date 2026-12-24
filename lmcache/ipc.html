@@ -328,8 +328,8 @@
       <p>Each stream gets its own slot, so its number only grows and a wait for 7 is also met by 8.</p>
     </section>
 
-    <section class="sec" id="ipc-walk"><h2>The store of c4</h2>
-      <p>The store of c4 under isolated IPC (<a class="fref" href="#ipc-hero">Figure 4</a>). For illustration, the worker's slot holds 6 and the server's 3.</p>
+    <section class="sec" id="ipc-walk"><h2>One store, step by step</h2>
+      <p>R’s store of c4, its fifth chunk (tokens 1,024 to 1,279, 16 blocks), under isolated IPC (<a class="fref" href="#ipc-hero">Figure 4</a>). For illustration, the worker's slot holds 6 and the server's 3.</p>
       <ol class="flow">
         <li><p><b>Register</b>, once, long before R: <code>RegisterKvCache</code> sends 32 raw wrappers; the server opens vLLM's KV allocation.</p></li>
         <li><p><b>Record.</b> R's forward pass writes c4's 16 blocks; <code>wait_for_save</code> records on the same stream, so the slot reads 7 once the pass is done.</p></li>
