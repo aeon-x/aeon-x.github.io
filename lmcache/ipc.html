@@ -329,17 +329,7 @@
     </section>
 
     <section class="sec" id="ipc-walk"><h2>One store, step by step</h2>
-      <p>R’s store of c4, its fifth chunk (tokens 1,024 to 1,279, 16 blocks), under isolated IPC (<a class="fref" href="#ipc-hero">Figure 4</a>). For illustration, the worker's slot holds 6 and the server's 3.</p>
-      <ol class="flow">
-        <li><p><b>Register</b>, once, long before R: <code>RegisterKvCache</code> sends 32 raw wrappers; the server opens vLLM's KV allocation.</p></li>
-        <li><p><b>Record.</b> R's forward pass writes c4's 16 blocks; <code>wait_for_save</code> records on the same stream, so the slot reads 7 once the pass is done.</p></li>
-        <li><p><b>Send.</b> <code>Store</code> carries 16 block IDs and the 81-byte handle; the worker does not wait for the GPU.</p></li>
-        <li><p><b>Wait.</b> The server imports the handle (its buffer mapping is cached) and its copy stream waits for 7.</p></li>
-        <li><p><b>Copy</b> c4's 16 blocks into one 32 MiB L1 object (<a href="copy.html">Chapter 4</a>, <a href="l1.html">Chapter 10</a>).</p></li>
-        <li><p><b>Reply.</b> The server records on its copy stream (slot 4 after the copy) and returns that handle; the worker waits on it before c4's blocks are reused.</p></li>
-      </ol>
-      <p>gRPC carried 16 block IDs and two 81-byte handles. The KV and both semaphore buffers were opened through the driver.</p>
-      <p>The load of c1 to c3 runs in reverse: the worker records in <code>bind_connector_metadata</code>, before the forward pass, and sends <code>Retrieve</code> with 48 block IDs; vLLM reads them after the server's event (<a href="journey.html#journey-hero">Chapter 1</a>). <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1143</span></p>
+      <p>Under isolated IPC, the store of c4, the one new full chunk <a href="journey.html#journey-scenario">R</a> computes (tokens 1,024 to 1,279), sends only 16 block IDs and an 81-byte event handle over gRPC; the server waits on the event, copies the blocks into L1 and replies with its own event (<a class="fref" href="#ipc-hero">Figure 4</a>).</p>
       <figure class="scene" id="ipc-hero" data-pace="3800" aria-label="One store under isolated IPC">
       <div class="stage">
         <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="The vLLM worker sends block IDs and an event handle over gRPC; the LMCache server waits on the event in GPU memory, copies the block from the mapped KV cache into L1 and replies with its own event handle">
