@@ -618,15 +618,18 @@ vllm serve Qwen/Qwen3-14B --kv-transfer-config \
     </section>
 
     <section class="sec" id="ipc-limits"><h2>What can still go wrong</h2>
-      <ul>
-        <li><b>Distinct PID values.</b> Exporter and importer must have different PID numbers, even across namespaces, or <code>cudaIpcOpenMemHandle</code> fails with error 201. Regular containers provide this, per the deployment guide. <span class="src">docs/design/v1/platform/devices/cuda/ipc_wrapper.md:70 · docs/source/mp/deployment.rst:104</span></li>
-        <li><b>A context on every thread.</b> Driver calls need a bound CUDA context; <code>RawCudaIPCWrapper</code> calls <code>_bind_primary_context</code> before <code>cuMemGetAddressRange</code>. This fixes re-registration from the heartbeat thread after a server restart. <span class="src">platform/devices/cuda/utils.py:133 · platform/devices/cuda/ipc_wrapper.py:292</span></li>
-        <li><b>Open mappings pin memory.</b> A dead worker's KV pool stays pinned until <code>GPUCacheContext.close()</code> unmaps it, on unregister or when the worker is reaped after <code>worker_reap_timeout_seconds</code> (120 s). <span class="src">platform/devices/cuda/cache_context.py:535 · multiprocess/config.py:152</span></li>
-        <li><b>Semaphore buffers are never freed.</b> A process keeps its own and every imported buffer for life: a new allocation at a freed address can get a byte-identical IPC handle, so a stale handle could silently hit fresh memory. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:120</span></li>
-        <li><b>No timeout on the event IPC.</b> If the peer dies before writing the value, the wait never ends, as with CUDA events; request timeouts and heartbeats catch it. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:92</span></li>
-        <li><b><code>cuda-python</code> on both sides.</b> Both isolated backends call the driver through <code>cuda.bindings</code>. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:126</span></li>
-      </ul>
-      <div class="callout warn"><b>Not confirmed</b><p>Which LMCache release first carries the context-binding fix: the checkout's history is shallow.</p></div>
+      <p>Isolated IPC has six known pitfalls:</p>
+      <table>
+        <thead><tr><th>Pitfall</th><th>What happens</th></tr></thead>
+        <tbody>
+          <tr><td>Same PID number</td><td><code>cudaIpcOpenMemHandle</code> fails (error 201); separate containers avoid it. <span class="src">docs/design/v1/platform/devices/cuda/ipc_wrapper.md:70 · docs/source/mp/deployment.rst:104</span></td></tr>
+          <tr><td>No CUDA context on a thread</td><td>Driver calls fail; <code>RawCudaIPCWrapper</code> binds the primary context first. <span class="src">platform/devices/cuda/utils.py:133 · platform/devices/cuda/ipc_wrapper.py:292</span></td></tr>
+          <tr><td>Dead worker</td><td>Its KV stays pinned until it is reaped (120 s). <span class="src">platform/devices/cuda/cache_context.py:535 · multiprocess/config.py:152</span></td></tr>
+          <tr><td>Semaphore buffers</td><td>Never freed, so a stale handle never hits new memory. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:120</span></td></tr>
+          <tr><td>Peer dies mid-wait</td><td>The wait never ends; request timeouts and heartbeats catch it. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:92</span></td></tr>
+          <tr><td><code>cuda-python</code></td><td>Needed on both sides. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:126</span></td></tr>
+        </tbody>
+      </table>
       <p>Next, <a href="copy.html">Chapter 4</a>: how the server gathers c4's 16 blocks into one L1 object.</p>
     </section>
 
