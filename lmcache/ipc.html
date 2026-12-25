@@ -615,15 +615,6 @@ vllm serve Qwen/Qwen3-14B --kv-transfer-config \
           <tr><td>XPU</td><td>Refused</td><td>Raises if isolated IPC is on <span class="src">platform/devices/xpu/ipc_wrapper.py:280</span></td></tr>
         </tbody>
       </table>
-      <h3>The Kubernetes operator defaults it on for NVIDIA</h3>
-      <p>It configures both sides, so it can:</p>
-      <ol class="flow">
-        <li><div>Unset means on for NVIDIA. <span class="src">operator/api/v1alpha1/lmcacheengine_defaults.go:54</span></div></li>
-        <li><div>Adds <code>--isolated-ipc</code> to the server and <code>lmcache.mp.isolated_ipc</code> to the connection ConfigMap. <span class="src">operator/internal/resources/compute.go:65</span> <span class="src">operator/internal/resources/configmap.go:50</span></div></li>
-        <li><div>The webhook gives opted-in vLLM pods a private memory-backed <code>/dev/shm</code>, not the host's. <span class="src">operator/internal/webhook/pod_inject_common.go:215</span></div></li>
-        <li><div><code>CacheBlendEngine</code> is pinned to legacy. <span class="src">operator/internal/resources/cacheblend_engine.go:70</span></div></li>
-      </ol>
-      <p>The operator is deprecated and expected to be removed in 2027Q1.</p>
     </section>
 
     <section class="sec" id="ipc-limits"><h2>What can still go wrong</h2>
