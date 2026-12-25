@@ -615,7 +615,6 @@ vllm serve Qwen/Qwen3-14B --kv-transfer-config \
           <tr><td>XPU</td><td>Refused</td><td>Raises if isolated IPC is on <span class="src">platform/devices/xpu/ipc_wrapper.py:280</span></td></tr>
         </tbody>
       </table>
-      <div class="callout warn"><b>Not confirmed</b><p>Read from code, not run. ROCm inherits the CUDA selection, but the CUDA design docs and the operator call these backends NVIDIA-only. CacheBlend and qstore follow <code>docs/source/mp/deployment.rst</code>; their KV-wrapper paths were not checked.</p></div>
       <h3>The Kubernetes operator defaults it on for NVIDIA</h3>
       <p>It configures both sides, so it can:</p>
       <ol class="flow">
