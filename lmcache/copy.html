@@ -33,11 +33,9 @@
 
     <section class="sec" id="copy-scope">
       <h2>Pages and chunks</h2>
-      <p>R needs two copies (<a href="journey.html">Chapter 1</a>): chunks c1 to c3 (tokens 256 to 1,024) from L1 into GPU memory before it runs, and its new chunk c4 (tokens 1,024 to 1,280) into L1 after prefill.</p>
-      <p>vLLM keeps KV in 16-token <b>pages</b> (vLLM calls them blocks) scattered over one GPU allocation; a request’s <b>block table</b> lists their <b>block ids</b>, ⌈1,400 ÷ 16⌉ = 88 for R. L1 keeps each 256-token <b>chunk</b> as one contiguous <b>object</b> in pinned host memory (<a href="l1.html">Chapter 10</a>). So each copy gathers 16 pages into one object, or scatters one back.</p>
-      <p>In the default <code>lmcache_driven</code> mode the server does the copy, not vLLM’s worker, so it stays out of vLLM’s step. The worker shares its KV memory once (<a href="ipc.html">Chapter 3</a>); after that a STORE or RETRIEVE carries only block ids and an <b>event handle</b> (<a class="fref" href="#copy-hero">Figure 1</a>). <code>engine_driven</code> (PREPARE / COMMIT) has the worker copy instead; <code>auto</code> enables both. <span class="src">multiprocess/config.py:111-117</span></p>
-      <p><b>Example.</b> R: a 1,400-token prompt, 256-token chunks, TP 1. Assume 32 layers, 8 KV heads of 128, bf16, 16-token pages; the code reads the real values from the registered tensors. Paths are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>, <code>csrc/</code>, <code>docs/</code> or <code>vllm/</code>.</p>
-    <figure class="scene" id="copy-hero" aria-label="Gather on store, scatter on retrieve" data-pace="3800">
+      <p>vLLM keeps R’s KV in 16-token pages (vLLM’s blocks) scattered over GPU memory, while L1 keeps each 256-token chunk as one object, so the server gathers c4’s 16 pages into one object on store and scatters 48 pages back for c1 to c3 on retrieve; a request carries only block IDs and an event handle (<a class="fref" href="#copy-hero">Figure 1</a>). <span class="src">multiprocess/config.py:111-117</span></p>
+      <p class="meta">Numbers assume 32 layers, 8 KV heads of 128, bf16 and TP 1. Paths are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>, <code>csrc/</code>, <code>docs/</code> or <code>vllm/</code>.</p>
+      <figure class="scene" id="copy-hero" aria-label="Gather on store, scatter on retrieve" data-pace="3800">
       <div class="stage">
         <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="Sixteen scattered vLLM pages of one chunk are gathered into one L1 object on store and scattered back on retrieve">
           <rect class="bx gpu" data-hi="2" x="10" y="14" width="300" height="404" rx="10"/>
@@ -208,24 +206,7 @@
 
     <section class="sec" id="copy-gpu">
       <h2>vLLM’s KV tensors</h2>
-      <p>On vLLM <code>main</code> all layers share one GPU allocation; each layer is a view <code>[blocks, heads, tokens per block, content]</code>, the content being one head’s K and V: 128 + 128 = 256 values. <span class="src">vllm/v1/worker/utils.py:603-607</span> <span class="src">vllm/v1/kv_cache_interface.py:648-653</span></p>
-      <p>The physical axis order is the <b>layout</b>. The fallback, <code>LBNHC</code> (LMCache’s <code>NHD</code>: tokens before heads), makes one page of one layer a single run: 16 × 8 × 256 × 2 bytes = 64 KiB of 4 KiB token rows. So a page of a layer moves as one piece. <span class="src">vllm/v1/kv_cache_layout.py:24-25</span> <span class="src">vllm/v1/attention/backends/utils.py:298</span> <span class="src">lmcache/integration/vllm/utils.py:56-60</span></p>
-
-      <h3>Registration, once</h3>
-      <p>At <code>on_kv_cache_ready</code> the worker sends one <code>RegisterKvCache</code> with an IPC handle per layer tensor; the server rebuilds the tensors and detects the layout. <span class="src">client/worker_transfer.py:599</span> <span class="src">platform/kv_wrap.py:50</span></p>
-      <p>The server then builds a <b>cache context</b>: per-layer pointers, a shape descriptor, an <code>EngineKVFormat</code> per <b>kernel group</b> (layers one kernel copies together) and <b>object groups</b> (kernel groups stored in one object). <span class="src">platform/devices/cuda/cache_context.py:422-469</span> <span class="src">common/kv_layer_groups.py:47-56, :283</span> The example has one of each, so a chunk is one object.</p>
-      <table>
-        <tr><th>Field of RegisterKvCacheRequest</th><th>What it carries</th></tr>
-        <tr><td><code>kv_cache</code></td><td>One <code>DeviceIpcWrapper</code> per layer tensor (<a href="ipc.html">Chapter 3</a>)</td></tr>
-        <tr><td><code>model_name</code>, <code>world_size</code>, <code>engine_type</code></td><td>Cache identity; part of every ObjectKey</td></tr>
-        <tr><td><code>encoded_layout_hints</code></td><td><code>kv_layout</code>: <code>NHD</code> or <code>HND</code></td></tr>
-        <tr><td><code>engine_group_infos</code></td><td>Per group: layer indices, tokens per block, sliding window, recurrent state, TP replicas, DCP shards</td></tr>
-        <tr><td><code>chunk_size</code></td><td>Tokens per chunk, as the client resolved it</td></tr>
-      </table>
-      <p><span class="src">transport/grpc/protos/cache_server/client/lmcache_driven_service.proto:11</span> <span class="src">transport/grpc/protos/common.proto:59</span> <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:2572</span></p>
-
-      <h3>Other layouts</h3>
-      <p>Older vLLM and some FlashInfer layouts split K and V into two planes, MLA stores one latent row per token, and hybrid models have several block tables (<a class="fref" href="#copy-layouts">Figure 2</a>).</p>
+      <p>All layers share one GPU allocation, each layer a <code>[blocks, tokens, heads, K+V]</code> array in vLLM’s fallback NHD layout, so one page of one layer is a single 64 KiB run; older vLLM, MLA and hybrid models change the shape (<a class="fref" href="#copy-layouts">Figure 2</a>). <span class="src">vllm/v1/worker/utils.py:603-607</span> <span class="src">vllm/v1/kv_cache_layout.py:24-25</span></p>
       <figure class="fig" id="copy-layouts">
         <div class="stage">
         <svg class="dk" viewBox="0 0 900 360" role="img" aria-label="Four KV layouts and the L1 object each one produces">
@@ -344,14 +325,11 @@
         <tr><td>Sliding window narrower than a chunk</td><td>Only the last W tokens’ blocks of each chunk are copied; a retrieve reads only the chunks inside the window.</td><td><span class="src">object_group_transfer/planning.py:55-125</span> <span class="src">modules/lmcache_driven_transfer.py:1575</span></td></tr>
         <tr><td>Mamba / GDN state</td><td>One state block per chunk. A chunk whose blocks are all the null block (id 0 by default) is not stored.</td><td><span class="src">modules/lmcache_driven_transfer.py:116, :1139</span> <span class="src">multiprocess/config.py:465</span></td></tr>
       </table>
-      <div class="callout warn"><b>Not confirmed</b><p>The layout depends on backend and GPU (FlashInfer on compute capability 10 prefers <code>LBHNC</code>, HND); this page assumes <code>NHD</code>. <span class="src">vllm/v1/attention/backends/flashinfer.py:912-917</span></p></div>
     </section>
 
     <section class="sec" id="copy-object">
       <h2>One object per chunk</h2>
-      <p>Byte order in the object sets how many pieces a copy moves. In prompt order (token 0 of every layer, then token 1), one page’s rows in a layer would sit 32 × 4 KiB = 128 KiB apart: 256 × 32 = 8,192 separate 4 KiB copies per chunk.</p>
-      <p>LMCache uses <code>[planes, layers, tokens, D]</code> (2LTD), D being one token’s bytes in one layer. <span class="src">platform/devices/cuda/cache_context.py:298-300</span> <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:162-166</span> In a layer the tokens are contiguous, so a page stays one 16 × D run; in a token the heads keep vLLM’s NHD order (<a class="fref" href="#copy-fmt">Figure 3</a>).</p>
-      <p><b>For c4:</b> D = 8 × (128 + 128) × 2 bytes = 4 KiB; a layer is 256 × 4 KiB = 1 MiB; the object is 32 × 1 MiB = 32 MiB, moved as 32 layers × 16 pages = 512 runs of 64 KiB. Offset(plane, layer, token) = ((plane × 32 + layer) × 256 + token) × 4 KiB.</p>
+      <p>L1 stores each chunk as <code>[planes, layers, tokens, D]</code>, D being one token’s 4 KiB in one layer, so a page stays one 64 KiB run and c4’s 32 MiB object moves as 32 layers × 16 pages = 512 runs (<a class="fref" href="#copy-fmt">Figure 3</a>). <span class="src">platform/devices/cuda/cache_context.py:298-300</span> <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:162-166</span></p>
       <figure class="scene" id="copy-fmt" aria-label="The layout of one L1 object" data-pace="3600">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 380" role="img" aria-label="An L1 object split into planes, layers, pages of tokens and heads">
@@ -513,34 +491,21 @@
         </ol>
         <figcaption>c4’s object from the outside in. Every level is contiguous, so an offset is one multiplication per level.</figcaption>
       </figure>
-      <p>The example’s sizes (staging: <a href="#copy-engines">Two copy paths</a>). <span class="src">platform/devices/cuda/cache_context.py:117-121, :476</span></p>
       <div class="big">
         <div><b>128 KiB</b>per token (example)</div>
         <div><b>32 MiB</b>per 256-token object</div>
         <div><b>64 KiB</b>per page per layer</div>
         <div><b>128 MiB</b>GPU staging per worker</div>
       </div>
-
       <h3>Chunks are whole pages</h3>
-      <p>A page split across two chunks would belong to two objects, so the chunk size must be a multiple of the page size. It is enforced three times:</p>
-      <ul>
-        <li>The client rounds the chunk size up to the block alignment (400-token pages give at least a 400-token chunk). <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:306</span></li>
-        <li>Registration refuses a chunk that is not a multiple of a group’s tokens per block. <span class="src">vllm_multi_process_adapter.py:1646-1655</span></li>
-        <li>The kernel checks blocks per object × block size = chunk. <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:449-452</span></li>
-      </ul>
+      <p>A page can’t belong to two objects, so the chunk size must be a multiple of the page size: the client rounds it up, and registration and the kernel check it. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:306, :1646-1655</span> <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:449-452</span></p>
       <h3>The unfull tail</h3>
-      <p>R’s 120-token tail is stored only with <code>lmcache.mp.save_unfull_chunk</code> and an unfull-chunk L1 (<a href="l1.html">Chapter 10</a>). A tail object keeps the full layout: its block list is cut to the real blocks and front-padded with copies of the first, which the kernel’s <code>skip_prefix_n_blocks</code> skips. <span class="src">object_group_transfer/unfull_chunk.py:146, :213-216</span> A sliding-window tail may add one lead block, at the end of the object and the start of staging. <span class="src">unfull_chunk.py:29, :223</span> <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:747-748</span></p>
+      <p>R’s 120-token tail is stored only with an unfull-chunk L1 (<a href="l1.html">Chapter 10</a>); its object keeps the full layout, and the kernel skips the missing front blocks. <span class="src">object_group_transfer/unfull_chunk.py:146, :213-216</span></p>
     </section>
 
     <section class="sec" id="copy-address">
       <h2>Finding one token</h2>
-      <p>Follow token 1,100 of R, layer 5, in c4.</p>
-      <ol class="flow">
-        <li><div><b>L1 needs only the chunk.</b> 1,100 // 256 = 4: c4, position 1,100 − 1,024 = 76. In layer 5 the row starts (5 × 256 + 76) × 4 KiB = 5,554,176 bytes into the object.</div></li>
-        <li><div><b>The GPU needs the block table.</b> R’s page 1,100 // 16 = 68, slot 1,100 % 16 = 12. c4’s STORE lists pages 64 to 79, so page 68 is entry 4: block 28 in the example.</div></li>
-        <li><div><b>Both meet.</b> In layer 5’s tensor the row starts 28 × 64 KiB + 12 × 4 KiB = 1,835,008 + 49,152 bytes past the base. It is the same 4 KiB row on both sides; head <i>h</i> starts <i>h</i> × 512 bytes in.</div></li>
-      </ol>
-      <p>Entry 4 fills object positions 64 to 79, and 64 + 12 = 76: the sides agree. Only the GPU side needs the block id, so that is all a request says about memory; the GPU does the rest per thread block (<a class="fref" href="#copy-addr">Figure 4</a>). <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:341-366</span></p>
+      <p>Token 1,100 of R in layer 5 is position 76 of c4 in L1 and slot 12 of block 28 on the GPU: the L1 address needs only the chunk, the GPU address also needs the block table, which is why a request sends block IDs (<a class="fref" href="#copy-addr">Figure 4</a>). <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:341-366</span></p>
       <figure class="fig" id="copy-addr">
         <div class="stage">
         <svg class="dk" viewBox="0 0 900 330" role="img" aria-label="Address arithmetic for token 1,100 of R, layer 5">
@@ -603,9 +568,7 @@
 
     <section class="sec" id="copy-engines">
       <h2>Two copy paths</h2>
-      <p>c4 is 512 runs of 64 KiB. A GPU moves memory with its SMs (a kernel) or its <b>copy engine</b> (the DMA unit behind <code>cudaMemcpy</code>); LMCache has a path for each (<a class="fref" href="#copy-paths">Figure 5</a>).</p>
-      <p><b>Kernel path</b>, any layout: <code>multi_layer_block_kv_transfer</code> runs one thread block per (plane, page, layer), 1 × 16 × 32 = 512 for c4, between vLLM’s pages and a GPU <b>staging slot</b>; one <code>cudaMemcpyAsync</code> moves the 32 MiB slot to pinned memory. <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:441-473</span> <span class="src">csrc/cuda/mp_mem_kernels.cu:131-232</span> A cache context has 4 slots (128 MiB here). A store uses one; a retrieve batches up to 4 chunks, so c1 to c3 would be 3 host-to-GPU copies and one kernel of 1 × 48 × 32 blocks. <span class="src">platform/devices/cuda/cache_context.py:61-121, :476</span> <span class="src">modules/lmcache_driven_transfer.py:1242, :1629</span></p>
-      <p><b>Direct path</b>: one <code>cudaMemcpyBatchAsync</code> (CUDA 12.8+) per chunk with one entry per (plane, layer, page), so 512 entries of 64 KiB straight between pages and object. No staging, no SMs. <span class="src">csrc/cuda/mp_mem_kernels.cu:612-725</span></p>
+      <p>The server copies either with a kernel through a GPU staging slot or with one batched copy straight to L1, and takes the direct path whenever it can: at 64 KiB per page per layer, c1 to c4 go direct (<a class="fref" href="#copy-paths">Figure 5</a>).</p>
       <figure class="scene" id="copy-paths" aria-label="Staged kernel path and direct copy path" data-pace="3800">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 400" role="img" aria-label="The kernel path stages through GPU slots; the direct path copies pages straight to pinned host memory">
@@ -716,57 +679,27 @@
         </ol>
         <figcaption>The kernel path (steps 1 to 3) stages through a GPU slot on SMs; the direct path (steps 4 and 5) goes straight to pinned memory.</figcaption>
       </figure>
-      <p>Direct costs CPU per entry: about 0.6 µs on an H200, with the copy engine at about 55 GB/s, so a chunk takes about max(entries × 0.6 µs, bytes ÷ 55 GB/s). <span class="src">docs/design/v1/multiprocess/lmcache_driven_transfer_copy_paths.md:425-436</span></p>
-      <ul>
-        <li>c4 at TP 1: 512 × 0.6 µs ≈ 307 µs of CPU against 33.6 MB ÷ 55 GB/s ≈ 610 µs of copying. The CPU cost hides.</li>
-        <li>At <a href="#copy-tp">TP 4</a>, 16 KiB entries: 307 µs against 8.4 MB ÷ 55 GB/s ≈ 153 µs. The kernel path wins.</li>
-      </ul>
-      <p>Break-even is 0.6 µs × 55 GB/s ≈ 33 KB per entry, rounded down to the 32 KiB floor. There is no flag: the conditions in step 5 decide. <span class="src">object_group_transfer/direct_copy.py:41-45</span> <span class="src">object_group_transfer/gpu_dma.py:66-108</span> Here a page per layer is 64 KiB, so c1 to c4 go direct.</p>
-      <div class="callout warn"><b>Not confirmed</b><p>The 0.6 µs, 55 GB/s and 32 KiB floor come from the design doc (H200, CUDA 13.0: direct 1.5-4× slower at 4-16 KiB, 6-13% faster at 32-128 KiB), not measured here. <span class="src">docs/design/v1/multiprocess/lmcache_driven_transfer_copy_paths.md:427-446</span></p></div>
-      <div class="compare">
-        <div><h3>Kernel path (fallback)</h3><p>Every layout. Costs a staging slot and SMs. With the native plan executor, the whole run is issued in one call without re-taking the GIL per copy. <span class="src">object_group_transfer/staged_copy.py:48-240</span></p></div>
-        <div class="pick"><h3>Direct path (preferred)</h3><p>Token-major layouts only: formats 0, 1, 2, 3, 11, 13, 18, and the HND ones when a rank has one head. Costs CPU time per entry; no GPU memory. <span class="src">csrc/cuda/mp_mem_kernels.cu:278-327</span></p></div>
-      </div>
-      <p>DRAM and CXL objects use these GPU copies; a GDS L1 uses file I/O against GPU memory; a peer-owned object has no engine yet and raises. <span class="src">object_group_transfer/engines.py:45-65</span> <span class="src">object_group_transfer/nic_dma.py:45-48</span></p>
+      <table>
+        <tr><th></th><th>Kernel path</th><th>Direct path</th></tr>
+        <tr><td>How</td><td>One kernel gathers every page into a 32 MiB GPU staging slot, then one copy to pinned memory <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:441-473</span></td><td>One <code>cudaMemcpyBatchAsync</code> per chunk: 512 entries of 64 KiB <span class="src">csrc/cuda/mp_mem_kernels.cu:612-725</span></td></tr>
+        <tr><td>Costs</td><td>SMs and 4 staging slots (128 MiB) <span class="src">platform/devices/cuda/cache_context.py:476</span></td><td>About 0.6 µs of CPU per entry, no GPU memory <span class="src">docs/design/v1/multiprocess/lmcache_driven_transfer_copy_paths.md:425-436</span></td></tr>
+        <tr><td>Used when</td><td>Otherwise, any layout</td><td>CUDA ≥ 12.8, token-major layout, ≥ 32 KiB per page per layer <span class="src">object_group_transfer/gpu_dma.py:66-108</span> <span class="src">object_group_transfer/direct_copy.py:41-45</span></td></tr>
+      </table>
     </section>
 
     <section class="sec" id="copy-store">
       <h2>Storing c4</h2>
-      <p>The hard part is timing. Prefill writes c4 on vLLM’s compute stream and nothing orders two streams, so the copy stream waits on an event the worker records after the forward pass. <span class="src">modules/lmcache_driven_transfer.py:1151-1159</span> <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1334-1336</span> Lookups cannot see the object until <code>finish_write</code> (<a href="l1.html">Chapter 10</a>). <span class="src">modules/lmcache_driven_transfer.py:1220</span></p>
-      <ol class="flow">
-        <li><div><b>Request.</b> <code>StoreRequest</code>: IPC key (tokens 1,024 to 1,280, request id), instance id, one block-id list per kernel group (16 ids for c4), event handle. <span class="src">transport/grpc/protos/cache_server/client/lmcache_driven_service.proto:41</span></div></li>
-        <li><div><b>Keys and checks.</b> One ObjectKey per chunk per object group: one for c4. If any group sent fewer than chunks × blocks-per-chunk ids (1 × 16), skip the store, or the kernel would read out of bounds. <span class="src">modules/lmcache_driven_transfer.py:1075, :1106-1131</span></div></li>
-        <li><div><b>Block ids to the GPU.</b> Cut sliding-window lists to the kept blocks, then copy all ids into a preallocated GPU buffer of 1M int64. <span class="src">:1147</span> <span class="src">platform/base/cache_context.py:444-470</span> <span class="src">platform/devices/cuda/cache_context.py:447-450</span></div></li>
-        <li><div><b>Wait.</b> Import vLLM’s event; the copy stream waits on it. A stream callback drops it later. <span class="src">:1151-1159</span></div></li>
-        <li><div><b>Reserve.</b> <code>reserve_write</code> per object group; all-null or resident keys are skipped. <span class="src">:1220</span></div></li>
-        <li><div><b>Copy.</b> <code>transfer_object_group</code> gathers each chunk in order, one chunk per batch, by either path. <span class="src">:1237-1247</span></div></li>
-        <li><div><b>Admit or abort.</b> Record the done event, then queue <code>finish_write</code> if every copy was queued, else <code>abort_write</code>. <span class="src">:1272-1290</span></div></li>
-        <li><div><b>Reply.</b> Done-event handle and success flag. The worker polls in <code>get_finished</code>; vLLM keeps c4’s pages until the event fires. <span class="src">:1351-1355</span> <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:400-414</span></div></li>
-      </ol>
-      <p><b>All or nothing.</b> If any copy fails to queue, no chunk of the STORE is admitted, rather than cache a partial entry. The abort is queued behind issued copies, so memory is freed after they drain; after an <code>UnconfirmedDMAError</code> a write may still land, so the buffers are kept. <span class="src">:1265-1290</span></p>
-      <p><b>No CPU waits.</b> STORE only queues GPU work and callbacks. Each client’s handlers run in order on one affinity-pool thread, so the staging slots and block-id buffer need no locks. <span class="src">modules/lmcache_driven_transfer.py:985-1000</span> <span class="src">multiprocess/affinity_pool.py:1-14</span> Callbacks go through <code>cudaLaunchHostFunc</code> into a C++ buffer that a Python thread drains, so the CUDA driver thread never takes the GIL. <span class="src">multiprocess/native_completion.py:1-27, :147-153</span></p>
+      <p>STORE follows <a class="fref" href="#copy-hero">Figure 1</a>: the copy stream waits on vLLM’s event, gathers c4 into a write-locked L1 object and queues <code>finish_write</code>, or <code>abort_write</code> if any copy failed to queue, so no partial entry is cached; vLLM keeps c4’s pages until the server’s done event fires. <span class="src">modules/lmcache_driven_transfer.py:1151-1159, :1220, :1272-1290</span> <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:400-414</span></p>
     </section>
 
     <section class="sec" id="copy-retrieve">
       <h2>Loading c1 to c3</h2>
-      <p>RETRIEVE turns the risks around: L1 could evict the source, and some destination pages may be shared.</p>
-      <p><b>Source.</b> The lookup already read-locked c1 to c3 (<a href="prefetch.html">Chapter 5</a>). RETRIEVE takes no new locks and releases these behind the copy, so they last exactly as long as it. <span class="src">modules/lmcache_driven_transfer.py:1592-1602, :1614</span> <span class="src">distributed/storage_manager.py:734, :1456</span></p>
-      <p><b>Destination.</b> The server writes nothing below <code>skip_first_n_tokens</code>, the tokens vLLM’s prefix cache (APC) already holds, since other requests may be reading those pages. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:676-681</span></p>
-      <p><b>For R</b>, the range starts at the APC hit floored to a chunk: 256. APC holds 256, so the skip is 0 and all 48 pages are written. Had APC held 304 tokens, the skip would be 48 and c1’s first 3 pages left alone. <span class="src">lmcache_mp_metadata.py:655-659</span></p>
-      <ol class="flow">
-        <li><div><b>Same checks.</b> Resolve keys, check block-id counts, stage ids, wait on vLLM’s bind-time event. <span class="src">modules/lmcache_driven_transfer.py:1464, :1525-1560</span></div></li>
-        <li><div><b>Only the window.</b> Sliding-window groups skip chunks before the window; aux groups are skipped. <span class="src">:1567-1580</span></div></li>
-        <li><div><b>Capture the locks.</b> <code>prepare_read_completion</code> records which L1 holds each locked key, before any GPU work. <span class="src">:1597-1602</span> <span class="src">distributed/storage_manager.py:1456</span></div></li>
-        <li><div><b>Read and scatter.</b> <code>unsafe_read</code> takes no lock; a missing key fails the retrieve. Nothing below <code>skip_first_n_tokens</code> is written. <span class="src">:1614-1633</span> <span class="src">distributed/storage_manager.py:734</span></div></li>
-        <li><div><b>Complete once.</b> <code>_RetrieveCompletion.finish</code> records the done event, queues <code>finish_read_by_owner</code> and answers; locks go after the copy, success or not. <span class="src">:231-295</span></div></li>
-        <li><div><b>Exception.</b> On <code>UnconfirmedDMAError</code> the copy may still run, so the locks are kept and the worker gets the error. <span class="src">:1651-1656</span></div></li>
-      </ol>
-      <p>Tokens are reported only if every expected object (full chunks in the window plus the tail) was read: for R, 3 × 256 = 768. Otherwise vLLM sees a failed load (<a href="scheduler.html">Chapter 2</a>). <span class="src">:1680-1684</span></p>
+      <p>RETRIEVE scatters c1 to c3 into R’s 48 pages under the read locks the lookup already took (<a href="prefetch.html">Chapter 5</a>) and releases them after the copy; it writes nothing below <code>skip_first_n_tokens</code>, pages vLLM’s prefix cache already holds, and reports R’s 768 tokens only if all three objects were read. <span class="src">modules/lmcache_driven_transfer.py:1592-1602, :1680-1684</span> <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:676-681</span></p>
     </section>
 
     <section class="sec" id="copy-timeline">
       <h2>Overlap with the forward pass</h2>
-      <p>Each registered worker’s copies queue in order on its own cache context’s stream. <span class="src">platform/devices/cuda/cache_context.py:471-488</span> The load event is recorded at bind, before the forward; the store event after it. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1143, :1250-1253, :1334-1336</span> So R’s scatter can run during forward N, safely, since R is parked (<a href="scheduler.html">Chapter 2</a>); a store’s gather runs beside the next forward (<a class="fref" href="#copy-tl">Figure 6</a>).</p>
+      <p>The load event is recorded before the forward pass and the store event after it, so R’s scatter runs during forward N while a store’s gather runs beside the next one (<a class="fref" href="#copy-tl">Figure 6</a>). <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1143, :1334-1336</span></p>
       <figure class="fig" id="copy-tl">
         <div class="stage">
         <svg class="dk" viewBox="0 0 900 320" role="img" aria-label="Timeline of one engine step with a retrieve and a store">
@@ -848,32 +781,25 @@
         </div>
         <figcaption>One step with a retrieve and a store for one worker: the scatter does not wait for forward N; the gather does.</figcaption>
       </figure>
-      <div class="callout warn"><b>Not confirmed</b><p>Real overlap depends on free copy engines and SMs (the kernel path uses SMs). Not measured.</p></div>
-      <p>There is no per-layer pipelining: one launch or batched copy moves every layer, and vLLM’s per-layer hooks do nothing (<a href="scheduler.html">Chapter 2</a>). A step’s stores share one event but send one STORE per request. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:2138-2185</span></p>
       <h3>What sets the speed</h3>
       <table>
         <tr><th>Setting</th><th>Default</th><th>Effect</th></tr>
-        <tr><td><code>--max-gpu-workers</code> (or <code>--max-workers</code>)</td><td>1</td><td>Threads that run STORE / RETRIEVE handlers. With 1, every worker’s handlers share one thread; each worker’s GPU work still has its own stream. <span class="src">multiprocess/config.py:471-484, :700-702</span></td></tr>
+        <tr><td><code>--max-gpu-workers</code></td><td>1</td><td>Threads that run STORE / RETRIEVE handlers; each worker still has its own stream. <span class="src">multiprocess/config.py:471-484</span></td></tr>
         <tr><td><code>--chunk-size</code></td><td>256</td><td>Server minimum; the client may round it up. <span class="src">multiprocess/config.py:457</span></td></tr>
-        <tr><td><code>--separate-object-groups</code></td><td>on</td><td>One object per window kind in hybrid models. <span class="src">multiprocess/config.py:595</span></td></tr>
-        <tr><td>Staging slots</td><td>4 (code)</td><td>Chunks per kernel-path retrieve batch; GPU memory = 4 × chunk size. <span class="src">platform/devices/cuda/cache_context.py:476</span></td></tr>
-        <tr><td>Direct-copy floor</td><td>32 KiB (code)</td><td>Smallest page per layer for the direct path. <span class="src">direct_copy.py:45</span></td></tr>
-        <tr><td>L1 DRAM <code>use_lazy</code></td><td>true</td><td>Pins L1 in 64 MiB pieces in the background; copies are split at those edges. <span class="src">distributed/config.py:629</span> <span class="src">server_common/memory/allocators/lazy_memory_allocator.py:89, :317-343</span></td></tr>
-        <tr><td><code>LMCACHE_ROCM_ENABLE_BATCH_MEMCPY</code></td><td>unset</td><td>ROCm only: opt in to the direct path. <span class="src">direct_copy.py:25-37</span></td></tr>
+        <tr><td>Staging slots</td><td>4 (code)</td><td>Chunks per kernel-path retrieve batch. <span class="src">platform/devices/cuda/cache_context.py:476</span></td></tr>
+        <tr><td>Direct-copy floor</td><td>32 KiB (code)</td><td>Smallest page per layer for the direct path. <span class="src">object_group_transfer/direct_copy.py:45</span></td></tr>
+        <tr><td>L1 DRAM <code>use_lazy</code></td><td>true</td><td>Pins L1 in 64 MiB pieces; copies split at those edges. <span class="src">server_common/memory/allocators/lazy_memory_allocator.py:89</span></td></tr>
       </table>
     </section>
 
     <section class="sec" id="copy-tp">
       <h2>Tensor parallelism</h2>
-      <p>At TP 4 each rank holds 2 of the 8 KV heads and copies its own shard: its own registration, instance id, requests and cache context (mapping, stream, slots, id buffer). <span class="src">platform/devices/cuda/cache_context.py:440-488</span> A chunk becomes one object per rank, same hash, different rank (<a href="l2-storage.html">Chapter 11</a>). <span class="src">distributed/api.py:63-93</span></p>
-      <p><b>Per rank:</b> a token in a layer is 2 × 256 × 2 bytes = 1 KiB, a page 16 KiB, c4 8 MiB (4 × 8 = 32 MiB in all). 16 KiB is under the 32 KiB floor, so every rank uses the kernel path. <span class="src">direct_copy.py:41-45</span></p>
-      <p>A group every rank holds whole, such as MLA’s latent cache, is stored once, keyed by the first replica rank; the others skip the STORE and read it. <span class="src">common/group_view.py:115-135</span> <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:2009-2016</span> Each rank’s STORE commits or aborts on its own. <span class="src">modules/lmcache_driven_transfer.py:1274-1290</span></p>
-      <div class="callout warn"><b>Not confirmed</b><p>A lookup asks for every rank’s key (<span class="src">distributed/api.py:77-81</span>); how a chunk stored by only some ranks counts was not traced.</p></div>
+      <p>At TP 4 each rank copies its own 2 heads into its own object, 8 MiB for c4 with the same hash and a different rank (<a href="l2-storage.html">Chapter 11</a>), and its 16 KiB pages fall under the 32 KiB floor, so it uses the kernel path. <span class="src">distributed/api.py:63-93</span> <span class="src">object_group_transfer/direct_copy.py:41-45</span></p>
     </section>
 
     <section class="sec" id="copy-cpu">
       <h2>Without a GPU</h2>
-      <p>On a CPU-only host vLLM’s KV cache is POSIX shared memory, which the server maps, so the same STORE and RETRIEVE drive a memory-to-memory copy. <span class="src">platform/devices/cpu/shm.py:1-11</span> <code>CPUCacheContext</code> has 4 host-memory staging slots and stub streams. <span class="src">platform/devices/cpu/cache_context.py:1-14, :163</span></p>
+      <p>On a CPU-only host vLLM’s KV cache is POSIX shared memory that the server maps, so the same STORE and RETRIEVE drive a memory-to-memory copy through 4 host staging slots. <span class="src">platform/devices/cpu/shm.py:1-11</span> <span class="src">platform/devices/cpu/cache_context.py:163</span></p>
     </section>
 
 
