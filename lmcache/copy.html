@@ -32,7 +32,7 @@
   <div class="band"><div class="wrap">
 
     <section class="sec" id="copy-scope">
-      <h2>Pages and chunks</h2>
+      <h2>Gather on store, scatter on retrieve</h2>
       <p>vLLM keeps R’s KV in 16-token pages (vLLM’s blocks) scattered over GPU memory, while L1 keeps each 256-token chunk as one object, so the server gathers c4’s 16 pages into one object on store and scatters 48 pages back for c1 to c3 on retrieve; a request carries only block IDs and an event handle (<a class="fref" href="#copy-hero">Figure 1</a>). <span class="src">multiprocess/config.py:111-117</span></p>
       <p class="meta">Numbers assume 32 layers, 8 KV heads of 128, bf16 and TP 1. Paths are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>, <code>csrc/</code>, <code>docs/</code> or <code>vllm/</code>.</p>
       <figure class="scene" id="copy-hero" aria-label="Gather on store, scatter on retrieve" data-pace="3800">
