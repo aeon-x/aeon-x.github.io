@@ -202,6 +202,15 @@
       </ol>
       <figcaption>One chunk through STORE (steps 1 to 6) and RETRIEVE (step 7). The block ids are an example for c4.</figcaption>
     </figure>
+      <table>
+        <tr><th>Step</th><th id="copy-store">Store: c4, GPU to L1</th><th id="copy-retrieve">Retrieve: c1 to c3, L1 to GPU</th></tr>
+        <tr><td>Request</td><td>16 block IDs and vLLM’s event handle</td><td>48 block IDs and vLLM’s event handle</td></tr>
+        <tr><td>Wait</td><td>The copy stream waits on vLLM’s event, recorded after the forward pass wrote c4 <span class="src">modules/lmcache_driven_transfer.py:1151-1159</span></td><td>Waits on the event recorded at bind, before the forward pass <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1143</span></td></tr>
+        <tr><td>Lock L1</td><td><code>reserve_write</code> gives an empty, write-locked object <span class="src">modules/lmcache_driven_transfer.py:1220</span></td><td>Uses the read locks the lookup already took (<a href="prefetch.html">Chapter 5</a>) <span class="src">modules/lmcache_driven_transfer.py:1592-1602</span></td></tr>
+        <tr><td>Copy</td><td>Gather 16 pages × 32 layers into the object</td><td>Scatter into R’s 48 pages, skipping tokens vLLM’s prefix cache already holds (<code>skip_first_n_tokens</code>) <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:676-681</span></td></tr>
+        <tr><td>Finish</td><td><code>finish_write</code> makes c4 visible to lookups; if any copy failed to queue, <code>abort_write</code>, so no partial entry is cached <span class="src">modules/lmcache_driven_transfer.py:1272-1290</span></td><td>Releases the locks after the copy; R gets 768 tokens only if all three objects were read <span class="src">modules/lmcache_driven_transfer.py:1680-1684</span></td></tr>
+        <tr><td>Reply</td><td>Done event; vLLM keeps c4’s pages until it fires <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:400-414</span></td><td>Done event; R runs once it fires</td></tr>
+      </table>
     </section>
 
     <section class="sec" id="copy-gpu">
@@ -717,15 +726,7 @@
       </table>
     </section>
 
-    <section class="sec" id="copy-store">
-      <h2>Store: GPU to L1</h2>
-      <p>STORE follows <a class="fref" href="#copy-hero">Figure 1</a>: the copy stream waits on vLLM’s event, gathers c4 into a write-locked L1 object and queues <code>finish_write</code>, or <code>abort_write</code> if any copy failed to queue, so no partial entry is cached; vLLM keeps c4’s pages until the server’s done event fires. <span class="src">modules/lmcache_driven_transfer.py:1151-1159, :1220, :1272-1290</span> <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:400-414</span></p>
-    </section>
 
-    <section class="sec" id="copy-retrieve">
-      <h2>Retrieve: L1 to GPU</h2>
-      <p>RETRIEVE scatters c1 to c3 into R’s 48 pages under the read locks the lookup already took (<a href="prefetch.html">Chapter 5</a>) and releases them after the copy; it writes nothing below <code>skip_first_n_tokens</code>, pages vLLM’s prefix cache already holds, and reports R’s 768 tokens only if all three objects were read. <span class="src">modules/lmcache_driven_transfer.py:1592-1602, :1680-1684</span> <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:676-681</span></p>
-    </section>
 
     <section class="sec" id="copy-timeline">
       <h2>Copying during the forward pass</h2>
