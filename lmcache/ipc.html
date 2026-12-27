@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Isolated IPC: how the server reaches the KV cache of vLLM · LMCache explained</title>
+<title>CUDA IPC: how the server reaches vLLM’s KV cache · LMCache explained</title>
 <meta name="description" content="How the LMCache server maps the KV cache of vLLM and orders its copies across processes, why the default setup needs a shared /dev/shm, and how isolated IPC builds both on driver memory handles so the two containers share only the GPU.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -22,8 +22,8 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 4</div>
-      <h1>Isolated IPC: how the server reaches vLLM's KV cache</h1>
+      <div class="kicker">Chapter 3</div>
+      <h1>CUDA IPC: how the server reaches vLLM's KV cache</h1>
       <p class="lede">What crosses the wire when R stores c4, and how isolated IPC lets the server reach vLLM's KV cache when the two containers share only the GPU.</p>
       <nav class="onpage" aria-label="On this page"></nav>
     </div>
@@ -34,12 +34,9 @@
       <p class="meta">Paths are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>, <code>operator/</code>, <code>docs/</code> (LMCache repo root) or <code>vllm/</code>.</p>
     </section>
 
-    <section class="sec" id="ipc-channels"><h2>Block IDs, not bytes</h2>
-      <p>In multiprocess mode the vLLM worker and the LMCache server are separate processes on the same GPUs, often in separate containers (<a href="journey.html#journey-scenario">Chapter 1</a>). vLLM's KV cache is in the worker's GPU memory; L1 is host memory in the server.</p>
-      <p>Sending the bytes, the <b>engine-driven</b> path, costs the worker a copy per chunk, and c4 alone is 32 layers × 256 tokens × 4 KiB = 32 MiB (<a href="copy.html#copy-object">Chapter 5</a>). <span class="src">client/transfer_context/base.py:243 · lmcache/integration/vllm/vllm_multi_process_adapter.py:145</span></p>
-      <p>So the default, <code>lmcache_driven</code>, has the server copy on its own CUDA stream. A <code>StoreRequest</code> or <code>RetrieveRequest</code> carries only what the server can't know: <code>gpu_block_ids</code> and a <code>bytes event_ipc_handle</code>. <span class="src">multiprocess/config.py:536 · transport/grpc/protos/cache_server/client/lmcache_driven_service.proto:45, :56</span></p>
-      <p>For R, the store of c4 carries 16 block IDs and an 81-byte handle instead of 32 MiB; the load of c1 to c3 carries 768 ÷ 16 = 48 block IDs instead of 96 MiB.</p>
-      <p>Requests use gRPC only, port 5555 by default: <code>grpc://</code>, <code>grpc+unix://</code> or bare <code>host:port</code> (<code>tcp://</code> maps to <code>grpc://</code>). <span class="src">multiprocess/config.py:439, :453 · client/transport/factory.py:7, :21</span></p>
+    <section class="sec" id="ipc-channels"><h2>Two channels: gRPC and CUDA IPC</h2>
+      <p>The vLLM worker and the LMCache server are separate processes, so a store or retrieve sends only GPU block IDs and a GPU event handle over gRPC, and the server copies the KV itself: R’s store of c4 sends 16 block IDs instead of 32 MiB.</p>
+      <p>At startup, each worker gives the server CUDA IPC handles for its <code>kv_caches</code> tensors (one per layer, holding every block on its GPU), so the server can read and write vLLM’s GPU memory directly. Each request also carries a GPU event, so the server’s copy waits for vLLM’s earlier GPU work on those blocks.</p>
       <table>
         <thead><tr><th>Channel</th><th>What crosses it</th><th>Mechanism</th></tr></thead>
         <tbody>
@@ -49,16 +46,65 @@
       </table>
     </section>
 
-    <section class="sec" id="ipc-legs"><h2>A mapping and an ordering</h2>
-      <p><b>Mapping.</b> A GPU pointer means nothing in another process. The owner calls <code>cudaIpcGetMemHandle</code> to get a 64-byte token; the peer opens it with <code>cudaIpcOpenMemHandle</code> and gets its own pointer to the same memory. The worker exports its KV tensors once, in <code>RegisterKvCache</code>. This is the <b>memory leg</b>.</p>
-      <p><b>Ordering.</b> When <code>Store</code> arrives, the forward pass writing c4 may still be queued; and vLLM must not reuse c4's blocks before the server's copy ends. A CPU sync would stall the thread that launches vLLM's next step, so each side passes a <b>GPU event</b> the other's stream waits on: <code>ev.record(compute_stream)</code> then <code>copy_stream.wait_event(ev)</code>, split across processes. <code>wait_for_save</code> records one as the forward pass ends; the server's copy stream waits on it, copies, and replies with its own. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1306, :1334 · client/worker_transfer.py:667 · multiprocess/modules/lmcache_driven_transfer.py:1151 · transport/futures.py:296</span> This is the <b>event leg</b>, on every store and retrieve.</p>
-      <p>A process-global policy holds two switches, <code>isolated_ipc</code> and <code>use_vmm_api</code>, both off by default; the CUDA device spec reads them to pick each leg's backend. <span class="src">platform/ipc_policy.py:11 · platform/devices/cuda/__init__.py:28, :59</span></p>
+    <section class="sec" id="ipc-legs"><h2>Memory IPC and event IPC</h2>
+      <p>To copy KV, the server needs two things from vLLM: a way to reach its GPU memory, and a signal for when that memory is ready (<a class="fref" href="#ipc-legs-fig">Figure 1</a>).</p>
+      <figure class="fig" id="ipc-legs-fig">
+        <div class="stage">
+        <svg class="dk" viewBox="0 0 900 340" role="img" aria-label="Memory IPC: the worker sends the server a handle to its kv_caches once. Event IPC: for each store, the server's copy waits for an event recorded after vLLM's forward pass, then signals its own event">
+          <text class="b" x="10" y="24">Memory IPC: once, at startup</text>
+          <rect class="bx gpu" x="10" y="40" width="260" height="60" rx="7"/><text class="b" x="24" y="66">vLLM worker</text><text class="sm" x="24" y="86">kv_caches on the GPU</text>
+          <path class="ln" d="M270 70H618" marker-end="url(#ar)"/>
+          <text class="b" x="444" y="60" text-anchor="middle">64-byte handle</text>
+          <text class="mono" x="444" y="90" text-anchor="middle">cudaIpcGetMemHandle → cudaIpcOpenMemHandle</text>
+          <rect class="bx l1" x="620" y="40" width="270" height="60" rx="7"/><text class="b" x="634" y="66">LMCache server</text><text class="sm" x="634" y="86">its own pointer to the same memory</text>
+
+          <text class="b" x="10" y="150">Event IPC: every store and retrieve, here R’s store of c4</text>
+          <text class="sm" x="10" y="200">vLLM stream</text>
+          <text class="sm" x="10" y="283">server copy stream</text>
+          <rect class="bx gpu" x="150" y="175" width="300" height="40" rx="7"/><text class="b" x="164" y="200">forward pass writes c4</text>
+          <rect class="bx" x="460" y="175" width="430" height="40" rx="7"/><text class="sm" x="474" y="200">later steps</text>
+          <path class="ln dash" d="M770 175V215"/>
+          <text class="sm" x="890" y="168" text-anchor="end">c4’s blocks may be reused</text>
+          <path class="ln" d="M450 215V236H490V256" marker-end="url(#ar)"/>
+          <text class="sm" x="444" y="250" text-anchor="end">event 1</text>
+          <rect class="bx l1" x="490" y="258" width="240" height="40" rx="7"/><text class="b" x="504" y="283">copy c4 GPU → L1</text>
+          <path class="ln" d="M730 258V236H770V217" marker-end="url(#ar)"/>
+          <text class="sm" x="776" y="250">event 2</text>
+          <text class="sm" x="10" y="328">No CPU waits: each stream waits on the other’s event on the GPU.</text>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 440" role="img" aria-label="Memory IPC: the worker sends the server a handle to its kv_caches once. Event IPC: for each store, the server's copy waits for an event recorded after vLLM's forward pass, then signals its own event">
+          <text class="b" x="4" y="18">Memory IPC: once, at startup</text>
+          <rect class="bx gpu" x="4" y="30" width="352" height="44" rx="7"/><text class="b" x="16" y="57">vLLM worker: kv_caches</text>
+          <path class="ln" d="M180 74V116" marker-end="url(#ar)"/>
+          <text class="sm" x="190" y="99">64-byte handle</text>
+          <rect class="bx l1" x="4" y="118" width="352" height="44" rx="7"/><text class="b" x="16" y="145">LMCache server: own pointer</text>
+          <text class="mono" x="4" y="184">cudaIpcGetMemHandle → cudaIpcOpenMemHandle</text>
+
+          <text class="b" x="4" y="226">Event IPC: every request (R’s c4)</text>
+          <text class="sm" x="4" y="265">vLLM</text>
+          <text class="sm" x="4" y="355">server</text>
+          <rect class="bx gpu" x="56" y="240" width="154" height="40" rx="7"/><text class="b" x="66" y="265">forward, c4</text>
+          <rect class="bx" x="216" y="240" width="140" height="40" rx="7"/><text class="sm" x="330" y="265" text-anchor="end">later</text>
+          <path class="ln" d="M210 280V328" marker-end="url(#ar)"/>
+          <text class="sm" x="216" y="310">event 1</text>
+          <rect class="bx l1" x="210" y="330" width="110" height="40" rx="7"/><text class="b" x="220" y="355">copy c4</text>
+          <path class="ln" d="M320 330V282" marker-end="url(#ar)"/>
+          <text class="sm" x="314" y="310" text-anchor="end">event 2</text>
+          <text class="sm" x="4" y="398">Event 2: c4’s blocks may be reused.</text>
+          <text class="sm" x="4" y="420">No CPU waits; each stream waits on the GPU.</text>
+        </svg>
+        </div>
+        <figcaption>The memory IPC runs once; the event IPC runs on every store and retrieve.</figcaption>
+      </figure>
+      <ul>
+        <li><b>Memory IPC.</b> A GPU pointer only works in its own process, so the worker turns each <code>kv_caches</code> tensor into a 64-byte handle in <code>RegisterKvCache</code>, and the server opens it to get its own pointer.</li>
+        <li><b>Event IPC.</b> When the server gets “store c4”, vLLM’s forward pass may not have written c4 yet. So the worker sends an event recorded after the forward pass; the server’s copy waits on it, then records its own event, after which c4’s blocks may be reused.</li>
+      </ul>
+      <p>Two switches, <code>isolated_ipc</code> and <code>use_vmm_api</code> (both off by default), choose how each is built (next section).</p>
     </section>
 
-    <section class="sec" id="ipc-isolated"><h2>/dev/shm or the driver</h2>
-      <p>By default the memory leg uses PyTorch's <code>CudaIPCWrapper</code> (<code>storage._share_cuda_()</code>, <code>_new_shared_cuda()</code>) and the event leg uses CUDA interprocess events. <span class="src">platform/devices/cuda/ipc_wrapper.py:160, :207</span></p>
-      <p>Both need a shared <code>/dev/shm</code>: PyTorch keeps its IPC refcount there, and CUDA event handles resolve only when both processes share that tmpfs (seen with driver 580, CUDA 13). <span class="src">platform/devices/cuda/ipc_wrapper.py:224 · docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:8</span> Containers get a private one, so the default needs <code>--ipc host</code> in Docker, or <code>hostIPC: true</code> or a shared mount on Kubernetes. <span class="src">docs/source/mp/deployment.rst:99</span></p>
-      <p>Plain IPC <i>memory</i> handles meet in the kernel driver instead, so they work between containers that share only the GPUs. <span class="src">platform/devices/cuda/timeline_semaphore_event_ipc.py:6</span> <b>Isolated IPC</b> builds both legs on them (<a class="fref" href="#ipc-shm-fig">Figure 1</a>): <code>RawCudaIPCWrapper</code> calls <code>cudaIpcGetMemHandle</code> itself, and the event becomes a timeline semaphore in shared GPU memory (<a href="#ipc-semaphore">An event built from memory</a>).</p>
+    <section class="sec" id="ipc-isolated"><h2>Default vs isolated IPC</h2>
+      <p>By default both processes need a shared <code>/dev/shm</code>, because PyTorch’s memory sharing and CUDA’s event handles depend on it; isolated IPC (<code>isolated_ipc</code>) goes through the GPU driver instead, so the two containers share only the GPUs (<a class="fref" href="#ipc-shm-fig">Figure 2</a>).</p>
       <figure class="fig" id="ipc-shm-fig">
         <div class="stage">
         <svg class="dk" style="min-width:640px" viewBox="0 0 900 300" role="img" aria-label="Legacy mode: both containers share the host's /dev/shm and the GPU. Isolated mode: each container has a private /dev/shm and they share only the GPU and its driver">
@@ -113,17 +159,14 @@
       <table>
         <thead><tr><th></th><th>Legacy (default)</th><th>Isolated IPC</th></tr></thead>
         <tbody>
-          <tr><td>Memory leg</td><td><code>CudaIPCWrapper</code> (PyTorch storage IPC)</td><td><code>RawCudaIPCWrapper</code> (driver IPC handle + offset)</td></tr>
-          <tr><td>Event leg</td><td><code>DefaultEventIPCBackend</code>, 64-byte handles</td><td><code>TimelineSemaphoreEventIPCBackend</code>, 81-byte handles</td></tr>
+          <tr><td>Memory IPC</td><td><code>CudaIPCWrapper</code> (PyTorch storage IPC)</td><td><code>RawCudaIPCWrapper</code> (driver IPC handle + offset)</td></tr>
+          <tr><td>Event IPC</td><td><code>DefaultEventIPCBackend</code>, 64-byte handles</td><td><code>TimelineSemaphoreEventIPCBackend</code>, 81-byte handles</td></tr>
           <tr><td>Needs from the host</td><td>Shared <code>/dev/shm</code> (<code>--ipc host</code> or <code>hostIPC: true</code>)</td><td>Same GPUs only</td></tr>
-          <tr><td>Selected at</td><td colspan="2"><span class="src">platform/devices/cuda/__init__.py:28</span> (events), <span class="src">:59</span> (memory)</td></tr>
         </tbody>
       </table>
 
-      <h3>The memory leg: base, offset, one mapping</h3>
-      <p>An IPC handle covers a whole allocation, and a tensor usually sits inside a larger one. So <code>RawCudaIPCWrapper</code> finds the base with <code>cuMemGetAddressRange</code>, exports it, and ships the tensor's byte offset. <span class="src">platform/devices/cuda/ipc_wrapper.py:246, :293, :303</span></p>
-      <p><code>RegisterKvCache</code> carries one wrapper per layer: 32 for the example model. <span class="src">platform/kv_wrap.py:50</span> On vLLM <code>main</code> all layers share one allocation (<a href="copy.html#copy-gpu">Chapter 5</a>), so 32 wrappers name one allocation at 32 offsets. The driver maps an allocation once per process and one close unmaps it for all, so the server counts opens and unmaps on the last close. <span class="src">platform/devices/cuda/ipc_wrapper.py:366, :405 · docs/design/v1/platform/devices/cuda/ipc_wrapper.md:73</span></p>
-      <p><code>VmmCudaIPCWrapper</code> takes over when <code>use_vmm_api</code> is on (<a href="#ipc-vmm">When vLLM allocates KV with VMM</a>). The server decodes all three wire tags whatever its own policy (<a class="fref" href="#ipc-wrappers-fig">Figure 2</a>), so the memory leg tolerates a mismatch; the event leg does not (<a href="#ipc-match">Both sides must agree</a>).</p>
+      <h3>Memory IPC: base, offset, one mapping</h3>
+      <p>An IPC handle covers a whole allocation, so <code>RawCudaIPCWrapper</code> exports the allocation’s base and sends each tensor’s offset: Llama-3.1-8B’s 32 per-layer tensors become one allocation at 32 offsets. A third wrapper, <code>VmmCudaIPCWrapper</code>, is used when <code>use_vmm_api</code> is on (<a class="fref" href="#ipc-wrappers-fig">Figure 3</a>).</p>
       <figure class="fig" id="ipc-wrappers-fig">
         <div class="stage">
         <svg class="dk" style="min-width:640px" viewBox="0 0 900 314" role="img" aria-label="Three KV memory wrappers: how the worker exports, the wire tag, how the server imports, and what each needs">
@@ -180,17 +223,7 @@
     </section>
 
     <section class="sec" id="ipc-semaphore"><h2>An event built from memory</h2>
-      <p>Under isolated IPC the event must cross through a memory handle alone. Two driver stream operations allow it: <code>cuStreamWriteValue64</code> writes a 64-bit value when the stream reaches it, and <code>cuStreamWaitValue64</code> holds a stream until a value passes a test such as ≥ <i>n</i>. On memory both processes map, that is a <b>timeline semaphore</b>: a counter that only grows, as in Vulkan and Direct3D 12. <span class="src">platform/devices/cuda/timeline_semaphore_event_ipc.py:11</span></p>
-      <p><code>TimelineSemaphoreEventIPCBackend</code> (<a class="fref" href="#ipc-sem">Figure 3</a>):</p>
-      <ol class="flow">
-        <li><p><b>Buffer.</b> One per process per GPU: 4,096 slots × 8 bytes = 32 KiB, exported once. Slot 0 is for <code>check_event_support</code>, which probes with a real write and wait at registration, because the device attribute reads 0 on drivers where the calls work. <span class="src">platform/devices/cuda/timeline_semaphore_event_ipc.py:70, :245</span></p></li>
-        <li><p><b>Record.</b> A stream gets its own slot on first record; each record bumps the slot's sequence and enqueues <code>cuStreamWriteValue64(slot, seq)</code>. <span class="src">:154, :301</span></p></li>
-        <li><p><b>Export.</b> Version, the buffer's 64-byte handle, slot offset and sequence, packed <code>!B64sQQ</code>: 1 + 64 + 8 + 8 = 81 bytes, self-contained. <span class="src">:77, :352</span></p></li>
-        <li><p><b>Import.</b> Open the peer's buffer once and cache the mapping. <span class="src">:381</span></p></li>
-        <li><p><b>Wait.</b> Enqueue <code>cuStreamWaitValue64(slot, seq, GEQ)</code> on the importer's stream. <span class="src">:194</span></p></li>
-      </ol>
-      <p><b>One slot per stream</b>, because a stream runs in order, so its slot only grows: a wait for 7 is also met by 8, correctly. A shared slot could get 9 from a fast stream before 8 from a slow one, releasing a waiter on 8 early. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:33</span></p>
-      <p><b>64 bits</b>, because at 10,000 records a second a 32-bit counter wraps after 2<sup>32</sup> ÷ 10,000 ≈ 430,000 s, about 5 days; 64 bits costs the same and lasts tens of millions of years. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:38</span></p>
+      <p>Under isolated IPC a CUDA event can’t cross, so LMCache builds one from shared GPU memory: the recording stream writes a growing number into a slot (<code>cuStreamWriteValue64</code>), and the peer’s stream waits until the slot reaches it (<code>cuStreamWaitValue64</code>), a <b>timeline semaphore</b> (<a class="fref" href="#ipc-sem">Figure 4</a>).</p>
       <figure class="scene" id="ipc-sem" data-pace="3800" aria-label="How a timeline-semaphore event is recorded, exported, imported and waited on">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 370" role="img" aria-label="The worker writes a sequence number into its slot of a GPU semaphore buffer; the handle packs the buffer's IPC handle, the slot offset and the sequence; the server maps the buffer once and waits until the slot reaches the sequence">
@@ -292,27 +325,11 @@
         </ol>
         <figcaption>One semaphore event: only the 81-byte handle crosses gRPC.</figcaption>
       </figure>
-      <p>The calls mirror CUDA events (<code>record_event</code>, <code>export_event</code>, <code>import_event</code>, <code>wait_event</code>; a never-recorded event is complete). One difference: a handle snapshots the sequence at export, but LMCache exports each event once, right after recording it. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:88</span></p>
-      <p>Blocking a CPU thread (<code>synchronize_event</code>) waits on a private stream and synchronizes it: about 20 µs on an H200, against about 10 µs for a CUDA event. <span class="src">platform/devices/cuda/timeline_semaphore_event_ipc.py:502 · docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:135</span></p>
-      <div class="bars">
-        <div><span>CUDA event</span><i style="width:50%"></i></div>
-        <div><span>Timeline semaphore</span><i class="a" style="width:100%"></i></div>
-      </div>
-      <div class="callout warn"><b>Not confirmed</b><p>The 10 µs and 20 µs figures are from the design notes, not measured here.</p></div>
+      <p>Each stream gets its own slot, so its number only grows and a wait for 7 is also met by 8.</p>
     </section>
 
-    <section class="sec" id="ipc-walk"><h2>The store of c4</h2>
-      <p>The store of c4 under isolated IPC (<a class="fref" href="#ipc-hero">Figure 4</a>). For illustration, the worker's slot holds 6 and the server's 3.</p>
-      <ol class="flow">
-        <li><p><b>Register</b>, once, long before R: <code>RegisterKvCache</code> sends 32 raw wrappers; the server opens vLLM's KV allocation.</p></li>
-        <li><p><b>Record.</b> R's forward pass writes c4's 16 blocks; <code>wait_for_save</code> records on the same stream, so the slot reads 7 once the pass is done.</p></li>
-        <li><p><b>Send.</b> <code>Store</code> carries 16 block IDs and the 81-byte handle; the worker does not wait for the GPU.</p></li>
-        <li><p><b>Wait.</b> The server imports the handle (its buffer mapping is cached) and its copy stream waits for 7.</p></li>
-        <li><p><b>Copy</b> c4's 16 blocks into one 32 MiB L1 object (<a href="copy.html">Chapter 5</a>, <a href="l1.html">Chapter 10</a>).</p></li>
-        <li><p><b>Reply.</b> The server records on its copy stream (slot 4 after the copy) and returns that handle; the worker waits on it before c4's blocks are reused.</p></li>
-      </ol>
-      <p>gRPC carried 16 block IDs and two 81-byte handles. The KV and both semaphore buffers were opened through the driver.</p>
-      <p>The load of c1 to c3 runs in reverse: the worker records in <code>bind_connector_metadata</code>, before the forward pass, and sends <code>Retrieve</code> with 48 block IDs; vLLM reads them after the server's event (<a href="journey.html#journey-load">Chapter 1</a>). <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1143</span></p>
+    <section class="sec" id="ipc-walk"><h2>One store, step by step</h2>
+      <p>Under isolated IPC, the store of c4, the one new full chunk <a href="journey.html#journey-scenario">R</a> computes (tokens 1,024 to 1,279), sends only 16 block IDs and an 81-byte event handle over gRPC; the server waits on the event, copies the blocks into L1 and replies with its own event (<a class="fref" href="#ipc-hero">Figure 4</a>).</p>
       <figure class="scene" id="ipc-hero" data-pace="3800" aria-label="One store under isolated IPC">
       <div class="stage">
         <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="The vLLM worker sends block IDs and an event handle over gRPC; the LMCache server waits on the event in GPU memory, copies the block from the mapped KV cache into L1 and replies with its own event handle">
@@ -449,7 +466,7 @@
     </section>
 
     <section class="sec" id="ipc-match"><h2>Both sides must agree</h2>
-      <p>Each side reads its own switch, off by default, and they must match: the event handle is an opaque <code>bytes</code> field with no negotiation, and a 64-byte legacy handle and an 81-byte semaphore handle can't parse each other (<a class="fref" href="#ipc-handles-fig">Figure 5</a>). <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:149</span></p>
+      <p>The server’s <code>--isolated-ipc</code> and vLLM’s <code>lmcache.mp.isolated_ipc</code> must match, because a 64-byte CUDA event handle and an 81-byte semaphore handle can’t be read as each other: with only the server isolated, the worker waits out <code>mq_timeout</code> (300 s); the other way round, it fails at once (<a class="fref" href="#ipc-handles-fig">Figure 5</a>).</p>
       <figure class="fig" id="ipc-handles-fig">
         <div class="stage">
         <svg class="dk" style="min-width:640px" viewBox="0 0 900 170" role="img" aria-label="A legacy event handle is 64 bytes; a timeline-semaphore handle is 81 bytes made of version, memory handle, slot offset and sequence">
@@ -476,8 +493,6 @@
         </div>
         <figcaption>Same field, different sizes. Registration succeeds; the first event import fails.</figcaption>
       </figure>
-      <p>If only the server has <code>--isolated-ipc</code>, it can't unpack R's 64-byte handle: it logs an error and the worker waits until <code>lmcache.mp.mq_timeout</code>, 300 s by default. The other way round, the worker raises at once on the 81-byte reply. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:133 · docs/source/mp/deployment.rst:94</span></p>
-
       <h3>Turning it on</h3>
 <pre><code># LMCache server
 lmcache server --isolated-ipc --port 5555 --l1-size-gb 60 --eviction-policy LRU
@@ -487,21 +502,10 @@ vllm serve Qwen/Qwen3-14B --kv-transfer-config \
   '{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both",
     "kv_connector_extra_config":{"lmcache.mp.port":5555,
                                  "lmcache.mp.isolated_ipc":true}}'</code></pre>
-      <table>
-        <thead><tr><th>Side</th><th>What reads the switch</th><th>Where</th></tr></thead>
-        <tbody>
-          <tr><td>Server</td><td><code>--isolated-ipc</code>; the policy is set before any backend is resolved</td><td><span class="src">multiprocess/config.py:539</span> <span class="src">multiprocess/server.py:366</span></td></tr>
-          <tr><td>vLLM adapter</td><td><code>lmcache.mp.isolated_ipc</code>, default <code>False</code></td><td><span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:153, :1438</span></td></tr>
-        </tbody>
-      </table>
-      <p>Both set it early because the backend choice is cached on first use. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:146</span></p>
     </section>
 
     <section class="sec" id="ipc-vmm"><h2>When vLLM allocates KV with VMM</h2>
-      <p>Memory from CUDA's virtual memory management (<b>VMM</b>) API, <code>cuMemCreate</code> then map, has no legacy IPC handle; <code>cuMemExportToShareableHandle</code> exports it as a POSIX fd or a fabric handle. <span class="src">platform/devices/cuda/ipc_wrapper.py:441, :752</span> Current vLLM allocates KV this way (the “extensible KV cache”) where it can.</p>
-      <p>An fd can't ride gRPC: it goes over an <code>AF_UNIX</code> socket at <code>/dev/shm/lmcache_fd_&lt;port&gt;.sock</code>, which isolated containers don't share. <span class="src">platform/fd_channel.py:337</span> A fabric handle travels inline in <code>RegisterKvCache</code> but needs an IMEX channel device. <span class="src">vllm/utils/vmm_driver.py:74</span></p>
-      <p>So vLLM asks the connector how another process will reach its KV (<code>kv_cache_access</code>) and picks the allocator; the worker sets <code>use_vmm_api</code> from vLLM's mode unless the user set it (<a class="fref" href="#ipc-vmmsc">Figure 6</a>). <span class="src">vllm/config/kv_transfer.py:50</span> <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:2120, :196</span> <span class="src">vllm/config/vllm.py:3629</span></p>
-      <p>For R (isolated on both sides, <code>use_vmm_api</code> unset) the answer is <code>EXPORTS_FABRIC</code>: with an IMEX channel, vLLM uses VMM and LMCache <code>VmmCudaIPCWrapper</code>; without one, VMM stays off and LMCache uses <code>RawCudaIPCWrapper</code>. <span class="src">vllm/config/vllm.py:3700</span></p>
+      <p>Memory from CUDA’s virtual memory management (<b>VMM</b>) API has no plain IPC handle, so it is shared as a file descriptor over a socket in <code>/dev/shm</code> or, between isolated containers, as a fabric handle that needs an IMEX channel; vLLM asks the connector which will work, picks its allocator, and LMCache sets <code>use_vmm_api</code> to match (<a class="fref" href="#ipc-vmmsc">Figure 6</a>).</p>
       <figure class="scene" id="ipc-vmmsc" data-pace="4000" aria-label="How the connector's answer decides vLLM's allocator and LMCache's wrapper">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 350" role="img" aria-label="Four boxes in a row: connector config, connector answer, vLLM's choice, LMCache wrapper; below, two lanes for how the memory handle travels">
@@ -596,7 +600,6 @@ vllm serve Qwen/Qwen3-14B --kv-transfer-config \
         </ol>
         <figcaption>The connector's answer decides vLLM's allocator, LMCache's wrapper and how the handle travels.</figcaption>
       </figure>
-      <div class="callout warn"><b>Not confirmed</b><p>Read from code, not run. <code>docs/source/mp/deployment.rst</code> and the <code>ipc_wrapper</code> design doc say VMM is incompatible with isolated IPC; the code and <code>docs/source/mp/configuration.rst</code> say fabric VMM works. vLLM's in-tree <code>LMCacheMPConnector</code> (<span class="src">vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py:1908</span>) has the same logic; which copy loads by default was not checked.</p></div>
     </section>
 
     <section class="sec" id="ipc-support"><h2>Which clients support it</h2>
@@ -604,7 +607,7 @@ vllm serve Qwen/Qwen3-14B --kv-transfer-config \
       <table>
         <thead><tr><th>Client</th><th>Status</th><th>Detail</th></tr></thead>
         <tbody>
-          <tr><td>vLLM MP connector</td><td>Supported</td><td>Reads <code>lmcache.mp.isolated_ipc</code>, sets both legs</td></tr>
+          <tr><td>vLLM MP connector</td><td>Supported</td><td>Reads <code>lmcache.mp.isolated_ipc</code>, sets both</td></tr>
           <tr><td>SGLang connector</td><td>Off</td><td>Events use the platform backend; nothing reads the switch</td></tr>
           <tr><td>TensorRT-LLM</td><td>Off</td><td>Always <code>RawCudaIPCWrapper</code> for memory; switch never set <span class="src">lmcache/integration/tensorrt_llm/tensorrt_mp_adapter.py:389</span></td></tr>
           <tr><td>CacheBlend, qstore</td><td>Off</td><td>Event handles use the backend; docs say isolated IPC must be off</td></tr>
@@ -612,29 +615,22 @@ vllm serve Qwen/Qwen3-14B --kv-transfer-config \
           <tr><td>XPU</td><td>Refused</td><td>Raises if isolated IPC is on <span class="src">platform/devices/xpu/ipc_wrapper.py:280</span></td></tr>
         </tbody>
       </table>
-      <div class="callout warn"><b>Not confirmed</b><p>Read from code, not run. ROCm inherits the CUDA selection, but the CUDA design docs and the operator call these backends NVIDIA-only. CacheBlend and qstore follow <code>docs/source/mp/deployment.rst</code>; their KV-wrapper paths were not checked.</p></div>
-      <h3>The Kubernetes operator defaults it on for NVIDIA</h3>
-      <p>It configures both sides, so it can:</p>
-      <ol class="flow">
-        <li><div>Unset means on for NVIDIA. <span class="src">operator/api/v1alpha1/lmcacheengine_defaults.go:54</span></div></li>
-        <li><div>Adds <code>--isolated-ipc</code> to the server and <code>lmcache.mp.isolated_ipc</code> to the connection ConfigMap. <span class="src">operator/internal/resources/compute.go:65</span> <span class="src">operator/internal/resources/configmap.go:50</span></div></li>
-        <li><div>The webhook gives opted-in vLLM pods a private memory-backed <code>/dev/shm</code>, not the host's. <span class="src">operator/internal/webhook/pod_inject_common.go:215</span></div></li>
-        <li><div><code>CacheBlendEngine</code> is pinned to legacy. <span class="src">operator/internal/resources/cacheblend_engine.go:70</span></div></li>
-      </ol>
-      <p>The operator is deprecated and expected to be removed in 2027Q1.</p>
     </section>
 
     <section class="sec" id="ipc-limits"><h2>What can still go wrong</h2>
-      <ul>
-        <li><b>Distinct PID values.</b> Exporter and importer must have different PID numbers, even across namespaces, or <code>cudaIpcOpenMemHandle</code> fails with error 201. Regular containers provide this, per the deployment guide. <span class="src">docs/design/v1/platform/devices/cuda/ipc_wrapper.md:70 · docs/source/mp/deployment.rst:104</span></li>
-        <li><b>A context on every thread.</b> Driver calls need a bound CUDA context; <code>RawCudaIPCWrapper</code> calls <code>_bind_primary_context</code> before <code>cuMemGetAddressRange</code>. This fixes re-registration from the heartbeat thread after a server restart. <span class="src">platform/devices/cuda/utils.py:133 · platform/devices/cuda/ipc_wrapper.py:292</span></li>
-        <li><b>Open mappings pin memory.</b> A dead worker's KV pool stays pinned until <code>GPUCacheContext.close()</code> unmaps it, on unregister or when the worker is reaped after <code>worker_reap_timeout_seconds</code> (120 s). <span class="src">platform/devices/cuda/cache_context.py:535 · multiprocess/config.py:152</span></li>
-        <li><b>Semaphore buffers are never freed.</b> A process keeps its own and every imported buffer for life: a new allocation at a freed address can get a byte-identical IPC handle, so a stale handle could silently hit fresh memory. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:120</span></li>
-        <li><b>No timeout on the event leg.</b> If the peer dies before writing the value, the wait never ends, as with CUDA events; request timeouts and heartbeats catch it. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:92</span></li>
-        <li><b><code>cuda-python</code> on both sides.</b> Both isolated legs call the driver through <code>cuda.bindings</code>. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:126</span></li>
-      </ul>
-      <div class="callout warn"><b>Not confirmed</b><p>Which LMCache release first carries the context-binding fix: the checkout's history is shallow.</p></div>
-      <p>Next, <a href="copy.html">Chapter 5</a>: how the server gathers c4's 16 blocks into one L1 object.</p>
+      <p>Isolated IPC has six known pitfalls:</p>
+      <table>
+        <thead><tr><th>Pitfall</th><th>What happens</th></tr></thead>
+        <tbody>
+          <tr><td>Same PID number</td><td><code>cudaIpcOpenMemHandle</code> fails (error 201); separate containers avoid it. <span class="src">docs/design/v1/platform/devices/cuda/ipc_wrapper.md:70 · docs/source/mp/deployment.rst:104</span></td></tr>
+          <tr><td>No CUDA context on a thread</td><td>Driver calls fail; <code>RawCudaIPCWrapper</code> binds the primary context first. <span class="src">platform/devices/cuda/utils.py:133 · platform/devices/cuda/ipc_wrapper.py:292</span></td></tr>
+          <tr><td>Dead worker</td><td>Its KV stays pinned until it is reaped (120 s). <span class="src">platform/devices/cuda/cache_context.py:535 · multiprocess/config.py:152</span></td></tr>
+          <tr><td>Semaphore buffers</td><td>Never freed, so a stale handle never hits new memory. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:120</span></td></tr>
+          <tr><td>Peer dies mid-wait</td><td>The wait never ends; request timeouts and heartbeats catch it. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:92</span></td></tr>
+          <tr><td><code>cuda-python</code></td><td>Needed on both sides. <span class="src">docs/design/v1/platform/devices/cuda/timeline_semaphore_event_ipc.md:126</span></td></tr>
+        </tbody>
+      </table>
+      <p>Next, <a href="copy.html">Chapter 4</a>: how the server gathers c4's 16 blocks into one L1 object.</p>
     </section>
 
 

@@ -30,17 +30,9 @@
   </div></div>
   <div class="band"><div class="wrap">
 
-    <section class="sec" id="l1-new"><h2>Who touches L1</h2>
-      <p>L1 is the server’s host memory, pinned DRAM by default. Each <b>object</b> holds one chunk of KV for one rank under an <code>ObjectKey</code>; a full 256-token chunk is 32 MiB (<a href="copy.html#copy-object">Chapter 5</a>).</p>
-      <p>A dictionary behind one mutex would fail four ways:</p>
-      <ul>
-        <li><b>Slow writers:</b> the GPU copy is asynchronous (<a href="copy.html#copy-store">Chapter 5</a>), so a key visible at allocation could serve half-written KV.</li>
-        <li><b>Long readers:</b> a retrieve or L2 write uses a buffer long after lookup; freed early, its bytes could go to a new write.</li>
-        <li><b>Colliding writers:</b> two requests can store or reload the same chunk at once.</li>
-        <li><b>Dead holders:</b> a crashed worker never returns its buffer.</li>
-      </ul>
-      <p><b>Example.</b> R is the 1,400-token prompt of <a href="journey.html">Chapter 1</a>: chunks c0 to c4, then a 120-token tail. vLLM has c0, L1 has c1, c2 and c3 reload from L2, and R stores c4 after prefill. L1 is 20 GiB of DRAM: 640 chunks of 32 MiB.</p>
-      <p><a class="fref" href="#l1-hero">Figure 1</a> stores three chunks and a tail into two L1s; R’s store is the one-chunk case.</p>
+    <section class="sec" id="l1-new"><h2>What L1 stores</h2>
+      <p>L1 is the server’s host memory (pinned DRAM by default) and holds each chunk of KV for one rank as one <b>object</b> under an <code>ObjectKey</code>, 32 MiB for a 256-token chunk (<a href="copy.html#copy-object">Chapter 4</a>), so a 20 GiB L1 holds 640; for R, c1 is already there, c2 and c3 reload from L2 and c4 is stored after prefill (<a class="fref" href="#l1-hero">Figure 1</a>). A plain dictionary behind one lock would fail in four ways:</p>
+      <p class="meta">Paths are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>, <code>csrc/</code> or <code>vllm/</code>.</p>
     <figure class="scene" id="l1-hero" aria-label="The write path into L1" data-pace="3600">
       <div class="stage">
         <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="An engine store is routed by the write policy, staged in L1, filled by a GPU copy, admitted, and written through to L2">
@@ -177,21 +169,17 @@
       </ol>
       <figcaption>One engine store into L1.</figcaption>
     </figure>
-      <p>File references are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>, <code>csrc/</code> or <code>vllm/</code>.</p>
+      <table>
+        <tr><th>Problem</th><th>Why</th><th>What L1 does</th></tr>
+        <tr><td>Slow writers</td><td>The GPU copy is asynchronous (<a href="copy.html#copy-store">Chapter 4</a>), so a key visible at allocation could serve half-written KV</td><td>Hides the object until the copy lands (<a href="#l1-life">two-phase writes</a>)</td></tr>
+        <tr><td>Long readers</td><td>A retrieve or L2 write uses a buffer long after the lookup, so freeing it early hands its bytes to a new write</td><td>Counted read locks (<a href="#l1-locks">read locks</a>)</td></tr>
+        <tr><td>Colliding writers</td><td>Two requests can store or reload the same chunk at once</td><td>Staging keyed by writer tag (<a href="#l1-tags">concurrent writers</a>)</td></tr>
+        <tr><td>Dead holders</td><td>A crashed worker never returns its buffer</td><td>Every lock has a time limit (<a href="#l1-locks">time limits</a>)</td></tr>
+      </table>
     </section>
 
     <section class="sec" id="l1-life"><h2>Two-phase writes</h2>
-      <p>A write has two halves. <code>reserve_write(keys, is_temporary, layout_desc, tag)</code> allocates a buffer per key and stores it, write-locked, as a <b>staging object</b> in <code>_staging</code>, keyed by (key, <code>tag</code>). Readers look only in <code>_objects</code>, the <b>resident</b> table, so <code>reserve_read</code> on a staging key returns <code>KEY_NOT_EXIST</code>. <span class="src">distributed/l1_manager/base.py:221, :348, :506</span></p>
-      <p><code>finish_write(keys, tag)</code> releases the write lock, moves the entry to <code>_objects</code> and notifies listeners (<code>on_l1_keys_write_finished</code>): the store controller and the eviction policy. <span class="src">distributed/l1_manager/base.py:630</span></p>
-      <p>R’s STORE of c4, tokens 1,024 to 1,280:</p>
-      <ol class="flow">
-        <li><p><b>Reserve.</b> <code>StorageManager.reserve_write</code> routes c4 to the first L1, which allocates 32 MiB. Staging bytes count as used memory. <span class="src">distributed/storage_manager.py:285 · distributed/l1_manager/base.py:1037</span></p></li>
-        <li><p><b>Fill.</b> The GPU copy is queued on the server’s copy stream; the CPU does not wait.</p></li>
-        <li><p><b>Admit.</b> A host callback queued behind the copy on the same stream calls <code>finish_write</code>, so admission never runs ahead of the bytes. Only now can a lookup find c4. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:1274</span></p></li>
-      </ol>
-      <p><b>Failed store.</b> If any copy cannot be queued, <code>abort_write</code> calls <code>finish_write_and_delete</code>: the buffers are never admitted and are freed once partial copies drain, not when the write lock expires. Only a future hit is lost. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:1286 · distributed/storage_manager.py:389 · distributed/l1_manager/base.py:854</span></p>
-      <p><b>Full L1.</b> Allocation is all or nothing per call: on failure each key that needed a buffer gets <code>OUT_OF_MEMORY</code>. <code>reserve_write</code> neither waits nor evicts (<a href="#l1-evict">Eviction</a>). <span class="src">distributed/l1_manager/base.py:591</span> The store copies only the keys it got, so a full L1 just leaves c4 uncached. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:1220</span></p>
-      <p><a class="fref" href="#l1-states">Figure 2</a> is an object’s whole life.</p>
+      <p><code>reserve_write</code> parks a write-locked <b>staging object</b> per key in <code>_staging</code>, which readers never see, and <code>finish_write</code> moves it to the <b>resident</b> table <code>_objects</code> and notifies the store controller and the eviction policy (<a class="fref" href="#l1-states">Figure 2</a>). <span class="src">distributed/l1_manager/base.py:221, :348, :506, :630</span></p>
       <figure class="scene" id="l1-states" aria-label="Lifecycle of one L1 object" data-pace="3800">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 420" role="img" aria-label="State machine of an L1 object: staging, resident, read-locked, freed, quarantined">
@@ -297,35 +285,42 @@
         </ol>
         <figcaption>The life of one L1 object. Only resident objects can be read, locked or evicted.</figcaption>
       </figure>
+      <table>
+        <tr><th>Case</th><th>What happens to c4</th></tr>
+        <tr><td>Reserve</td><td><code>StorageManager.reserve_write</code> routes c4 to the first L1, which allocates 32 MiB; staging bytes count as used memory. <span class="src">distributed/storage_manager.py:285</span> <span class="src">distributed/l1_manager/base.py:1037</span></td></tr>
+        <tr><td>Fill and admit</td><td>The GPU copy is queued on the copy stream, and a host callback behind it calls <code>finish_write</code>, so a lookup finds c4 only once its bytes are in L1. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:1274</span></td></tr>
+        <tr><td>Copy fails to queue</td><td><code>abort_write</code> calls <code>finish_write_and_delete</code>: c4 is never admitted and its buffer is freed once partial copies drain. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:1286</span> <span class="src">distributed/storage_manager.py:389</span> <span class="src">distributed/l1_manager/base.py:854</span></td></tr>
+        <tr><td>L1 full</td><td>Allocation is all or nothing per call: each key that needed a buffer gets <code>OUT_OF_MEMORY</code>, with no wait and no eviction, so c4 is just not cached. <span class="src">distributed/l1_manager/base.py:591</span> <span class="src">multiprocess/modules/lmcache_driven_transfer.py:1220</span></td></tr>
+      </table>
     </section>
 
-    <section class="sec" id="l1-tags"><h2>Two writers, one key</h2>
-      <p>Two requests may store c4, or reload c2, at once. Staging is keyed by (key, <b>tag</b>): different tags may stage a key together, one tag only once. <span class="src">distributed/l1_manager/base.py:559</span></p>
-      <p><b>Engine stores share one tag</b>, <code>storage_manager</code>. The second <code>reserve_write</code> of c4 gets <code>KEY_NOT_WRITABLE</code>, staging or resident, and skips c4, so no chunk leaves the GPU twice. <span class="src">distributed/storage_manager.py:95 · distributed/l1_manager/base.py:559</span></p>
-      <p><b>Each prefetch has its own tag</b>, <code>prefetch:&lt;request_id&gt;</code>, so both requests load c2 and the first admission wins. A later admission of a resident key discards its buffer and still returns <code>SUCCESS</code>. <span class="src">distributed/storage_controllers/prefetch_controller.py:96 · distributed/l1_manager/base.py:672</span></p>
-      <p>A store only needs the chunk in L1; a prefetch must also hold a read lock on it, so <code>finish_write_and_reserve_read</code> locks whichever copy is resident. <span class="src">distributed/l1_manager/base.py:704</span> A prefetch even stages resident keys (<code>allow_resident=True</code>), for a key admitted after its lock pass (<a href="#l1-prefetch">Reloads from L2</a>). <span class="src">distributed/storage_controllers/prefetch_controller.py:296</span></p>
+    <section class="sec" id="l1-tags"><h2>Concurrent writers of one key</h2>
+      <p>Staging is keyed by (key, <b>tag</b>): writers with different tags may stage a key together, one tag only once. <span class="src">distributed/l1_manager/base.py:559</span> So a second engine store of c4 gets <code>KEY_NOT_WRITABLE</code> and skips it, while two prefetches of c2 both load it and a later admission of the now-resident key discards its buffer but still returns <code>SUCCESS</code>. <span class="src">distributed/l1_manager/base.py:672</span></p>
       <table>
         <thead><tr><th>Writer</th><th>Tag</th><th>Source</th></tr></thead>
         <tbody>
-          <tr><td>Engine store (<code>StorageManager</code>)</td><td><code>storage_manager</code></td><td><span class="src">distributed/storage_manager.py:97</span></td></tr>
-          <tr><td>Prefetch request</td><td><code>prefetch:&lt;request_id&gt;</code></td><td><span class="src">distributed/storage_controllers/prefetch_controller.py:99</span></td></tr>
+          <tr><td>Engine store (<code>StorageManager</code>)</td><td><code>storage_manager</code>, shared by all stores</td><td><span class="src">distributed/storage_manager.py:97</span></td></tr>
+          <tr><td>Prefetch request</td><td><code>prefetch:&lt;request_id&gt;</code>, one per request</td><td><span class="src">distributed/storage_controllers/prefetch_controller.py:99</span></td></tr>
           <tr><td>Serde L2 wrapper</td><td><code>serde_wrapper</code></td><td><span class="src">distributed/l2_adapters/serde_wrapper.py:73</span></td></tr>
-          <tr><td>A peer writing into this server (P2P)</td><td><code>p2p</code></td><td><span class="src">multiprocess/modules/p2p_controller.py:64</span></td></tr>
+          <tr><td>A peer writing into this server (P2P, peer to peer)</td><td><code>p2p</code></td><td><span class="src">multiprocess/modules/p2p_controller.py:64</span></td></tr>
         </tbody>
       </table>
     </section>
 
     <section class="sec" id="l1-locks"><h2>Read locks and time limits</h2>
-      <p>vLLM reads c1 to c3 a step or more after R’s lookup (<a href="copy.html#copy-retrieve">Chapter 5</a>); if eviction freed c2 meanwhile, c4’s store could reuse its bytes. So readers take a counted <b>read lock</b>, and eviction skips locked objects. <code>reserve_read(keys, read_locks)</code> returns the buffer and adds to the count; <code>finish_read</code> subtracts. One call may take up to 128 per key, one per reading worker (e.g. each TP rank of an MLA model). <span class="src">distributed/l1_manager/base.py:41, :325, :410</span></p>
-      <p>R’s lookup locks c1, and c2 and c3 are admitted locked, each with count 1; a copy-stream callback releases them after the retrieve. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:454</span> Locks never change eviction order; only a touch does (<a href="#l1-evict">Eviction</a>). <span class="src">distributed/eviction.py:191, :195</span></p>
-      <p><b>Time limits.</b> For dead holders, both locks are <code>TTLLock</code>s: each <code>lock()</code> sets a deadline of now plus the TTL, after which the lock counts as free. Defaults: 300 s read, 600 s write, per L1 (<code>--l1-read-ttl-seconds</code>, <code>--l1-write-ttl-seconds</code>). <span class="src">csrc/lmcache_native/ttl_lock.h:13 · distributed/config.py:1195</span> If R’s worker died, c1 to c3 become evictable at most 300 s after the last lock. A late <code>finish_read</code> warns of possibly inconsistent data. <span class="src">distributed/l1_manager/base.py:410</span></p>
-      <p><b>Abandoned writes.</b> An expired staging object may be evicted (the policy tracks keys from reservation) or inherited, with a warning, by a new writer with the same tag. <span class="src">distributed/l1_manager/base.py:568 · distributed/eviction.py:201</span> <code>is_key_evictable</code> accepts a resident object with no read lock or a staging object with an expired write lock. <span class="src">distributed/l1_manager/base.py:999</span></p>
-      <p><b>Quarantine.</b> A buffer a transfer may still write into is never freed. A P2P load that times out or leaves DMA undrained pins its buffers, which stay quarantined until the L1 closes (<code>lmcache_mp.l1_quarantined_bytes</code>). An engine store whose copy may still land keeps its reservations. <span class="src">distributed/l2_adapters/p2p_l2_adapter.py:1188 · distributed/l1_manager/base.py:1304 · multiprocess/modules/lmcache_driven_transfer.py:1265</span></p>
-      <p><b>Temporary objects</b> (<code>is_temporary</code>) are deleted at their last <code>finish_read</code> and never reach L2 (no write-finished notice). The <code>skip_l1</code> prefetch policy uses them. <span class="src">distributed/l1_manager/base.py:410, :630</span></p>
+      <p>Readers bracket use with <code>reserve_read</code> and <code>finish_read</code>, a counted read lock that eviction respects: R’s c1 to c3 stay in L1 from the lookup until a copy-stream callback releases them after the retrieve. Every lock is a <code>TTLLock</code> (TTL: time to live) that counts as free once its deadline passes. <span class="src">distributed/l1_manager/base.py:325, :410</span> <span class="src">multiprocess/modules/lmcache_driven_transfer.py:454</span> <span class="src">csrc/lmcache_native/ttl_lock.h:13</span></p>
+      <table>
+        <tr><th>Case</th><th>Rule</th></tr>
+        <tr><td>Read lock</td><td>Counted, up to 128 per key per call; does not change eviction order. <span class="src">distributed/l1_manager/base.py:41</span> <span class="src">distributed/eviction.py:191, :195</span></td></tr>
+        <tr><td>Time limits</td><td>300 s read, 600 s write, per L1 (<code>--l1-read-ttl-seconds</code>, <code>--l1-write-ttl-seconds</code>); a late <code>finish_read</code> warns of possibly inconsistent data. <span class="src">distributed/config.py:1195</span> <span class="src">distributed/l1_manager/base.py:410</span></td></tr>
+        <tr><td>Abandoned write</td><td>An expired staging object is evictable, or inherited, with a warning, by a new writer with the same tag. <span class="src">distributed/l1_manager/base.py:568, :999</span> <span class="src">distributed/eviction.py:201</span></td></tr>
+        <tr><td>Quarantine</td><td>A buffer a transfer may still write into (a timed-out P2P load, undrained DMA) is never freed until the L1 closes (<code>lmcache_mp.l1_quarantined_bytes</code>). <span class="src">distributed/l2_adapters/p2p_l2_adapter.py:1188</span> <span class="src">distributed/l1_manager/base.py:1304</span> <span class="src">multiprocess/modules/lmcache_driven_transfer.py:1265</span></td></tr>
+        <tr><td>Temporary object</td><td>Deleted at its last <code>finish_read</code> and never written to L2; the <code>skip_l1</code> prefetch policy uses them. <span class="src">distributed/l1_manager/base.py:410, :630</span></td></tr>
+      </table>
     </section>
 
-    <section class="sec" id="l1-media"><h2>Four media, one state machine</h2>
-      <p><code>BaseL1Manager</code> holds everything above. A subclass builds its medium’s allocator and declares its <b>memory tags</b>, such as <code>(DRAM, LOCAL)</code>, which L2 adapters use to pick an L1 (<a class="fref" href="#l1-media-fig">Figure 3</a>). <span class="src">distributed/l1_manager/base.py:149</span></p>
+    <section class="sec" id="l1-media"><h2>L1 types</h2>
+      <p><code>BaseL1Manager</code> holds the state machine above; a subclass only builds its medium’s allocator and declares <b>memory tags</b>, such as <code>(DRAM, LOCAL)</code>, which L2 adapters use to pick an L1 (<a class="fref" href="#l1-media-fig">Figure 3</a>). <span class="src">distributed/l1_manager/base.py:149</span> In the figure, CXL is Compute Express Link memory, Device-DAX maps it for direct access (DAX), and GDS is GPUDirect Storage, which moves data between an NVMe file and GPU memory (<a href="gds.html">Chapter 12</a>).</p>
       <figure class="fig" id="l1-media-fig">
         <div class="stage scroll">
           <svg class="dk" viewBox="0 0 900 270" style="min-width:600px" role="img" aria-label="Four L1 subclasses share BaseL1Manager and differ only in where the bytes live">
@@ -362,7 +357,6 @@
         </div>
         <figcaption>Four media, one state machine. The factory picks the subclass from <code>type</code>. <span class="src">distributed/l1_manager/factory.py:16</span></figcaption>
       </figure>
-      <p><code>DramL1Manager</code>, the default, is one pinned host buffer that every L2 adapter and transfer channel can register. <span class="src">distributed/l1_manager/dram.py:16</span> <code>DevDaxL1Manager</code> maps CXL Device-DAX; <code>GdsL1Manager</code> uses an NVMe file through GPUDirect Storage. <code>ShadowL1Manager</code> owns no memory: it indexes and leases a peer’s objects. <span class="src">distributed/l1_manager/shadow.py:44</span></p>
       <table>
         <thead><tr><th><code>type</code></th><th>Class</th><th>Own JSON fields (default)</th></tr></thead>
         <tbody>
@@ -372,40 +366,25 @@
           <tr><td><code>SHADOW</code></td><td><code>ShadowL1Manager</code> <span class="src">l1_manager/shadow.py:44</span></td><td><code>segment</code> (dram, cxl, gds)</td></tr>
         </tbody>
       </table>
-      <p>Every entry also takes <code>tag</code>, <code>size_gb</code>, <code>align_bytes</code> (4096), <code>read_ttl_seconds</code> (300), <code>write_ttl_seconds</code> (600) and <code>eviction</code>. Unknown fields are rejected; only DRAM may use the tag <code>_default</code>. <span class="src">distributed/config.py:94</span></p>
-
-      <h3>Configuring several tiers</h3>
-      <p>Each L1 is one <code>--l1-manager</code> JSON entry; the flag order is the <b>placement order</b>. The legacy flags (<code>--l1-size-gb</code>, <code>--l1-devdax-path</code>, <code>--gds-l1-path</code>) cannot be combined with it. <span class="src">distributed/config.py:1062</span> Startup rejects:</p>
-      <ul>
-        <li>duplicate tags, or SHADOW as the first L1, which receives engine writes; <span class="src">distributed/config.py:846</span></li>
-        <li>more than one GDS L1;</li>
-        <li>a DEVDAX range used as both an L1 and a <code>dax</code> L2 device, or mapped by a second DEVDAX L1; <span class="src">l1_manager/factory.py:43</span></li>
-        <li><code>shared</code> DEVDAX: it parses (eviction then defaults to <code>noop</code>), but the manager refuses it. <span class="src">l1_manager/devdax.py:45</span></li>
-      </ul>
-      <p>The GDS backends include OpenDS, and an L2 adapter on the SPDK I/O engine switches every DRAM L1 to hugepages with lazy allocation off. <span class="src">lmcache/v1/gpu_connector/gds_backends/opends.py · distributed/config.py:1397</span></p>
+      <h3>Configuring several L1s</h3>
+      <p>Each L1 is one <code>--l1-manager</code> JSON entry and the flag order is the <b>placement order</b>; the legacy flags (<code>--l1-size-gb</code>, <code>--l1-devdax-path</code>, <code>--gds-l1-path</code>) cannot be combined with it. <span class="src">distributed/config.py:94, :1062</span> Startup rejects duplicate tags, SHADOW as the first L1, more than one GDS L1, a DEVDAX range mapped twice, and <code>shared</code> DEVDAX. <span class="src">distributed/config.py:846</span> <span class="src">l1_manager/factory.py:43</span> <span class="src">l1_manager/devdax.py:45</span></p>
     </section>
 
     <section class="sec" id="l1-place"><h2>Placement across several L1s</h2>
-      <p><code>StorageManager</code> asks a <b>write policy</b> once per store, before allocating, checks that every key is placed exactly once, then reserves each group in its L1. <span class="src">distributed/storage_manager.py:285</span> It builds one eviction and one store controller per L1, and one prefetch controller for all. <span class="src">distributed/storage_manager.py:128</span></p>
-      <p><code>DefaultWritePolicy</code> sends <b>unfull chunks</b>, a prompt’s partial last chunk, to the L1 tagged <code>_unfull_chunks</code>, and every other key to the first L1. A key whose L1 is full fails; nothing spills. <span class="src">distributed/storage_controllers/write_policy.py:103</span></p>
-      <p>A tail is read by the conversation’s next request, which soon stores a longer one. <span class="src">distributed/eviction_policy/fifo.py:11</span> Lookups read tails only from L1, so they never go to L2. <span class="src">distributed/storage_controllers/store_controller.py:656</span> Their own pool keeps them off full chunks’ space and lets them use FIFO (<a href="#l1-evict">Eviction</a>).</p>
-      <p><code>--unfull-chunk-l1-size-gb</code> defaults to 0: no tail L1, and tails are neither stored nor looked up; the connector must also set <code>lmcache.mp.save_unfull_chunk</code>. <span class="src">lmcache/v1/multiprocess/engine_context.py:542 · distributed/config.py:1083</span> So R’s tail is not stored. Above 0, a DRAM <code>_unfull_chunks</code> L1 is appended, with the first L1’s TTLs, lazy settings and alignment, without shared memory or hugepages. <span class="src">distributed/config.py:181, :909</span> Tails that reach the policy without one go to the first L1 with a warning. <span class="src">write_policy.py:120-133</span></p>
-      <p>A DEVDAX or GDS L1 after DRAM is allocated but never written or reloaded into (<a href="#l1-bind">Each L2 adapter binds to one L1</a>). P2P refuses to start with a tail L1, since it is a second L1. <span class="src">distributed/config.py:1013</span></p>
+      <p><code>StorageManager</code> asks the <b>write policy</b> once per store, before allocating, to place each key in one L1. <code>DefaultWritePolicy</code> places keys as below, <b>unfull chunks</b> (a prompt’s partial last chunk, like R’s 120-token tail) apart from full ones, and a key whose L1 is full fails rather than spilling to another. <span class="src">distributed/storage_manager.py:285</span> <span class="src">distributed/storage_controllers/write_policy.py:103</span></p>
+      <table>
+        <tr><th>Key</th><th>Goes to</th></tr>
+        <tr><td>Full chunk (c1 to c4)</td><td>The first L1. <span class="src">distributed/storage_controllers/write_policy.py:103</span></td></tr>
+        <tr><td>Unfull chunk, <code>--unfull-chunk-l1-size-gb</code> 0 (default)</td><td>Nowhere: tails are neither stored nor looked up, so R’s tail is not stored. <span class="src">lmcache/v1/multiprocess/engine_context.py:542</span> <span class="src">distributed/config.py:1083</span></td></tr>
+        <tr><td>Unfull chunk, size above 0 and the connector sets <code>lmcache.mp.save_unfull_chunk</code></td><td>An appended DRAM <code>_unfull_chunks</code> L1 with the first L1’s TTLs, lazy settings and alignment; tails are read only from it and never go to L2. <span class="src">distributed/config.py:181, :909</span> <span class="src">distributed/storage_controllers/store_controller.py:656</span></td></tr>
+        <tr><td>Unfull chunk with no tail L1</td><td>The first L1, with a warning. <span class="src">write_policy.py:120-133</span></td></tr>
+      </table>
+      <h3 id="l1-owner">Owner ID on each object</h3>
+      <p>Each manager draws a process-local <code>l1_manager_id</code> that <code>reserve_write</code> stamps on every <code>MemoryObj</code>, so <code>finish_write</code> and read completion reach c4’s own L1 without re-asking the write policy, which may answer differently as usage changes. <span class="src">l1_manager/base.py:44, :603</span> <span class="src">distributed/storage_manager.py:349</span> <span class="src">distributed/storage_controllers/write_policy.py:39</span> With several L1s an engine retrieve carries owners from its prefetch session; a read without them probes the L1s in order and warns. <span class="src">lmcache/v1/multiprocess/engine_context.py:631</span> <span class="src">distributed/storage_manager.py:1515</span></p>
     </section>
 
-    <section class="sec" id="l1-owner"><h2>Each object names its owner</h2>
-      <p>Later calls such as <code>finish_write</code> must reach c4’s L1. Re-asking the write policy is unsafe: it may read usage and answer differently. <span class="src">distributed/storage_controllers/write_policy.py:39</span></p>
-      <ol class="flow">
-        <li><div>Each manager draws a process-local <code>l1_manager_id</code>. <span class="src">l1_manager/base.py:44</span></div></li>
-        <li><div><code>reserve_write</code> stamps it on every <code>MemoryObj</code>, c4’s included. <span class="src">base.py:603</span></div></li>
-        <li><div><code>StorageManager.finish_write(keys, l1_owners)</code> and read completion route by owner. <span class="src">distributed/storage_manager.py:349</span></div></li>
-        <li><div>With several L1s, an engine retrieve carries owners from its prefetch session; a read without owners probes the L1s in order and warns. <span class="src">lmcache/v1/multiprocess/engine_context.py:631</span> <span class="src">distributed/storage_manager.py:1515</span></div></li>
-      </ol>
-    </section>
-
-    <section class="sec" id="l1-bind"><h2>Each L2 adapter binds to one L1</h2>
-      <p>An L2 adapter has no buffers: it reads and fills L1 objects, and may register L1 memory with its transport. So it binds to one L1 at startup: <code>resolve_l1_affinity</code> takes the first L1, in placement order, that matches the adapter’s most preferred memory tags, usually <code>(DRAM, LOCAL)</code>, then <code>(CXL, LOCAL)</code>. <span class="src">distributed/storage_controllers/utils.py:414</span> <span class="src">distributed/l2_adapters/config.py:393</span></p>
-      <p>By default the only L1 is DRAM (<code>_default</code>), so c2 and c3 reload beside c1 and c4. <a class="fref" href="#l1-bind-scene">Figure 4</a> adds a tail L1 and an extra tier.</p>
+    <section class="sec" id="l1-bind"><h2>Which L1 each L2 adapter uses</h2>
+      <p>An L2 adapter owns no buffers, so at startup <code>resolve_l1_affinity</code> binds it to the first L1, in placement order, that matches its most preferred memory tags, usually <code>(DRAM, LOCAL)</code> then <code>(CXL, LOCAL)</code>; with the default single DRAM L1 (<code>_default</code>), c2 and c3 reload beside c1 and c4 (<a class="fref" href="#l1-bind-scene">Figure 4</a>). <span class="src">distributed/storage_controllers/utils.py:414</span> <span class="src">distributed/l2_adapters/config.py:393</span></p>
       <figure class="scene" id="l1-bind-scene" aria-label="Engine writes, write-through and reloads with several L1s" data-pace="3800">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 440" role="img" aria-label="Engine writes go to the first L1, tails to _unfull_chunks, and every L2 adapter reads and writes through the first DRAM L1">
@@ -504,65 +483,43 @@
         </ol>
         <figcaption>Three L1s: the default DRAM L1, a tail L1 and an extra DEVDAX or GDS tier.</figcaption>
       </figure>
-      <ul>
-        <li>A GDS-only server with a host-buffer adapter fails at startup: no L1 matches. <span class="src">distributed/storage_controllers/utils.py:441</span></li>
-        <li>P2P and shared-memory transfer need exactly one registerable L1 region.</li>
-        <li>DEVDAX hot-plug (<code>/reconfigure/dax/l1/*</code>) needs exactly one DEVDAX L1. <span class="src">distributed/storage_manager.py:1598</span></li>
-      </ul>
-      <div class="callout warn"><b>Not confirmed</b>
-        <p>Read from code, not run: with DEVDAX first and a tail L1, <code>_unfull_chunks</code> is the first <code>(DRAM, LOCAL)</code> L1, so adapters would bind to it and DEVDAX writes would never reach L2. <span class="src">distributed/storage_controllers/utils.py:436-440</span></p>
-      </div>
+      <table>
+        <tr><th>Setup</th><th>Result</th></tr>
+        <tr><td>A DEVDAX or GDS L1 after DRAM</td><td>Allocated, but never written by the write policy or reloaded into by an adapter</td></tr>
+        <tr><td>GDS-only server with a host-buffer adapter</td><td>Fails at startup: no L1 matches. <span class="src">distributed/storage_controllers/utils.py:441</span></td></tr>
+        <tr><td>P2P or shared-memory transfer</td><td>Needs exactly one registerable L1 region, so P2P refuses to start with a tail L1. <span class="src">distributed/config.py:1013</span></td></tr>
+        <tr><td>DEVDAX hot-plug (<code>/reconfigure/dax/l1/*</code>)</td><td>Needs exactly one DEVDAX L1. <span class="src">distributed/storage_manager.py:1598</span></td></tr>
+      </table>
     </section>
 
     <section class="sec" id="l1-store"><h2>Write-through to L2</h2>
-      <p>Once admitted, c4’s only copy off the GPU is in L1, which may evict it. Each L1’s <code>StoreController</code> copies new chunks to L2 in the background:</p>
-      <ol class="flow">
-        <li><div><b>Queue.</b> Drop unfull-chunk keys and queue the rest in groups of the same shape. <span class="src">distributed/storage_controllers/store_controller.py:643</span></div></li>
-        <li><div><b>Lock and send.</b> Read-lock c4, which keeps eviction away, and send it to the adapters the store policy picks: all of them with <code>--l2-store-policy default</code>.</div></li>
-        <li><div><b>Release.</b> On each adapter’s reply, release the lock and ask the policy whether to delete the L1 copy (<code>select_l1_deletions</code>). Keys still read-locked by others are retried later. <span class="src">store_controller.py:869</span></div></li>
-      </ol>
-      <p><b>Cap.</b> In-flight chunks are locked, so a group is sent only while in-flight locked bytes stay below <code>total × trigger_watermark × (1 − eviction_ratio)</code>; the rest wait unlocked. For 20 GiB: 20 GiB × 0.8 × 0.8 = 12.8 GiB, about 409 chunks. <code>noop</code> eviction has no cap. <span class="src">store_controller.py:692</span> The code gives no reason; 0.64 is about where one eviction pass leaves usage (<a href="#l1-evict">Eviction</a>).</p>
+      <p>After <code>finish_write</code>, each L1’s <code>StoreController</code> drops unfull-chunk keys, read-locks the rest so eviction leaves them alone, sends them to the L2 adapters the store policy picks, and on each reply releases the lock and asks the policy whether to delete the L1 copy. <span class="src">distributed/storage_controllers/store_controller.py:643, :869</span> Locked bytes in flight are capped at total × trigger watermark × (1 − eviction ratio), 20 GiB × 0.8 × 0.8 = 12.8 GiB or about 409 chunks here, with no cap under <code>noop</code> eviction. <span class="src">store_controller.py:692</span></p>
       <table>
         <thead><tr><th><code>--l2-store-policy</code></th><th>Sends to</th><th>Then in L1</th></tr></thead>
         <tbody>
           <tr><td><code>default</code></td><td>every adapter</td><td>kept</td></tr>
           <tr><td><code>skip_l1</code></td><td>every adapter</td><td>deleted after a successful store</td></tr>
-          <tr><td><code>p2p</code></td><td>a peer, above a DRAM usage threshold</td><td>deleted if sent to a peer</td></tr>
+          <tr><td><code>p2p</code></td><td>a peer, above a DRAM usage threshold</td><td>deleted if sent to a peer <span class="src">distributed/storage_controllers/p2p_store_policy.py:38</span></td></tr>
         </tbody>
       </table>
-      <div class="callout warn"><b>Not confirmed</b>
-        <p>The <code>p2p</code> row comes from the class docstring, read from code, not run; its target selection was not traced. <span class="src">distributed/storage_controllers/p2p_store_policy.py:38</span></p>
-      </div>
     </section>
 
     <section class="sec" id="l1-prefetch"><h2>Reloads from L2</h2>
-      <p>R’s prefetch of c1 to c4 (<a href="prefetch.html">Chapter 3</a>), seen from L1.</p>
-      <p><b>Admission.</b> A prefetch starts only if its worst case, 4 × 32 MiB = 128 MiB, fits: staging + lookup reserve + prefetch-locked bytes + 128 MiB must stay under <code>--l2-prefetch-inflight-watermark</code> (0.5) × capacity, 10 GiB here, and free bytes minus the lookup reserve must cover 128 MiB. If nothing is in flight or prefetch-locked, it is admitted anyway, so it cannot block the queue. Every bound L1 is charged. <span class="src">distributed/storage_controllers/prefetch_controller.py:1239</span></p>
-      <ol class="flow">
-        <li><div><b>Lock pass.</b> <code>reserve_read</code> every key in every L1 the request may read. c1 stays locked: 32 MiB prefetch-locked. <span class="src">distributed/storage_controllers/prefetch_controller.py:1350 · distributed/l1_manager/base.py:1066</span></div></li>
-        <li><div><b>Lookup</b> on each eligible L2 adapter, unless L1 already serves the request. The adapter has c2 and c3.</div></li>
-        <li><div><b>Plan</b> over the L1 and L2 locks; release locks outside the plan. <span class="src">prefetch_controller.py:1401</span></div></li>
-        <li><div><b>Reserve</b> staging for c2 and c3 in the bound L1 under <code>prefetch:&lt;request_id&gt;</code>: 64 MiB. Failures publish <code>l1_oom</code> or <code>l1_contended</code>, and the request is replanned on what was reserved. <span class="src">prefetch_controller.py:296, :1485</span></div></li>
-        <li><div><b>Load and admit</b> with <code>finish_write_and_reserve_read</code>, so eviction cannot free c2 or c3 between admission and lock. <span class="src">distributed/l1_manager/base.py:704</span></div></li>
-        <li><div><b>Finish.</b> Replan on the L1 locks, then <code>touch_keys</code> c1, c2, c3 in chunk order; only this touch refreshes LRU recency. <span class="src">prefetch_controller.py:1809</span> <span class="src">distributed/eviction.py:195</span></div></li>
-      </ol>
-      <p>R holds read locks on c1 to c3, 96 MiB, until its retrieve. Then the prefetch policy decides c2 and c3’s fate:</p>
+      <p>R’s prefetch of c1 to c4 (<a href="prefetch.html">Chapter 5</a>), seen from L1, ends with R holding read locks on c1 to c3, 96 MiB, until its retrieve.</p>
       <table>
-        <thead><tr><th><code>--l2-prefetch-policy</code></th><th>Objects loaded from L2</th></tr></thead>
-        <tbody>
-          <tr><td><code>default</code></td><td>stay in L1, evictable</td></tr>
-          <tr><td><code>skip_l1</code></td><td>temporary, freed after the retrieve</td></tr>
-          <tr><td><code>retain</code></td><td>deprecated alias of <code>default</code></td></tr>
-        </tbody>
+        <tr><th>Step</th><th>For R</th></tr>
+        <tr><td>Admission</td><td>Starts only if staging, lookup reserve and prefetch-locked bytes plus its worst case, 4 × 32 MiB = 128 MiB, stay under <code>--l2-prefetch-inflight-watermark</code> (0.5) × capacity, 10 GiB here, and free memory covers it, or if nothing is in flight. <span class="src">distributed/storage_controllers/prefetch_controller.py:1239</span></td></tr>
+        <tr><td>Lock pass</td><td><code>reserve_read</code> every key in every L1 R may read: c1 stays locked. <span class="src">prefetch_controller.py:1350</span> <span class="src">distributed/l1_manager/base.py:1066</span></td></tr>
+        <tr><td>L2 lookup and plan</td><td>An eligible adapter has c2 and c3; locks outside the plan are released. <span class="src">prefetch_controller.py:1401</span></td></tr>
+        <tr><td>Reserve</td><td>64 MiB of staging for c2 and c3 under <code>prefetch:&lt;request_id&gt;</code>; a failure publishes <code>l1_oom</code> or <code>l1_contended</code> and R is replanned on what was reserved. <span class="src">prefetch_controller.py:296, :1485</span></td></tr>
+        <tr><td>Load and admit</td><td><code>finish_write_and_reserve_read</code> admits and locks in one step, so eviction cannot free c2 or c3 in between. <span class="src">distributed/l1_manager/base.py:704</span></td></tr>
+        <tr><td>Touch</td><td><code>touch_keys</code> c1, c2, c3 in chunk order, the only refresh of LRU recency. <span class="src">prefetch_controller.py:1809</span> <span class="src">distributed/eviction.py:195</span></td></tr>
+        <tr><td>After the retrieve</td><td><code>--l2-prefetch-policy default</code> (alias <code>retain</code>, deprecated): c2 and c3 stay, evictable. <code>skip_l1</code>: they are temporary and freed.</td></tr>
       </table>
-      <p>Under <code>NO_LOCK</code> (warm prefetch), loaded objects are kept and no locks remain.</p>
     </section>
 
     <section class="sec" id="l1-evict"><h2>Eviction</h2>
-      <p>Writes never evict (<a href="#l1-life">Two-phase writes</a>); one thread per L1 makes room in the background. <span class="src">distributed/storage_controllers/eviction_controller.py:160</span></p>
-      <p>Every second it reads usage (used ÷ total, staging and quarantined bytes included) and acts above <code>--eviction-trigger-watermark</code> (0.8). <span class="src">distributed/l1_manager/base.py:1037, :1051</span> Lazy DRAM grows from <code>init_size_gb</code> toward <code>size_gb</code>; usage is against the grown size.</p>
-      <p>LRU then takes <code>int(tracked keys × --eviction-ratio)</code> keys, at least one, from the least recently used end, skipping keys <code>is_key_evictable</code> rejects. The ratio counts <b>keys</b>, not bytes, despite the help text (“fraction of memory”). <span class="src">distributed/eviction_policy/lru.py:168-185 · distributed/config.py:1230</span></p>
-      <p>In the 20 GiB L1, 0.8 is 512 chunks. A pass deletes int(512 × 0.2) = 102, leaving 410 chunks, about 12.8 GiB, or 0.64 (<a class="fref" href="#l1-usage">Figure 5</a>).</p>
+      <p>Writes never evict: one thread per L1 checks usage every second and, above <code>--eviction-trigger-watermark</code> (0.8), deletes <code>int(tracked keys × --eviction-ratio)</code> keys from the LRU (least recently used) end, skipping locked ones (<a class="fref" href="#l1-usage">Figure 5</a>). <span class="src">distributed/storage_controllers/eviction_controller.py:160</span> <span class="src">distributed/l1_manager/base.py:1037, :1051</span> <span class="src">distributed/eviction_policy/lru.py:168-185</span> <span class="src">distributed/config.py:1230</span> The ratio counts keys, not bytes, despite its help text: in the 20 GiB L1 a pass starts at 512 chunks and deletes int(512 × 0.2) = 102, leaving 410 (0.64).</p>
       <figure class="fig" id="l1-usage">
         <div class="stage scroll">
           <svg class="dk" viewBox="0 0 900 180" style="min-width:600px" role="img" aria-label="L1 usage scale with thresholds at 0.5, 0.64, 0.8 and 0.95">
@@ -595,8 +552,8 @@
           <tr><td><code>--eviction-ratio</code></td><td>0.2</td><td>Share of the policy’s tracked keys one pass deletes.</td></tr>
         </tbody>
       </table>
-      <p><b>Order.</b> LRU keeps one list, oldest first. A key joins at reservation and moves to the newest end when admitted or touched, not when locked. <span class="src">distributed/eviction.py:195</span> One call adds or touches keys in reverse, so later chunks age first: losing c3 leaves c1 and c2 usable; losing c1 would strand the rest. <span class="src">distributed/eviction_policy/lru.py:83, :105</span></p>
-      <p>For R the order from oldest is …, c3, c2, c1, then c4. Passes skip c1 to c3 while locked; after that R’s prefix shortens from its end (<a class="fref" href="#l1-evict-scene">Figure 6</a>).</p>
+      <h3>Eviction order</h3>
+      <p>LRU moves a key to the newest end when it is admitted or touched, not when locked, and adds one call’s keys in reverse so later chunks age first: R’s order from oldest is …, c3, c2, c1, c4, so its prefix shortens from the end (<a class="fref" href="#l1-evict-scene">Figure 6</a>). <span class="src">distributed/eviction.py:195</span> <span class="src">distributed/eviction_policy/lru.py:83, :105</span></p>
       <figure class="scene" id="l1-evict-scene" aria-label="An LRU eviction pass and FIFO on the tail L1" data-pace="3600">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 360" role="img" aria-label="LRU eviction removes 20 percent of tracked keys from the least recently used end, skipping locked keys; FIFO on the tail L1 ignores reads">
@@ -718,16 +675,8 @@
         </ol>
         <figcaption>One LRU pass on ten tracked keys, then FIFO on the tail L1. Bar: usage; dashed line: trigger.</figcaption>
       </figure>
-      <p><b>Tail L1: FIFO.</b> Tails leave in write order: a tail’s reader soon replaces it, so refreshing on read would keep dead tails. Trigger 0.95, ratio 5%: a tail store that finds no room skips only that tail. <span class="src">distributed/eviction_policy/fifo.py:11 · distributed/config.py:181</span></p>
-      <ul>
-        <li>Policies: LRU, ARC, IsolatedLRU and noop. FIFO is internal to the tail L1.</li>
-        <li><code>--eviction-policy</code> has no default; set it or each L1’s <code>eviction</code> field. <span class="src">distributed/config.py:150</span></li>
-        <li><code>--l2-prefetch-max-in-flight</code> is accepted but ignored, with a warning. <span class="src">distributed/config.py:1285</span></li>
-        <li><code>skip_l1</code> store + <code>default</code> prefetch + <code>noop</code> eviction warns: reloads would never be freed.</li>
-      </ul>
-      <div class="callout warn"><b>Not confirmed</b>
-        <p>The ARC changes (#7213, #7236) and <code>--l1-mlock</code> on XPU (#7160) were not checked line by line and are left out. <code>docs/design/v1/distributed/storage_controllers/prefetch_controller.md:279</code> (“One L1 manager”) is stale against the code.</p>
-      </div>
+      <h3>Tail L1 and other policies</h3>
+      <p>The tail L1 uses FIFO (first in, first out) with trigger 0.95 and ratio 5%, since a tail’s reader soon stores a longer one; the other policies are LRU, ARC (adaptive replacement cache), IsolatedLRU and noop, and <code>--eviction-policy</code> has no default. <span class="src">distributed/eviction_policy/fifo.py:11</span> <span class="src">distributed/config.py:181, :150</span></p>
     </section>
 
   </div></div>

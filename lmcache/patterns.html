@@ -24,19 +24,16 @@
     <div>
       <div class="kicker">Chapter 13</div>
       <h1>Design patterns in LMCache MP</h1>
-      <p class="lede">Why the code has its shape, and where a new backend, policy or server feature plugs in, followed with chunk c4 of R, the request from Chapter 1.</p>
+      <p class="lede">Where a new backend, policy or server feature plugs into the LMCache server in multiprocess (MP) mode, followed with chunk c4 of request R from <a href="journey.html">Chapter 1</a>.</p>
       <nav class="onpage" aria-label="On this page"></nav>
     </div>
   </div></div>
 
   <div class="band"><div class="wrap">
 
-    <section class="sec" id="patterns-parts"><h2>What varies, what stays</h2>
-      <p>c4 went from vLLM’s GPU into L1, then in the background to an <code>fs</code> directory (<a href="journey.html#journey-save">Save</a>, <a href="journey.html#journey-l2">Write-through</a>). Another deployment changes almost every box (S3 for <code>fs</code>, Device-DAX for DRAM, CacheBlend on), but the steps stay: reserve, copy, admit, pick targets, write.</p>
-      <p>A class branching on 22 backend names would change with every backend and import every client library. So each varying part sits behind an interface that the fixed path calls. The pattern names (Gang of Four, <i>Design Patterns</i>) are this guide’s; the code does not use them.</p>
-      <p>In vLLM, <code>LMCacheMPConnector</code> drives a scheduler adapter (lookups) and a worker adapter (KV transfer); vLLM prefers the copy in the installed <code>lmcache</code> package. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:630 · vllm_multi_process_adapter.py:607, :1346 · vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py:2343</span></p>
-      <p>c4’s STORE then crosses the server as in <a class="fref" href="#patterns-hero">Figure 1</a>. The module that answers it, <code>LMCacheDrivenTransferModule</code>, calls only <code>reserve_write</code> and <code>finish_write</code> on the <code>StorageManager</code>, a facade over the L1 managers, L2 adapters and controllers. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:984 · distributed/storage_manager.py:127, :285, :349</span> The default write policy gives a full chunk to the first L1: R’s only one, DRAM. <span class="src">distributed/storage_controllers/write_policy.py:103</span></p>
-      <p>The cost: <code>storage_manager.py</code> is 1,844 lines, since every tier’s setup and cross-tier call passes through it.</p>
+    <section class="sec" id="patterns-parts"><h2>Parts of the server and where code plugs in</h2>
+      <p>c4’s STORE always takes the same path (reserve, copy, admit, pick L2 targets, write), and each part that differs between deployments sits behind an interface that this path calls (<a class="fref" href="#patterns-hero">Figure 1</a>). The pattern names in bold come from the Gang of Four book <i>Design Patterns</i>, not from the code; <a href="#patterns-map">Patterns by change</a> lists them.</p>
+      <p class="meta">Paths are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code> or <code>vllm/</code>. Checked at LMCache <code>dev</code> <code>0eb1f77</code>.</p>
       <figure class="scene" id="patterns-hero" data-pace="3600" aria-label="One store request crossing the parts of LMCache MP">
       <div class="stage">
       <svg class="dk" viewBox="0 0 640 420" role="img" aria-label="A store request goes from vLLM's worker adapter through the gRPC server, a server module, the StorageManager, an L1 manager, the store controller and an L2 adapter, with the coordinator at the side">
@@ -177,25 +174,22 @@
         <li><span>The adapter signals its completion fd; the controller’s poll loop collects the result.</span></li>
         <li><span>With a coordinator, the server registers, heartbeats and posts cache events; the coordinator restores its state after a restart. <b>Memento.</b></span></li>
       </ol>
-        <figcaption>c4’s STORE, with the pattern at each hop. The sections below follow this order.</figcaption>
+        <figcaption>c4’s STORE, with the pattern at each step. The sections below follow this order.</figcaption>
       </figure>
       <table>
         <tr><th>Part</th><th>What it does</th><th>Where new code plugs in</th></tr>
-        <tr><td>Server modules</td><td>Answer gRPC requests</td><td><code>DiscoverableModule</code>: <a href="#patterns-plugin">Adding a server feature</a></td></tr>
-        <tr><td><code>StorageManager</code></td><td>Owns the L1 managers and L2 adapters <span class="src">distributed/storage_manager.py:127</span></td><td>Nothing; it is the facade</td></tr>
-        <tr><td>L1 managers</td><td>CPU-side memory: DRAM, Device-DAX or GDS (<a href="l1.html">Chapter 10</a>)</td><td><code>BaseL1Manager</code>: <a href="#patterns-twophase">The two-phase write</a></td></tr>
-        <tr><td>L2 adapters</td><td>Disk, object stores, key-value stores or peers (<a href="l2-storage.html">Chapter 11</a>)</td><td><code>L2AdapterInterface</code>: <a href="#patterns-adapter">Adding a backend</a></td></tr>
-        <tr><td>Controllers</td><td>Store, prefetch and eviction controllers move data between tiers (<a href="prefetch.html">Chapter 3</a>)</td><td>Policies: <a href="#patterns-strategy">Changing a decision</a></td></tr>
-        <tr><td>Coordinator (optional)</td><td>A FastAPI process tracking a fleet: registration, heartbeats, quotas, fleet-wide eviction, a key directory, warm prefetch <span class="src">lmcache/v1/mp_coordinator/</span></td><td><code>DurableComponent</code> for state that survives a restart</td></tr>
+        <tr><td>vLLM connector</td><td><code>LMCacheMPConnector</code> drives a scheduler adapter (lookups) and a worker adapter (KV transfer) that talk to the server over gRPC <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:630 · vllm_multi_process_adapter.py:607, :1346</span></td><td>Not covered here (<a href="scheduler.html">Chapter 2</a>)</td></tr>
+        <tr><td>Server modules</td><td>Answer gRPC requests; c4’s STORE goes to <code>LMCacheDrivenTransferModule</code> <span class="src">multiprocess/modules/lmcache_driven_transfer.py:984</span></td><td><code>DiscoverableModule</code>: <a href="#patterns-plugin">Adding a server feature</a></td></tr>
+        <tr><td><code>StorageManager</code></td><td>A facade over the L1 managers, L2 adapters and controllers; the transfer module calls only its <code>reserve_write</code> and <code>finish_write</code> <span class="src">distributed/storage_manager.py:127, :285, :349</span></td><td>Nothing; every tier passes through it, so it is 1,844 lines</td></tr>
+        <tr><td>L1 managers</td><td>CPU-side memory: DRAM, Device-DAX or GDS (GPUDirect Storage) (<a href="l1.html">Chapter 10</a>); the default write policy gives a full chunk to the first L1, R’s only one, DRAM <span class="src">distributed/storage_controllers/write_policy.py:103</span></td><td><code>BaseL1Manager</code>: <a href="#patterns-twophase">Two-phase write in L1</a></td></tr>
+        <tr><td>L2 adapters</td><td>Disk, object stores, key-value stores or peers (<a href="l2-storage.html">Chapter 11</a>)</td><td><code>L2AdapterInterface</code>: <a href="#patterns-adapter">Adding an L2 backend</a></td></tr>
+        <tr><td>Controllers</td><td>Store, prefetch and eviction controllers move data between tiers (<a href="prefetch.html">Chapter 5</a>)</td><td>Policies: <a href="#patterns-strategy">Changing a policy</a></td></tr>
+        <tr><td>Coordinator (optional)</td><td>A FastAPI process that servers register with, heartbeat to and post cache events to; it keeps a key directory for the fleet <span class="src">mp_coordinator/http_apis/instances_api.py:40, :83 · events_api.py:24 · directory_api.py:42</span></td><td><code>DurableComponent</code> for state that survives a restart</td></tr>
       </table>
-      <div class="callout warn"><b>Not confirmed</b>The coordinator row comes from its design doc (<code>docs/design/v1/mp_coordinator/README.md</code>), not its code.</div>
-      <p><span class="src">Paths on this page are relative to lmcache/v1/ unless they start with lmcache/ or vllm/. Checked at LMCache dev 0eb1f77.</span></p>
     </section>
 
     <section class="sec" id="patterns-plugin"><h2>Adding a server feature</h2>
-      <p>Optional features such as CacheBlend should cost nothing when off, and need no <code>if</code> in the server, which would shut out features from other repositories.</p>
-      <p>Each feature is a <b>plugin</b>: a <code>DiscoverableModule</code> subclass with <code>module_name</code>, <code>module_dependencies</code> (built first), <code>deferred</code> (built after all others), <code>rpc_service</code> (default <code>worker</code>) and a factory method, <code>create(build_ctx)</code>, that returns the module or <code>None</code> when it does not apply. <span class="src">multiprocess/engine_module.py:257, :271</span> The server finds, sorts and builds them at startup (<a class="fref" href="#patterns-modules">Figure 2</a>).</p>
-      <p><b>R’s server</b> runs the defaults <code>--supported-transfer-mode lmcache_driven</code> and <code>--engine-type default</code>, so <code>engine_driven_transfer</code> and <code>blend</code> return <code>None</code>: 7 − 2 = 5 modules, and c4’s STORE lands in <code>lmcache_driven_transfer</code>. <span class="src">multiprocess/config.py:111, :519 · modules/engine_driven_transfer.py:109 · modules/blend/module.py:86 · modules/lookup.py:301 · modules/management.py:58</span></p>
+      <p>Each optional feature, such as CacheBlend, is a <b>plugin</b>: a <code>DiscoverableModule</code> subclass whose factory method <code>create(build_ctx)</code> returns <code>None</code> when the feature is off, so the server needs no <code>if</code> for it (<a class="fref" href="#patterns-modules">Figure 2</a>). R’s server runs the defaults <code>--supported-transfer-mode lmcache_driven</code> and <code>--engine-type default</code>, so <code>engine_driven_transfer</code> and <code>blend</code> return <code>None</code> and 5 of the 7 modules are built. <span class="src">multiprocess/config.py:111, :519 · modules/engine_driven_transfer.py:109 · modules/blend/module.py:86</span></p>
       <figure class="scene" id="patterns-modules" data-pace="3800" aria-label="How the server discovers and builds its modules">
         <div class="stage">
         <svg class="dk" viewBox="0 0 900 350" role="img" aria-label="Module classes are discovered, sorted by dependency, built with create(), and deferred modules are built last">
@@ -314,29 +308,26 @@
         </ol>
         <figcaption>R’s server: seven modules found, five built.</figcaption>
       </figure>
-      <p>The cost: build order decides routing when two modules answer the same RPC (<a href="#patterns-uneven">Where the patterns are uneven</a>).</p>
+      <table>
+        <tr><th><code>DiscoverableModule</code> member</th><th>Meaning</th></tr>
+        <tr><td><code>module_name</code></td><td>The module’s name</td></tr>
+        <tr><td><code>module_dependencies</code></td><td>Modules built before this one</td></tr>
+        <tr><td><code>deferred</code></td><td>Built after all other modules</td></tr>
+        <tr><td><code>rpc_service</code></td><td>The gRPC service it serves (default <code>worker</code>)</td></tr>
+        <tr><td><code>create(build_ctx)</code></td><td>Returns the module, or <code>None</code> when it does not apply <span class="src">multiprocess/engine_module.py:257, :271</span></td></tr>
+      </table>
     </section>
 
-    <section class="sec" id="patterns-adapter"><h2>Adding a backend</h2>
-      <p>One controller thread drives every backend: the store controller writes c4 to <code>fs</code>, the prefetch controller loaded c2 and c3 from it (<a href="journey.html#journey-lookup">Lookup</a>). With a blocking <code>store()</code>, a slow S3 upload would hold up the <code>fs</code> write behind it.</p>
-      <p>So the contract never blocks: <span class="src">distributed/l2_adapters/base.py:103</span></p>
-      <ol class="flow">
-        <li><p><b>Submit.</b> <code>submit_store_task(keys, objects)</code> returns a task id at once; <code>fs</code> does the write on its own asyncio thread. <span class="src">distributed/l2_adapters/fs_l2_adapter.py:339, :309</span></p></li>
-        <li><p><b>Signal.</b> On completion the adapter signals an <b>event fd</b>, which becomes readable: an <code>eventfd</code> on Linux, a pipe elsewhere. <span class="src">platform/event_notifier.py:224</span></p></li>
-        <li><p><b>Collect.</b> The caller wakes and calls <code>pop_completed_store_tasks</code>.</p></li>
-      </ol>
-      <p>Waiting is a <code>poll()</code> over fds, so one thread waits on its wake-up fd and every adapter at once. <span class="src">distributed/storage_controllers/store_controller.py:484</span> Each adapter has separate store, lookup-and-lock and load fds, so a load is never read as a store: the store controller polls <code>fs</code>’s store fd for c4, the prefetch controller its lookup and load fds for c2 and c3. <span class="src">distributed/l2_adapters/base.py:155 · storage_controllers/store_controller.py:336 · storage_controllers/prefetch_controller.py:682, :685</span></p>
+    <section class="sec" id="patterns-adapter"><h2>Adding an L2 backend</h2>
+      <p>One controller thread drives every backend, so the adapter contract never blocks: a submit call returns a task id at once, the adapter signals an event fd (a file descriptor that becomes readable: an <code>eventfd</code> on Linux, a pipe elsewhere) when the task is done, and the caller collects the result, waiting on all adapters with one <code>poll()</code>. <span class="src">distributed/l2_adapters/base.py:103, :155 · platform/event_notifier.py:224 · storage_controllers/store_controller.py:484</span></p>
       <table>
-        <tr><th>Task</th><th>Submit</th><th>Collect</th></tr>
-        <tr><td>Store</td><td><code>submit_store_task</code></td><td><code>pop_completed_store_tasks</code></td></tr>
-        <tr><td>Lookup + lock</td><td><code>submit_lookup_and_lock_task</code></td><td><code>query_lookup_and_lock_result</code></td></tr>
+        <tr><th>Task</th><th>Submit</th><th>Collect</th><th>Polled in R by</th></tr>
+        <tr><td>Store</td><td><code>submit_store_task</code></td><td><code>pop_completed_store_tasks</code></td><td>Store controller, for c4 <span class="src">storage_controllers/store_controller.py:336</span></td></tr>
+        <tr><td>Lookup + lock</td><td><code>submit_lookup_and_lock_task</code></td><td><code>query_lookup_and_lock_result</code></td><td rowspan="2">Prefetch controller, for c2 and c3 <span class="src">storage_controllers/prefetch_controller.py:682, :685</span></td></tr>
         <tr><td>Load</td><td><code>submit_load_task</code></td><td><code>query_load_result</code></td></tr>
       </table>
-      <p>The cost lands on the adapter: its own task ids, completed-task tables, lock and three notifiers, and thread safety, since two controller threads call it (<a href="#patterns-threads">Who calls your code</a>). <span class="src">distributed/l2_adapters/fs_l2_adapter.py:296</span></p>
-
-      <h3>Wrappers</h3>
-      <p>A class that implements the contract around another adapter adds behaviour to any backend: a <b>decorator</b>. The storage manager wraps an adapter with a <code>serde_config</code> in <code>SerdeL2AdapterWrapper</code>, which encodes KV with fp8, AES-GCM or TurboQuant. <span class="src">distributed/storage_manager.py:1666 · serde/fp8.py:113 · serde/aesgcm.py:227 · serde/turboquant/turboquant.py:900</span></p>
-      <p>R’s <code>fs</code> has none. With fp8, c4 would take the path in <a class="fref" href="#patterns-wrap">Figure 3</a>, and the store controller would not change.</p>
+      <h3>Wrapping an adapter</h3>
+      <p>An adapter with a <code>serde_config</code> is wrapped in <code>SerdeL2AdapterWrapper</code>, a <b>decorator</b> with the same contract that encodes the KV on its own thread before calling the inner adapter; R’s <code>fs</code> has none, but with fp8 c4 would take the path in <a class="fref" href="#patterns-wrap">Figure 3</a>. <span class="src">distributed/storage_manager.py:1666</span></p>
       <figure class="scene" id="patterns-wrap" data-pace="3600" aria-label="A store task passing through the serde wrapper">
         <div class="stage">
         <svg class="dk" viewBox="0 0 900 320" role="img" aria-label="The store controller submits to SerdeL2AdapterWrapper, which serializes, calls the inner adapter, waits on the inner event fd and signals its own fd">
@@ -457,21 +448,16 @@
         </ol>
         <figcaption>c4’s store through a serde wrapper: same contract, extra work on the wrapper’s thread.</figcaption>
       </figure>
-      <p>The price: a thread, temporary L1 buffers and one more fd hop. Lookups use the inner fd directly.</p>
-      <p><code>FaultInjectL2Adapter</code> (type <code>fault_inject</code>, real adapter in <code>inner</code>) clears bits in load results to simulate L2 read errors. <span class="src">distributed/l2_adapters/fault_inject_l2_adapter.py:62</span></p>
-      <p>Conversely, one class serves many type names: <code>NativeConnectorL2Adapter</code> drives the C++ connectors behind <code>resp</code>, <code>aerospike</code>, <code>hf3fs</code>, <code>s3</code>, <code>mooncake_store</code>, <code>nixl_native</code>, <code>fs_native</code> and <code>native_plugin</code>. <span class="src">distributed/l2_adapters/native_connector_l2_adapter.py:114</span></p>
-      <div class="callout warn"><b>Not confirmed</b>This list comes from the files that mention <code>NativeConnectorL2Adapter</code>, not from each config.</div>
+      <table>
+        <tr><th>Class</th><th>What it adds</th><th>Source</th></tr>
+        <tr><td><code>SerdeL2AdapterWrapper</code></td><td>Encoding in L2: fp8, AES-GCM encryption or TurboQuant</td><td><span class="src">serde/fp8.py:113 · serde/aesgcm.py:227 · serde/turboquant/turboquant.py:900</span></td></tr>
+        <tr><td><code>FaultInjectL2Adapter</code></td><td>Type <code>fault_inject</code>, real adapter in <code>inner</code>: clears bits in load results to simulate L2 read errors</td><td><span class="src">distributed/l2_adapters/fault_inject_l2_adapter.py:62</span></td></tr>
+        <tr><td><code>NativeConnectorL2Adapter</code></td><td>Not a wrapper but one class behind seven type names: it drives the C++ connectors of <code>resp</code>, <code>aerospike</code>, <code>hf3fs</code>, <code>mooncake_store</code>, <code>nixl_native</code>, <code>fs_native</code> and <code>native_plugin</code></td><td><span class="src">distributed/l2_adapters/native_connector_l2_adapter.py:114 · resp_l2_adapter.py:183 · fs_native_l2_adapter.py:280</span></td></tr>
+      </table>
     </section>
 
-    <section class="sec" id="patterns-strategy"><h2>Changing a decision</h2>
-      <p>The store controller must decide which adapters get c4 and whether L1 keeps it. Hard-coded answers would force a fork to make L1 a write buffer.</p>
-      <p>Each such choice is a <b>strategy</b>, picked at startup. <code>StorePolicy.select_store_targets</code> runs when a store is submitted, <code>select_l1_deletions</code> when it succeeds. <span class="src">distributed/storage_controllers/store_policy.py:19 · store_controller.py:712, :911</span> For c4:</p>
-      <ul>
-        <li>Default: <code>select_store_targets([c4], [fs])</code> returns <code>{fs: [c4]}</code>, every key to every adapter. <span class="src">distributed/storage_controllers/store_policy.py:128, :149</span> <code>select_l1_deletions</code> returns nothing, so c4 stays until evicted (<a href="journey.html#journey-later">Later</a>).</li>
-        <li><code>--l2-store-policy skip_l1</code>: <code>BufferOnlyStorePolicy</code> picks the same targets but returns <code>[c4]</code> for deletion once <code>fs</code> has it. Its docstring pairs it with the <code>noop</code> eviction policy, since L1 is then only a write buffer. <span class="src">store_policy.py:169, :197</span></li>
-      </ul>
-      <p>Policies are found through a <b>registry</b>: <code>register_store_policy(name, cls)</code> at import, <code>create_store_policy</code> at storage-manager build; an unknown name fails at startup. A new policy is one class and one call, imported before the storage manager is built. <span class="src">store_policy.py:82, :105</span></p>
-      <p>Nine decisions share this shape (<a class="fref" href="#patterns-strategy-fig">Figure 4</a>). R uses the default write, store and prefetch policies and <code>--eviction-policy LRU</code>.</p>
+    <section class="sec" id="patterns-strategy"><h2>Changing a policy</h2>
+      <p>Each decision is a <b>strategy</b>: an interface whose implementation is picked by name at startup from a <b>registry</b>, so a new policy is one class and one registration call, and an unknown name fails at startup (<a class="fref" href="#patterns-strategy-fig">Figure 4</a>). R uses the default write, store and prefetch policies and <code>--eviction-policy LRU</code>. <span class="src">distributed/storage_controllers/store_policy.py:82, :105</span></p>
       <figure class="fig" id="patterns-strategy-fig">
         <div class="stage">
         <svg class="dk" viewBox="0 0 1080 380" role="img" aria-label="Nine strategy interfaces placed under the component that consults each one">
@@ -549,20 +535,20 @@
         <tr><td>Load cached KV or let the engine recompute</td><td><code>KVLoadPolicy</code> <span class="src">multiprocess/kv_load_policy.py:54</span></td><td><code>--kv-load-policy</code> <span class="src">multiprocess/config.py:617</span></td></tr>
         <tr><td>How KV is encoded in L2</td><td><code>Serializer</code> <span class="src">distributed/serde/base.py:48</span></td><td><code>serde_config</code> on an adapter</td></tr>
         <tr><td>How raw blocks reach the drive</td><td><code>RawBlockIO</code> <span class="src">distributed/l2_adapters/raw_block/io_engine.py:256</span></td><td><code>io_engine</code> on a <code>raw_block</code> adapter</td></tr>
-        <tr><td>Which transfer library carries KV between peers</td><td><code>TransferChannelContext</code> <span class="src">distributed/transfer_channel/abstract.py:149</span></td><td>P2P config</td></tr>
-        <tr><td>How KV crosses from worker to server without GPU transfer</td><td><code>TransferStrategy</code> <span class="src">multiprocess/modules/server_transfer.py:94</span></td><td>Transfer mode</td></tr>
+        <tr><td>Which transfer library carries KV between peers (P2P)</td><td><code>TransferChannelContext</code> <span class="src">distributed/transfer_channel/abstract.py:149</span></td><td>A registered channel type name, such as <code>nixl</code> or <code>mooncake</code> <span class="src">distributed/transfer_channel/__init__.py:55 · factory.py:63</span></td></tr>
+        <tr><td>How KV crosses from worker to server without GPU transfer</td><td><code>TransferStrategy</code> <span class="src">multiprocess/modules/server_transfer.py:94</span></td><td>Shared memory if a shared-memory pool is configured, otherwise inline <span class="src">multiprocess/modules/server_transfer.py:77-91</span></td></tr>
       </table>
-      <div class="callout warn"><b>Not confirmed</b>
-        <p>“P2P config” and “transfer mode” are summaries; the exact fields were not traced. No way to set <code>write_policy</code> was found other than building <code>StorageManagerConfig</code> directly.</p>
-      </div>
+      <h3>Store policy for c4</h3>
+      <p><code>select_store_targets</code> runs when a store is submitted and <code>select_l1_deletions</code> when it succeeds. <span class="src">distributed/storage_controllers/store_policy.py:19 · store_controller.py:712, :911</span></p>
+      <table>
+        <tr><th><code>--l2-store-policy</code></th><th><code>select_store_targets([c4], [fs])</code></th><th><code>select_l1_deletions</code></th></tr>
+        <tr><td>Default</td><td><code>{fs: [c4]}</code>: every key to every adapter <span class="src">store_policy.py:128, :149</span></td><td>Nothing: c4 stays in L1 until evicted</td></tr>
+        <tr><td><code>skip_l1</code> (<code>BufferOnlyStorePolicy</code>)</td><td>The same</td><td><code>[c4]</code> once <code>fs</code> has it, so L1 is only a write buffer; its docstring pairs it with the <code>noop</code> eviction policy <span class="src">store_policy.py:169, :197</span></td></tr>
+      </table>
     </section>
 
-    <section class="sec" id="patterns-twophase"><h2>The two-phase write</h2>
-      <p>c4’s copy into L1 runs on a CUDA stream and finishes later. Insert c4 first and a lookup in the gap loads garbage into another request, silently. Copy first and you need L1 memory nobody may hand out or evict meanwhile: a <b>staging object</b>.</p>
-      <p><code>reserve_write(keys, tag)</code> allocates a write-locked staging object per key, owned by the writer’s <b>tag</b> and invisible to readers. <code>finish_write(keys, tag)</code> admits it as the key’s <b>resident</b> object. <span class="src">distributed/l1_manager/base.py:158, :506, :630</span></p>
-      <p>The store handler queues the GPU-to-L1 copy and submits <code>finish_write</code> as a callback on the copy stream; if any chunk failed to copy, it submits <code>abort_write</code> instead: all or nothing. <span class="src">multiprocess/modules/lmcache_driven_transfer.py:1278, :1287</span></p>
-      <p>The tag decides who collides. Every store uses <code>storage_manager</code>, so a second <code>reserve_write</code> of a staged or resident key gets <code>KEY_NOT_WRITABLE</code> (harmless, Chapter 1). Prefetches use <code>prefetch:&lt;request id&gt;</code>, so requests loading the same key do not contend. <span class="src">distributed/storage_manager.py:97 · l1_manager/base.py:539 · storage_controllers/prefetch_controller.py:94</span></p>
-      <p><b>For c2</b>: if R and R′ both load it from <code>fs</code>, each stages it under its own tag. The first to admit wins; the other’s copy is freed, and it still gets <code>SUCCESS</code> (<a class="fref" href="#patterns-2pw">Figure 5</a>, with writers A and B). Prefetch calls <code>finish_write_and_reserve_read</code>, which admits and read-locks in one step; if the key is already resident it read-locks that copy, so R and R′ read one object. <span class="src">l1_manager/base.py:658, :704</span></p>
+    <section class="sec" id="patterns-twophase"><h2>Two-phase write in L1</h2>
+      <p>c4’s copy into L1 finishes later on a CUDA stream, so <code>reserve_write(keys, tag)</code> first allocates a write-locked staging object that readers cannot see, and <code>finish_write</code> admits it as the key’s resident object once the copy is done, or <code>abort_write</code> drops it if any chunk failed to copy (<a class="fref" href="#patterns-2pw">Figure 5</a>). <span class="src">distributed/l1_manager/base.py:158, :506, :630 · multiprocess/modules/lmcache_driven_transfer.py:1278, :1287</span></p>
       <figure class="scene" id="patterns-2pw" data-pace="3800" aria-label="Two-phase write in an L1 manager">
         <div class="stage">
         <svg class="dk" viewBox="0 0 900 330" role="img" aria-label="Two writers stage the same key under different tags; one is admitted as the resident object, the other is discarded; a reader only sees the resident object">
@@ -675,67 +661,67 @@
         </ol>
         <figcaption>Staging is per tag and invisible to readers; admission makes one copy resident.</figcaption>
       </figure>
-      <p>The state machine lives in <code>BaseL1Manager</code>. A medium subclass such as <code>DramL1Manager</code> supplies its memory pool, <code>backend_type</code> and <code>get_memory_tags</code>, close to a <b>template method</b>; <code>DevDaxL1Manager</code>, <code>GdsL1Manager</code> and <code>ShadowL1Manager</code> do the same. <span class="src">distributed/l1_manager/base.py:149 · l1_manager/dram.py:16 · l1_manager/shadow.py:44</span> <a href="l1.html">Chapter 10</a> has the full state machine.</p>
+      <table>
+        <tr><th>Writer</th><th>Tag</th><th>When the key is already staged or resident</th></tr>
+        <tr><td>Store</td><td><code>storage_manager</code></td><td>A second <code>reserve_write</code> gets <code>KEY_NOT_WRITABLE</code>, which is harmless (<a href="journey.html">Chapter 1</a>) <span class="src">distributed/storage_manager.py:97 · l1_manager/base.py:539</span></td></tr>
+        <tr><td>Prefetch</td><td><code>prefetch:&lt;request id&gt;</code></td><td>If R and R′ both load c2, each stages its own copy; <code>finish_write_and_reserve_read</code> admits and read-locks in one step, the first admit wins and the other copy is freed, so both read one object <span class="src">storage_controllers/prefetch_controller.py:94 · l1_manager/base.py:658, :704</span></td></tr>
+      </table>
+      <h3>Subclasses supply the memory</h3>
+      <p><code>BaseL1Manager</code> holds the state machine and each medium subclass (<code>DramL1Manager</code>, <code>DevDaxL1Manager</code>, <code>GdsL1Manager</code>, <code>ShadowL1Manager</code>) supplies its memory pool, <code>backend_type</code> and <code>get_memory_tags</code>, close to a <b>template method</b>; <a href="l1.html">Chapter 10</a> has the full state machine. <span class="src">distributed/l1_manager/base.py:149 · l1_manager/dram.py:16 · l1_manager/shadow.py:44</span></p>
     </section>
 
-    <section class="sec" id="patterns-threads"><h2>Who calls your code</h2>
-      <p>The store controller, the LRU policy and metrics must hear that c4 is admitted. A direct call would tie L1 to L2 code and run disk work inside L1’s lock.</p>
-      <p>L1 keeps an <b>observer</b> list: it calls <code>on_l1_keys_write_finished</code> on each <code>L1ManagerListener</code> and publishes <code>L1_WRITE_FINISHED</code> on the <code>EventBus</code>. For c4 that is <code>StoreListener</code> (store controller) and <code>L1EvictionPolicy</code> (LRU). <span class="src">distributed/l1_manager/base.py:690 · internal_api.py:68 · storage_controllers/store_controller.py:277 · eviction_controller.py:107 · eviction.py:175</span></p>
-      <p>Callbacks run inside L1’s lock and must not call back into L1, so <code>StoreListener</code> only queues the keys and signals an event fd; the controller’s thread does the work (step 4 of <a class="fref" href="#patterns-hero">Figure 1</a>). <span class="src">storage_controllers/store_controller.py:72, :127</span> It skips prefetched keys, so c2 and c3 are not written back to <code>fs</code>. <span class="src">store_controller.py:160</span></p>
-      <p>What a new class may assume about its threads:</p>
+    <section class="sec" id="patterns-threads"><h2>Listeners and threads</h2>
+      <p>When c4 is admitted, L1 calls each <code>L1ManagerListener</code>, an <b>observer</b> (here <code>StoreListener</code> and the LRU <code>L1EvictionPolicy</code>), and publishes <code>L1_WRITE_FINISHED</code> on the <code>EventBus</code>; <code>StoreListener</code> only queues the key and signals an event fd, and skips prefetched keys, so c2 and c3 are not written back to <code>fs</code>. <span class="src">distributed/l1_manager/base.py:690 · internal_api.py:68 · storage_controllers/store_controller.py:72, :127, :160 · eviction.py:175</span> The table lists what a new class may assume about its threads.</p>
       <table>
-        <tr><th>Rule</th><th>What it buys</th><th>Where</th></tr>
+        <tr><th>Rule</th><th>What it means for your code</th><th>Where</th></tr>
         <tr><td>A handler marked <code>requires_client_affinity=True</code> runs on the worker thread bound to its client</td><td>One client’s store and retrieve calls never race</td><td><span class="src">multiprocess/affinity_pool.py:73 · request_handler.py:53</span></td></tr>
         <tr><td><code>SERIALIZED</code> handlers run one at a time; other <code>BLOCKING</code> handlers on bounded worker threads</td><td>Control calls need no locks of their own</td><td><span class="src">multiprocess/transport/grpc_impl/server.py:112</span></td></tr>
+        <tr><td>Each L1 has its own store controller; one prefetch controller serves all L1s</td><td>At least two threads call each L2 adapter (<code>fs</code> in R), so it must be thread-safe</td><td><span class="src">distributed/storage_manager.py:238, :256 · l2_adapters/base.py:121</span></td></tr>
         <tr><td>An adapter signals completion on an event fd</td><td>One thread waits on every adapter with <code>select.poll()</code></td><td><span class="src">distributed/storage_controllers/store_controller.py:484 · prefetch_controller.py:1039</span></td></tr>
         <tr><td>Adapters are added and removed by queued ops, <code>AddAdapterOp</code> and <code>RemoveAdapterOp</code></td><td>Only the loop thread changes its adapter set</td><td><span class="src">distributed/storage_controllers/adapter_lifecycle.py:22, :36</span></td></tr>
-        <tr><td>Listener callbacks run inside the L1 manager’s lock</td><td>Callbacks must not block</td><td><span class="src">distributed/storage_controllers/store_controller.py:72</span></td></tr>
-        <tr><td>Publishing an event only appends to a deque</td><td>Subscribers run on a background thread, off the request path. A full queue (10,000 by default) drops events</td><td><span class="src">mp_observability/event_bus.py:101, :215, :61</span></td></tr>
+        <tr><td>Listener callbacks run inside the L1 manager’s lock</td><td>Callbacks must not block or call back into L1</td><td><span class="src">distributed/storage_controllers/store_controller.py:72</span></td></tr>
+        <tr><td>Publishing an event only appends to a deque</td><td>Subscribers run on a background thread, off the request path; a full queue (10,000 by default) drops events</td><td><span class="src">mp_observability/event_bus.py:101, :215, :61</span></td></tr>
       </table>
-      <p><b>In R’s setup</b> the store controller (c4) and the prefetch controller (c2, c3) both call <code>fs</code>:</p>
-      <div class="big">
-        <div><b>1 per L1</b>store controller</div>
-        <div><b>1</b>prefetch controller for all L1s</div>
-        <div><b>≥ 2</b>threads call each L2 adapter, so it must be thread-safe</div>
-      </div>
-      <p><span class="src">distributed/storage_manager.py:238, :256 · distributed/l2_adapters/base.py:121</span></p>
-      <p>More: gRPC in <a href="ipc.html">Chapter 4</a>; the poll loops in <a href="l2-storage.html">Chapter 11</a> and <a href="prefetch.html">Chapter 3</a>.</p>
     </section>
 
-    <section class="sec" id="patterns-uneven"><h2>Where the patterns are uneven</h2>
-      <p>Each of these matters the moment you add a class.</p>
-      <ul>
-        <li><b>Registration has no single form.</b> L2 adapters: two registries (configs, factories) with lazy imports. Write, store and prefetch policies: one registry each, filled at import. Serde: its own. Eviction policies: an <code>if/elif</code> chain, so a new one edits the factory. <code>KVLoadPolicy</code>: a dict of one built-in plus import paths. <span class="src">distributed/l2_adapters/config.py:64 · l2_adapters/factory.py:50 · storage_controllers/store_policy.py:79 · serde/factory.py:29 · eviction_policy/factory.py:25 · multiprocess/kv_load_policy.py:106</span></li>
-        <li><b>Not every strategy has a flag.</b> <code>write_policy</code> is a config field with no command-line flag. <span class="src">distributed/config.py:868</span></li>
-        <li><b>One interface is not really abstract.</b> <code>EvictionPolicy</code> uses <code>@abstractmethod</code> without <code>ABC</code>, so it can be instantiated, and a subclass that forgets a method silently inherits a no-op. <span class="src">distributed/eviction.py:21, :82</span></li>
-        <li><b>A base class is skipped.</b> <code>L2EvictionController</code> starts its own thread instead of inheriting <code>EvictionController</code>, and guards adapter changes with a lock, not queued ops. <span class="src">distributed/storage_controllers/eviction_controller.py:218, :36</span></li>
-        <li><b>A later module overrides an earlier handler.</b> When two modules define the same RPC, the later-built wins. <code>BlendModule</code> wraps STORE this way, declaring <code>LMCacheDrivenTransferModule</code> as a dependency to be built after it. <span class="src">multiprocess/transport/grpc_impl/server_handlers.py:59 · modules/blend/module.py:83</span></li>
-        <li><b>A declared option does nothing.</b> <code>HandlerType.NON_BLOCKING</code> is in the enum, but all three gRPC servers (sync, aio, native) reject it. <span class="src">multiprocess/request_handler.py:25 · grpc_impl/server.py:132 · aio_server.py:161 · native_server.py:77</span></li>
-      </ul>
+    <section class="sec" id="patterns-uneven"><h2>Inconsistencies in the code</h2>
+      <p>The patterns are not applied evenly, and each gap below matters when you add a class.</p>
+      <table>
+        <tr><th>Gap</th><th>Detail</th><th>Source</th></tr>
+        <tr><td>Registration has no single form</td><td>L2 adapters: two registries (configs, factories) with lazy imports. Write, store and prefetch policies: one registry each, filled at import. Serde: its own. Eviction policies: an <code>if/elif</code> chain, so a new one edits the factory. <code>KVLoadPolicy</code>: a dict of one built-in plus import paths.</td><td><span class="src">distributed/l2_adapters/config.py:64 · l2_adapters/factory.py:50 · storage_controllers/store_policy.py:79 · serde/factory.py:29 · eviction_policy/factory.py:25 · multiprocess/kv_load_policy.py:106</span></td></tr>
+        <tr><td>Not every policy has a flag</td><td><code>write_policy</code> is a config field with no command-line flag</td><td><span class="src">distributed/config.py:868</span></td></tr>
+        <tr><td>One interface is not really abstract</td><td><code>EvictionPolicy</code> uses <code>@abstractmethod</code> without <code>ABC</code>, so it can be instantiated, and a subclass that forgets a method silently inherits a no-op</td><td><span class="src">distributed/eviction.py:21, :82</span></td></tr>
+        <tr><td>A base class is skipped</td><td><code>L2EvictionController</code> starts its own thread instead of inheriting <code>EvictionController</code>, and guards adapter changes with a lock, not queued ops</td><td><span class="src">distributed/storage_controllers/eviction_controller.py:218, :36</span></td></tr>
+        <tr><td>Build order decides routing</td><td>When two modules define the same RPC, the later-built wins; <code>BlendModule</code> wraps STORE this way, declaring <code>LMCacheDrivenTransferModule</code> as a dependency so it is built after it</td><td><span class="src">multiprocess/transport/grpc_impl/server_handlers.py:59 · modules/blend/module.py:83</span></td></tr>
+        <tr><td>A declared option does nothing</td><td><code>HandlerType.NON_BLOCKING</code> is in the enum, but all three gRPC servers (sync, aio, native) reject it</td><td><span class="src">multiprocess/request_handler.py:25 · grpc_impl/server.py:132 · aio_server.py:161 · native_server.py:77</span></td></tr>
+      </table>
     </section>
 
-    <section class="sec" id="patterns-map"><h2>Pattern by change</h2>
-      <p>Indexed by what you want to change, as the Gang of Four index theirs (<i>Design Patterns</i>, Table 1.2).</p>
-      <div class="cards">
-        <div class="card"><span class="tag">Plugin + factory method</span><h3>Add a server feature, or switch one off</h3><p>Subclass <code>DiscoverableModule</code>; <code>create()</code> returns <code>None</code> when off. Out-of-tree modules load with <code>--server-module</code>.</p><p><span class="src">multiprocess/engine_module.py:257, :271 · multiprocess/config.py:673</span></p></div>
-        <div class="card"><span class="tag">Adapter</span><h3>Add an L2 backend</h3><p>Implement <code>L2AdapterInterface</code>. 22 type names are registered, such as <code>fs</code>, <code>s3</code>, <code>raw_block</code>, <code>valkey</code>, <code>p2p</code>, <code>bigtable</code>, <code>sagemaker-hyperpod</code>.</p><p><span class="src">distributed/l2_adapters/base.py:85</span></p></div>
-        <div class="card"><span class="tag">Decorator</span><h3>Add behaviour to any backend</h3><p><code>SerdeL2AdapterWrapper</code>, <code>FaultInjectL2Adapter</code>.</p><p><span class="src">distributed/l2_adapters/serde_wrapper.py:108 · fault_inject_l2_adapter.py:192</span></p></div>
-        <div class="card"><span class="tag">Strategy</span><h3>Change a decision</h3><p>Nine interfaces; see <a href="#patterns-strategy" data-jump="patterns-strategy">Changing a decision</a>.</p></div>
-        <div class="card"><span class="tag">Observer</span><h3>React to a cache event</h3><p><code>L1ManagerListener</code> and <code>L2AdapterListener</code> drive store and eviction; <code>EventBus</code> feeds metrics, logs and traces.</p><p><span class="src">distributed/internal_api.py:68, :150 · mp_observability/event_bus.py:101</span></p></div>
-        <div class="card"><span class="tag">Template Method</span><h3>Add an L1 memory medium</h3><p><code>BaseL1Manager</code> owns keys, locks and staging; <code>DramL1Manager</code>, <code>DevDaxL1Manager</code>, <code>GdsL1Manager</code> and <code>ShadowL1Manager</code> supply memory.</p><p><span class="src">distributed/l1_manager/base.py:149 · shadow.py:44</span></p></div>
-        <div class="card"><span class="tag">Facade</span><h3>Call storage without knowing its tiers</h3><p><code>StorageManager</code> hides the L1 managers and the eviction, store and prefetch controllers.</p><p><span class="src">distributed/storage_manager.py:127</span></p></div>
-        <div class="card"><span class="tag">Two-phase write</span><h3>Keep a half-written object invisible</h3><p><code>reserve_write</code> stages under a write lock; <code>finish_write</code> makes it ready. <a href="#patterns-twophase" data-jump="patterns-twophase">Step through it</a>.</p><p><span class="src">distributed/l1_manager/base.py:506, :630</span></p></div>
-        <div class="card"><span class="tag">Memento</span><h3>Restore coordinator state after a restart</h3><p><code>DurableComponent.capture()</code> and <code>restore()</code>.</p><p><span class="src">mp_coordinator/persistence/durable_component.py:48, :64</span></p></div>
-      </div>
+    <section class="sec" id="patterns-map"><h2>Patterns by change</h2>
+      <p>Each pattern on this page, indexed by what you want to change, as the Gang of Four index theirs (<i>Design Patterns</i>, Table 1.2).</p>
+      <table>
+        <tr><th>To change</th><th>Pattern</th><th>In LMCache</th></tr>
+        <tr><td>Add a server feature, or switch one off</td><td>Plugin + factory method</td><td><code>DiscoverableModule</code> (<a href="#patterns-plugin">Adding a server feature</a>)</td></tr>
+        <tr><td>Add an L2 backend</td><td>Adapter</td><td><code>L2AdapterInterface</code>, behind 22 registered type names such as <code>fs</code>, <code>s3</code>, <code>raw_block</code>, <code>valkey</code>, <code>p2p</code> (<a href="#patterns-adapter">Adding an L2 backend</a>) <span class="src">distributed/l2_adapters/base.py:85</span></td></tr>
+        <tr><td>Add behaviour to any backend</td><td>Decorator</td><td><code>SerdeL2AdapterWrapper</code>, <code>FaultInjectL2Adapter</code> (<a href="#patterns-adapter">Wrapping an adapter</a>)</td></tr>
+        <tr><td>Change a decision</td><td>Strategy + registry</td><td>Nine policy interfaces (<a href="#patterns-strategy" data-jump="patterns-strategy">Changing a policy</a>)</td></tr>
+        <tr><td>React to a cache event</td><td>Observer</td><td><code>L1ManagerListener</code> and <code>L2AdapterListener</code> drive store and eviction; <code>EventBus</code> feeds metrics, logs and traces (<a href="#patterns-threads">Listeners and threads</a>) <span class="src">distributed/internal_api.py:68, :150 · mp_observability/event_bus.py:101</span></td></tr>
+        <tr><td>Add an L1 memory medium</td><td>Template method</td><td>Subclass <code>BaseL1Manager</code> (<a href="#patterns-twophase">Two-phase write in L1</a>)</td></tr>
+        <tr><td>Keep a half-written object invisible</td><td>Two-phase write</td><td><code>reserve_write</code>, then <code>finish_write</code> (<a href="#patterns-twophase" data-jump="patterns-twophase">Two-phase write in L1</a>)</td></tr>
+        <tr><td>Call storage without knowing its tiers</td><td>Facade</td><td><code>StorageManager</code> (<a href="#patterns-parts">Parts of the server</a>)</td></tr>
+        <tr><td>Restore coordinator state after a restart</td><td>Memento</td><td><code>DurableComponent.capture()</code> and <code>restore()</code> <span class="src">mp_coordinator/persistence/durable_component.py:48, :64</span></td></tr>
+      </table>
     </section>
 
-    <section class="sec" id="patterns-start"><h2>Where to start</h2>
-      <ol class="flow">
-        <li><div><b>Read the mock adapter.</b> <code>distributed/l2_adapters/mock_l2_adapter.py</code> is the <a href="#patterns-adapter">backend contract</a> with no external service: config at line 63, adapter at 109, registrations at 519 and 530.</div></li>
-        <li><div><b>Write a store policy.</b> Subclass <code>StorePolicy</code>, call <code>register_store_policy</code>, select it with <code>--l2-store-policy</code>: a strategy and a registry in one. <span class="src">distributed/storage_controllers/store_policy.py:82</span></div></li>
-        <li><div><b>Trace one store.</b> Follow c4 from <code>StorageManager.reserve_write</code> and <code>finish_write</code> through <code>StoreListener</code>, the store controller loop and the serde wrapper into a backend (<a class="fref" href="#patterns-hero">Figure 1</a>). <span class="src">distributed/storage_manager.py:285, :349</span></div></li>
-        <li><div><b>Add a server feature out of tree.</b> Pass your <code>DiscoverableModule</code> subclass on the command line, as below; mark raw-bytes handlers with <code>server_module_handler</code>. <span class="src">multiprocess/ext_server_module.py:107 · multiprocess/config.py:673</span></div></li>
-      </ol>
+    <section class="sec" id="patterns-start"><h2>Where to start reading</h2>
+      <p>Four steps, from reading one class to adding a module out of tree.</p>
+      <table>
+        <tr><th>Step</th><th>What to do</th><th>Source</th></tr>
+        <tr><td>Read the mock adapter</td><td>The <a href="#patterns-adapter">backend contract</a> with no external service: config at line 63, adapter at 109, registrations at 519 and 530</td><td><span class="src">distributed/l2_adapters/mock_l2_adapter.py</span></td></tr>
+        <tr><td>Write a store policy</td><td>Subclass <code>StorePolicy</code>, call <code>register_store_policy</code>, select it with <code>--l2-store-policy</code></td><td><span class="src">distributed/storage_controllers/store_policy.py:82</span></td></tr>
+        <tr><td>Trace one store</td><td>Follow c4 from <code>reserve_write</code> and <code>finish_write</code> through <code>StoreListener</code>, the store controller loop and the serde wrapper into a backend (<a class="fref" href="#patterns-hero">Figure 1</a>)</td><td><span class="src">distributed/storage_manager.py:285, :349</span></td></tr>
+        <tr><td>Add a server feature out of tree</td><td>Pass your <code>DiscoverableModule</code> subclass with <code>--server-module</code>, as below; mark raw-bytes handlers with <code>server_module_handler</code></td><td><span class="src">multiprocess/ext_server_module.py:107 · multiprocess/config.py:673</span></td></tr>
+      </table>
       <pre><code>--server-module '{"module_path": "...", "config": {...}}'</code></pre>
     </section>
 

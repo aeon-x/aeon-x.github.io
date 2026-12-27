@@ -31,13 +31,8 @@
 
   <div class="band"><div class="wrap">
 
-    <section class="sec" id="journey-scenario"><h2>One prompt, KV in three places</h2>
-      <p>A prompt's KV can be in SGLang's GPU radix tree (<a href="sglang-radix.html">Chapter 7</a>), LMCache's host memory (L1) or LMCache's storage (L2), which may be a disk.</p>
-      <p>Each TP rank has one scheduler thread that also builds batches and launches the forward pass (<a href="sglang-radix.html#radix-procs">Chapter 7</a>), so it must never block on a read. SGLang drives LMCache through the hooks it has for HiCache, its own host and storage cache: lookups run in the background, the GPU waits for loads, and stores ride on tree inserts.</p>
-      <div class="callout"><b>Example scenario</b>
-        <p>A 1,100-token prompt, full-attention model, 16-token pages, 256-token LMCache chunks. Q shared R's first 384 tokens; they are still in the GPU tree. c0 and c1 are in L1; c2 was evicted from L1 but is in L2, an <code>fs</code> adapter; c3 and the tail are new. R asks for 50 output tokens.</p>
-      </div>
-      <p>A <b>page</b> (16 tokens) is SGLang's unit; its tree holds whole pages only. A <b>chunk</b> (256 tokens, 16 pages) is LMCache's. 1,100 = 4 × 256 + 76: four full chunks, c0 (0 to 255) to c3 (768 to 1,023), and a 76-token tail. The GPU hit is 384 ÷ 16 = 24 pages: all of c0 and half of c1 (<a class="fref" href="#journey-start">Figure 1</a>).</p>
+    <section class="sec" id="journey-scenario"><h2>Where R's KV starts</h2>
+      <p>Request R is a 1,100-token prompt whose KV can already be in three places: SGLang's GPU radix tree (<a href="sglang-radix.html">Chapter 7</a>), LMCache's host memory (L1) or LMCache's storage (L2), here an <code>fs</code> (file system) adapter (<a class="fref" href="#journey-start">Figure 1</a>).</p>
       <figure class="fig" id="journey-start"><div class="stage">
         <svg class="dk" viewBox="0 0 900 190" role="img" aria-label="Four rows, one per place, over the 1,100 tokens of R. The SGLang GPU tree holds 0 to 384, LMCache L1 holds 0 to 512, L2 holds 512 to 768, and 768 to 1,100 is nowhere yet.">
           <g class="mono" text-anchor="middle"><text x="150" y="30">0</text><text x="318" y="30">256</text><text x="401" y="30">384</text><text x="485" y="30">512</text><text x="653" y="30">768</text><text x="820" y="30">1,024</text><text x="872" y="30">1,100</text></g>
@@ -63,13 +58,16 @@
         <figcaption>Where R's tokens start. L1 and L2 hold whole chunks only.</figcaption>
       </figure>
       <table>
-        <tr><th>Setting</th><th>In this scenario</th><th>Why it matters</th></tr>
-        <tr><td>SGLang</td><td><code>--enable-lmcache --lmcache-config-file mp.yaml --page-size 16</code>, TP=1</td><td>One scheduler process: every cross-rank agreement is a no-op. <span class="src">mem_cache/registry.py:104</span></td></tr>
-        <tr><td>Chunked prefill</td><td>8,192 tokens, the default on an 80 GB GPU</td><td>R's 332 new tokens fit in one prefill. <span class="src">arg_groups/memory_hook.py:130</span></td></tr>
-        <tr><td>LMCache server</td><td>One server, one DRAM L1, one <code>fs</code> L2 adapter, 256-token chunks</td><td>Same as with vLLM.</td></tr>
-        <tr><td>Config file</td><td><code>mp_host: 127.0.0.1</code>, <code>mp_port: 5556</code></td><td>Where SGLang dials the standalone <code>lmcache server</code>. <span class="src">mem_cache/storage/lmcache/example_config_mp.yaml:1</span></td></tr>
+        <tr><th>Setting</th><th>In this example</th></tr>
+        <tr><td>Pages and chunks</td><td>16-token pages (SGLang's unit) and 256-token chunks (LMCache's): 1,100 = 4 × 256 + 76, so c0 (0 to 255) to c3 (768 to 1,023) plus a 76-token tail</td></tr>
+        <tr><td>GPU tree</td><td>Q's first 384 tokens, 384 ÷ 16 = 24 pages: all of c0 and half of c1</td></tr>
+        <tr><td>LMCache</td><td>c0 and c1 in L1; c2 evicted from L1 but in L2; c3 and the tail new</td></tr>
+        <tr><td>SGLang</td><td><code>--enable-lmcache --lmcache-config-file mp.yaml --page-size 16</code>; <code>mp.yaml</code> names the <code>lmcache server</code>’s <code>mp_host</code> and <code>mp_port</code> <span class="src">mem_cache/registry.py:104 · mem_cache/storage/lmcache/example_config_mp.yaml:1</span></td></tr>
+        <tr><td>TP</td><td>1 (tensor parallelism over one GPU), so every cross-rank agreement is a no-op</td></tr>
+        <tr><td>Chunked prefill</td><td>8,192 tokens (default on an 80 GB GPU): R's 332 new tokens fit in one prefill <span class="src">arg_groups/memory_hook.py:130</span></td></tr>
+        <tr><td>Model and output</td><td>Full attention; R asks for 50 output tokens</td></tr>
       </table>
-      <p><a class="fref" href="#journey-hero">Figure 2</a> is the whole journey, one section per step.</p>
+      <p>Each TP rank's scheduler thread also launches the forward pass, so it must never block (<a href="sglang-radix.html#radix-procs">Chapter 7</a>): LMCache answers the hooks SGLang has for HiCache, its own host and storage cache, with lookups in the background, loads the GPU waits for, and stores on tree inserts (<a class="fref" href="#journey-hero">Figure 2</a>).</p>
       <figure class="scene narrow" id="journey-hero" aria-label="Where the 1,100 tokens of R come from, step by step" data-pace="3800">
         <div class="stage">
           <svg viewBox="0 0 460 280" role="img" aria-label="The prompt of R as a bar of 1,100 tokens. 384 come from the SGLang GPU tree, 384 are loaded from LMCache, 332 are computed, and chunk c3 is stored.">
@@ -106,38 +104,32 @@
       </figure>
     </section>
 
-    <section class="sec" id="journey-arrive"><h2>Arrival: GPU match and LOOKUP</h2>
-      <p>Before R joins the waiting queue, <code>init_next_round_input</code> matches it against the tree (<a href="sglang-radix.html#radix-match">Chapter 7</a>): capped at 1,099, cut to 1,088 (68 pages), and Q's node splits at 384. <span class="src">managers/scheduler.py:4588, :4441, :4447 · managers/req.py:1235 · mem_cache/radix_cache.py:767</span></p>
-      <p>An L2 read can outlast many scheduler steps, so the lookup starts now, while R waits. The scheduler calls <code>prefetch_from_storage</code>, HiCache's hook for starting a storage read; the LMCache subclass answers with <code>submit_lookup</code>, passing the 1,088 tokens and <code>local_hit_tokens=384</code>. <span class="src">managers/scheduler.py:4487 · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:181, :219</span></p>
-      <p>The connector floors the end to whole chunks, 4 × 256 = 1,024, because only whole chunks are stored (<a href="#journey-save">Save</a>). It sends one LOOKUP for 0 to 1,024, with the GPU hit as the hint <code>lmcache.hint.engine_computed_tokens</code> for the server's load policy. Only the lead rank (TP 0, PP 0) sends it; all ranks agree whether it was sent. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:842, :862, :881</span></p>
-      <p>R is queued with a <b>flow</b>, an <code>LMCacheExternalFlow</code> holding its key and pending lookup. <span class="src">managers/scheduler.py:4590 · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:227</span></p>
-      <p>No LOOKUP is sent (hit 0) if no whole chunk is left after the cut, if a single rank's GPU hit reaches the last whole chunk, or if the heartbeat marks the server unhealthy. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:849, :859</span></p>
-      <div class="callout new"><b>Coming from vLLM: the lookup starts at token 0</b>
-        <p>vLLM asks only about tokens past its APC hit (<a href="scheduler.html#scheduler-lookup">Chapter 2</a>). SGLang asks from token 0, so the server also locks c0, released when the answer arrives (<a href="#journey-wait">Waiting</a>). Why: <a href="sglang-integration.html#integration-lookup">Chapter 8</a>.</p>
-      </div>
+    <section class="sec" id="journey-arrive"><h2>Arrival: tree match and LOOKUP</h2>
+      <p>Before R joins the waiting queue, the scheduler matches it against the tree and starts the LMCache lookup, because an L2 read can outlast many scheduler steps.</p>
+      <table>
+        <tr><th>Step</th><th>For R</th></tr>
+        <tr><td>Match (<a href="sglang-radix.html#radix-match">Chapter 7</a>)</td><td><code>init_next_round_input</code> caps the prompt at 1,099 and cuts it to 1,088 (68 pages); Q's node splits at 384 <span class="src">managers/scheduler.py:4588, :4441, :4447 · managers/req.py:1235 · mem_cache/radix_cache.py:767</span></td></tr>
+        <tr><td>Start the lookup</td><td><code>prefetch_from_storage</code>, HiCache's storage-read hook, calls the LMCache subclass's <code>submit_lookup</code> with 1,088 tokens and <code>local_hit_tokens=384</code> <span class="src">managers/scheduler.py:4487 · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:181, :219</span></td></tr>
+        <tr><td>Send LOOKUP</td><td>Floored to whole chunks: 0 to 1,024, with the GPU hit as the hint <code>lmcache.hint.engine_computed_tokens</code>. Only the lead rank (TP 0, PP 0; PP is pipeline parallelism) sends it; all ranks agree whether it was sent. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:842, :862, :881</span></td></tr>
+        <tr><td>Queue</td><td>R waits with a <b>flow</b>, an <code>LMCacheExternalFlow</code> holding its key and pending lookup <span class="src">managers/scheduler.py:4590 · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:227</span></td></tr>
+        <tr><td>No LOOKUP (hit 0)</td><td>No whole chunk left after the cut, a single rank's GPU hit reaching the last whole chunk, or a server the heartbeat marks unhealthy <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:849, :859</span></td></tr>
+      </table>
+      <h3>Unlike vLLM, the lookup starts at token 0</h3>
+      <p>vLLM asks only about tokens past its automatic prefix caching (APC) hit (<a href="scheduler.html#scheduler-lookup">Chapter 2</a>); SGLang asks from token 0, so the server also locks c0 until the answer arrives (<a href="#journey-wait">Waiting for the lookup</a>; why: <a href="sglang-integration.html#integration-lookup">Chapter 8</a>).</p>
     </section>
 
-    <section class="sec" id="journey-lookup"><h2>Lookup: the server locks c0 to c2</h2>
-      <p>The server answers as it does for vLLM (<a href="prefetch.html#prefetch-path">Chapter 3</a>):</p>
-      <ol class="flow">
-        <li><p>Tokens 0 to 1,024 become four chunk keys, checked in order.</p></li>
-        <li><p>c0 and c1 are in L1: hits, locked at once.</p></li>
-        <li><p>c2 is in <code>fs</code>: a prefetch reads it into L1, then locks it.</p></li>
-        <li><p>c3 misses, so the prefix stops: 3 × 256 = 768 tokens.</p></li>
-      </ol>
-      <p>The answer is a prefix length: a chunk is useless without every chunk before it. The locks keep c0 to c2 from eviction until SGLang copies or releases them (<a href="prefetch.html#prefetch-lock">Chapter 3</a>); a successful retrieve releases them when the copy completes. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:1432</span></p>
-      <p>If L1 is too full to stage c2, or the <code>fs</code> read fails, the answer is 512.</p>
+    <section class="sec" id="journey-lookup"><h2>Lookup on the server</h2>
+      <p>The server answers as it does for vLLM (<a href="prefetch.html#prefetch-path">Chapter 5</a>): the longest prefix of whole chunks it holds, since a chunk is useless without every chunk before it, with each hit locked against eviction until SGLang's retrieve completes or SGLang releases it (<a href="prefetch.html#prefetch-lock">Chapter 5</a>). <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:1432</span></p>
+      <table>
+        <tr><th>Chunk</th><th>Where</th><th>Result</th></tr>
+        <tr><td>c0, c1</td><td>L1</td><td>Hits, locked at once</td></tr>
+        <tr><td>c2</td><td>L2 (<code>fs</code>)</td><td>A prefetch reads it into L1, then locks it; if L1 is too full or the read fails, the answer is 512</td></tr>
+        <tr><td>c3</td><td>Nowhere</td><td>Miss, so the prefix stops: 3 × 256 = 768 tokens</td></tr>
+      </table>
     </section>
 
-    <section class="sec" id="journey-wait"><h2>Waiting: skipped, not blocked</h2>
-      <p>R cannot be admitted until the hit size is known. Each pass, the prefill builder calls <code>check_prefetch_progress</code>; while the lookup runs it returns False, and R stays in place in the queue. <span class="src">managers/scheduler.py:5598 · :5605</span></p>
-      <p>Each call, the lead rank sends a short <code>QUERY_PREFETCH_STATUS</code> once the LOOKUP reply is in; an empty answer means ask again next pass, so no server worker is held. The result is shared with every rank. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:889, :913, :926</span></p>
-      <p>When 768 arrives, three things happen before it returns True (<a class="fref" href="#journey-poll">Figure 3</a>). <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:240</span></p>
-      <ol class="flow">
-        <li><p><b>Match again.</b> The tree may have changed since arrival, so the GPU hit is re-measured, MIN across ranks: still 384. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:244</span></p></li>
-        <li><p><b>Release what the GPU has.</b> Locks are freed on chunks the GPU covers whole: ⌊384 ÷ 256⌋ = 1, so c0. c1 is half on the GPU, and a retrieve copies whole chunks, so it stays locked. <span class="src">:253, :259</span></p></li>
-        <li><p><b>Record the hit.</b> <code>total_hit=768</code>, <code>local_hit_tokens=384</code>. The connector notes that LMCache holds 0 to 768, so stores for R start there. <span class="src">:269 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:934</span></p></li>
-      </ol>
+    <section class="sec" id="journey-wait"><h2>Waiting for the lookup</h2>
+      <p>Each pass, the prefill builder calls <code>check_prefetch_progress</code>, which returns False until the answer is in, so R is skipped, not blocked; meanwhile the lead rank sends a short <code>QUERY_PREFETCH_STATUS</code> that holds no server worker and shares the result with every rank (<a class="fref" href="#journey-poll">Figure 3</a>). <span class="src">managers/scheduler.py:5598, :5605 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:889, :913, :926</span></p>
       <figure class="scene narrow" id="journey-poll" aria-label="Polling the lookup until it answers" data-pace="3600">
         <div class="stage">
           <svg viewBox="0 0 480 190" role="img" aria-label="Chunks c0 to c3 with the server locks. The poll first says not yet, then answers 768 with c0 to c2 locked, then SGLang releases the lock on c0 because the GPU already holds it.">
@@ -164,19 +156,18 @@
         </ol>
         <figcaption>R's lookup, from the scheduler. Dashed: chunks locked for R.</figcaption>
       </figure>
-      <p><code>match_prefix</code> now reports 768 − 384 = 384 as <code>host_hit_length</code>, the field HiCache uses for its host memory. To the scheduler, LMCache is just a host tier, so it needs no LMCache code. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:151</span></p>
-      <p>Had LMCache held nothing past the GPU hit (an answer of 256, say), the flow would be dropped and R admitted as a plain GPU hit. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:264</span></p>
+      <table>
+        <tr><th>When 768 arrives</th><th>For R <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:240</span></th></tr>
+        <tr><td>Match again</td><td>The GPU hit is re-measured, as the tree may have changed (MIN across ranks): still 384 <span class="src">:244</span></td></tr>
+        <tr><td>Release what the GPU has</td><td>Locks on chunks the GPU covers whole are freed: ⌊384 ÷ 256⌋ = 1, so c0. Half-covered c1 stays locked, as a retrieve copies whole chunks. <span class="src">:253, :259</span></td></tr>
+        <tr><td>Record the hit</td><td><code>total_hit=768</code>, <code>local_hit_tokens=384</code>; LMCache holds 0 to 768, so R's stores start there <span class="src">:269 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:934</span></td></tr>
+        <tr><td>Report</td><td><code>match_prefix</code> returns 384 as <code>host_hit_length</code>, HiCache's host-memory field, so the scheduler needs no LMCache code <span class="src">:151</span></td></tr>
+        <tr><td>No gain</td><td>If LMCache holds nothing past the GPU hit (say 256), the flow is dropped and R admitted as a plain GPU hit <span class="src">:264</span></td></tr>
+      </table>
     </section>
 
-    <section class="sec" id="journey-load"><h2>Load: 24 pages, ordered on the forward stream</h2>
-      <p>A host hit makes admission call <code>init_load_back</code>. HiCache would copy from its host pool; the LMCache subclass sends a RETRIEVE, and the server writes straight into SGLang's GPU pages. <span class="src">managers/scheduler_components/prefill_admission.py:1384 · managers/req.py:890 · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:370</span> <code>_start_external_load</code>, in order (<a class="fref" href="#journey-load-scene">Figure 4</a>): <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:566</span></p>
-      <ol class="flow">
-        <li><p><b>Lock the anchor</b>, the tree node at 384. Allocating can evict, and must not take the prefix the load continues. <span class="src">:577</span></p></li>
-        <li><p><b>Allocate</b> 384 slots, 24 pages, evicting unlocked pages if needed. <span class="src">:581, :502</span></p></li>
-        <li><p><b>Agree.</b> Ranks take the MIN of their allocation results. If any failed, all free and unlock, and R is prefilled from 384. <span class="src">:595, :611</span></p></li>
-        <li><p><b>Send RETRIEVE</b> for whole chunks: from ⌊384 ÷ 256⌋ × 256 = 256 to 768, c1 and c2, 16 page numbers each. Tokens 256 to 383 are already on the GPU, so their 8 entries point at page 0, a padding page never read; the other 24 are R's new pages. <span class="src">:638 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1046, :1095, :1340</span></p></li>
-        <li><p><b>Order the copy.</b> The connector records an event on the forward stream and sends it with the RETRIEVE. The CPU waits only for the server's reply, which carries the server's completion event; the forward stream waits on that. All ranks agree the retrieve was accepted. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:1120, :1157, :1187 · lmcache/v1/transport/futures.py:331</span></p></li>
-      </ol>
+    <section class="sec" id="journey-load"><h2>Load: RETRIEVE into SGLang's GPU pages</h2>
+      <p>A host hit makes admission call <code>init_load_back</code>; where HiCache would copy from its host pool, the LMCache subclass's <code>_start_external_load</code> sends a RETRIEVE and the server writes straight into SGLang's GPU pages (<a class="fref" href="#journey-load-scene">Figure 4</a>). <span class="src">managers/scheduler_components/prefill_admission.py:1384 · managers/req.py:890 · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:370, :566</span></p>
       <figure class="scene narrow" id="journey-load-scene" aria-label="The retrieve for R, page by page" data-pace="4000">
         <div class="stage">
           <svg viewBox="0 0 480 320" role="img" aria-label="LMCache objects c1 and c2, split in halves, above the GPU pages of R. The first half of c1 goes to dummy page 0 because the GPU already has it; the other three halves are copied into three groups of new pages.">
@@ -212,34 +203,25 @@
         </ol>
         <figcaption>The retrieve for R. Each GPU box is 128 tokens, 8 pages.</figcaption>
       </figure>
-      <p>SGLang's event holds the copy behind work already queued on the forward stream (the code does not say why; likely a batch still using pages just given to R). The server's event holds the prefill behind the copy. The CPU waits only for the reply, up to <code>mq_timeout</code> (300 s by default). <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:49, :1120, :1180 · lmcache/v1/client/worker_transfer.py:808</span></p>
-      <div class="callout new"><b>Coming from vLLM: no parking</b>
-        <p>vLLM parks a hit in <code>WAITING_FOR_REMOTE_KVS</code> for at least one step (<a href="scheduler.html#scheduler-states">Chapter 2</a>). SGLang adds the loaded length, 384 + 384 = 768, and prefills R in the step that submitted the load. <span class="src">managers/scheduler_components/prefill_admission.py:1440</span></p>
-      </div>
-      <p>Until R's next checkpoint publishes them, the 24 pages are R's alone, so no one matches unwritten KV. If no rank finds 24 pages, or the server rejects the retrieve at submit, the pages are freed, the flow retired and R prefilled from 384. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:611, :653, :378</span> A retrieve that fails after admission: <a href="sglang-integration.html#integration-fail">Chapter 8</a>.</p>
+      <table>
+        <tr><th>Step</th><th>For R <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py</span></th></tr>
+        <tr><td>Lock the anchor</td><td>The tree node at 384, before allocating: allocation can evict, and must not take the prefix the load continues <span class="src">:577</span></td></tr>
+        <tr><td>Allocate</td><td>384 slots, 24 pages, evicting unlocked pages if needed; if any rank fails (MIN across ranks), all free and unlock, and R is prefilled from 384 <span class="src">:581, :502, :595, :611</span></td></tr>
+        <tr><td>Send RETRIEVE</td><td>Whole chunks 256 to 768 (c1, c2), 16 page numbers each; tokens 256 to 383 are already on the GPU, so their 8 entries point at page 0, a padding page never read <span class="src">:638 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1046, :1095, :1340</span></td></tr>
+        <tr><td>Order the copy</td><td>RETRIEVE carries an event from the forward stream; the reply carries the server's completion event, which the forward stream waits on. The CPU waits only for the reply (<code>mq_timeout</code>, 300 s by default); ranks agree it was accepted. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:49, :1120, :1157, :1180, :1187 · lmcache/v1/transport/futures.py:331 · lmcache/v1/client/worker_transfer.py:808</span></td></tr>
+        <tr><td>Rejected at submit</td><td>Pages freed, flow retired, R prefilled from 384; failure after admission: <a href="sglang-integration.html#integration-fail">Chapter 8</a> <span class="src">:653, :378</span></td></tr>
+      </table>
+      <h3>No parking, unlike vLLM</h3>
+      <p>vLLM parks a hit in <code>WAITING_FOR_REMOTE_KVS</code> for at least one step (<a href="scheduler.html#scheduler-states">Chapter 2</a>); SGLang adds the loaded length, 384 + 384 = 768, and prefills R in the step that submitted the load. <span class="src">managers/scheduler_components/prefill_admission.py:1440</span></p>
     </section>
 
-    <section class="sec" id="journey-prefill"><h2>Prefill: 332 of 1,100 tokens computed</h2>
+    <section class="sec" id="journey-prefill"><h2>Prefill: 332 tokens computed</h2>
+      <p>The prefill computes 1,100 − 768 = 332 tokens into ⌈332 ÷ 16⌉ = 21 new pages and attends over all 1,100, so R's row holds 24 tree, 24 loaded and 21 new pages (<a href="sglang-radix.html#radix-row">Chapter 7</a>). <span class="src">mem_cache/allocation.py:445</span> Without LMCache R would compute 716 tokens; with no cache, 1,100.</p>
       <div class="big"><div><b>384</b>tokens from the GPU tree</div><div><b>384</b>tokens from LMCache</div><div><b>332</b>tokens computed</div></div>
-      <p>The prefill computes 1,100 − 768 = 332 tokens into ⌈332 ÷ 16⌉ = 21 new pages, the last holding 12. <span class="src">mem_cache/allocation.py:445</span> It attends over all 1,100: R's row has 24 tree, 24 loaded and 21 new pages, 69 in all (<a href="sglang-radix.html#radix-row">Chapter 7</a>).</p>
-      <p>Without LMCache, R would compute 716 tokens; with no cache, 1,100.</p>
     </section>
 
-    <section class="sec" id="journey-save"><h2>Save: c3 is stored, the tail is not</h2>
-      <p>vLLM saves after every forward pass (<a href="sglang-integration.html#integration-vllm">Chapter 8</a>); SGLang stores when it inserts KV into its tree, needing no new call point. R is unfinished after prefill, so it is checkpointed with <code>up_to</code> = 1,100. <span class="src">managers/scheduler_components/batch_result_processor.py:583 · mem_cache/common.py:286</span> The LMCache subclass's <code>checkpoint</code>: <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:281</span></p>
-      <ol class="flow">
-        <li><p><b>Publish</b> the 24 loaded pages: their KV is complete, so the insert can adopt them and others may match them. <span class="src">:819</span></p></li>
-        <li><p><b>Insert</b> 1,088 tokens, 68 pages; the last 12 stay in R's partial page (<a href="sglang-radix.html#radix-checkpoint">Chapter 7</a>).</p></li>
-        <li><p><b>Retire the load</b>: the flow is removed once the load is also collected (<a href="#journey-finish">Finish</a>). <span class="src">:772</span></p></li>
-        <li><p><b>Store</b>: <code>_submit_store</code> works out the range and sends STORE. <span class="src">:892</span></p></li>
-      </ol>
-      <p>The range for R:</p>
-      <ul>
-        <li><b>End.</b> 1,088 floored to whole chunks is 1,024; the 76-token tail is not stored. <span class="src">:898</span></li>
-        <li><b>Still on the GPU.</b> Limited to what every rank still holds, floored to chunks: all 1,024. <span class="src">:906, :913</span></li>
-        <li><b>Start.</b> Where LMCache's copy ends; the lookup proved 0 to 768, so 768. <span class="src">:921 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1252</span></li>
-      </ul>
-      <p>So STORE covers 768 to 1,024: c3, 16 pages, taken from the tree's path, not R's row (<a class="fref" href="#journey-save-scene">Figure 5</a>). The node at 1,024 is locked first: the server copies after the call returns, and if the pages were evicted and reused, c3's key would get another request's KV. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:943, :956, :981</span></p>
+    <section class="sec" id="journey-save"><h2>Store: c3 at R's checkpoint</h2>
+      <p>SGLang stores when it inserts KV into its tree, not after every forward pass as vLLM does (<a href="sglang-integration.html#integration-vllm">Chapter 8</a>): R is unfinished after prefill, so it is checkpointed with <code>up_to</code> = 1,100, and the LMCache subclass's <code>checkpoint</code> stores c3 but not the tail (<a class="fref" href="#journey-save-scene">Figure 5</a>). <span class="src">managers/scheduler_components/batch_result_processor.py:583 · mem_cache/common.py:286 · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:281</span></p>
       <figure class="scene narrow" id="journey-save-scene" aria-label="Choosing what to store" data-pace="3800">
         <div class="stage">
           <svg viewBox="0 0 480 220" role="img" aria-label="The 1,100 tokens of R. The loaded part is published into the tree, 1,088 page-aligned tokens are inserted, the range is floored to 1,024, and only 768 to 1,024, chunk c3, is stored.">
@@ -265,53 +247,46 @@
         </ol>
         <figcaption>R's checkpoint after prefill: the tree takes 1,088 tokens, LMCache one chunk.</figcaption>
       </figure>
-      <p>R's stored end becomes 1,024. The server copies c3 into L1 and by default writes it through to <code>fs</code> (<a href="l2-storage.html#l2-storage-write">Chapter 11</a>). <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:1397</span></p>
+      <table>
+        <tr><th>Step</th><th>For R <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py</span></th></tr>
+        <tr><td>Publish</td><td>The 24 loaded pages, R's alone until now, join the tree: their KV is complete, so others may match them <span class="src">:819</span></td></tr>
+        <tr><td>Insert</td><td>1,088 tokens, 68 pages; the last 12 stay in R's partial page (<a href="sglang-radix.html#radix-checkpoint">Chapter 7</a>)</td></tr>
+        <tr><td>Retire the load</td><td>The flow is removed once the load is also collected (<a href="#journey-finish">Finish</a>) <span class="src">:772</span></td></tr>
+        <tr><td>Range</td><td><code>_submit_store</code>: end 1,088 floored to 1,024 (no tail), capped at what every rank still holds (all of it), start where LMCache's copy ends (768) <span class="src">:892, :898, :906, :913, :921 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1252</span></td></tr>
+        <tr><td>STORE</td><td>768 to 1,024: c3, 16 pages from the tree's path, not R's row. The node at 1,024 is locked first: the server copies after the call returns, and reused pages would give c3's key another request's KV. <span class="src">:943, :956, :981</span></td></tr>
+        <tr><td>Server</td><td>Copies c3 into L1 and by default writes it through to <code>fs</code> (<a href="l2-storage.html#l2-storage-write">Chapter 11</a>); R's stored end becomes 1,024 <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:1397</span></td></tr>
+      </table>
     </section>
 
     <section class="sec" id="journey-finish"><h2>Finish: collect, decode, release</h2>
-      <p>The retrieve and the store each hold a lock: the anchor at 384 and the node at 1,024. <code>check_hicache_events</code>, HiCache's hook for finished copies, collects them at the start of each step, in send order, without waiting; ranks agree how many are ready. <span class="src">managers/scheduler.py:5016 · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:291 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:541</span></p>
-      <ul>
-        <li>Once the retrieve is collected and the checkpoint has published the pages, in either order, the anchor unlocks and the flow is removed. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:313, :751, :772</span></li>
-        <li>The store unlocks the node at 1,024, success or not; a failed store is retried from 768 at R's next checkpoint. <span class="src">:318, :328 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1422</span></li>
-      </ul>
-      <p><b>Decode.</b> No checkpoint runs between decode steps (<a href="sglang-radix.html#radix-checkpoint">Chapter 7</a>), so R's 50 output tokens store nothing yet.</p>
-      <p><b>Release.</b> At finish, a last checkpoint covers what R owns: 1,100 + 50 = 1,150. <span class="src">mem_cache/common.py:443, :484 · managers/req.py:919</span></p>
-      <ul>
-        <li>The tree takes 71 pages, 1,136 tokens; the last 14 slots are freed.</li>
-        <li>1,136 floors to 1,024 (the next chunk ends at 1,280), already stored: no STORE. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:921</span></li>
-        <li>With no store pending, the lead rank sends END_SESSION. <span class="src">:1007 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1478</span></li>
-      </ul>
-      <p>Output tokens are stored like prompt tokens once they fill a chunk (<a href="#journey-whatif">200 output tokens</a>). After SGLang evicts R's pages, the same prompt can still load 1,024 tokens from LMCache.</p>
-    </section>
-
-    <section class="sec" id="journey-timeline"><h2>Timeline</h2>
+      <p>At the start of each step <code>check_hicache_events</code>, HiCache's hook for finished copies, collects the retrieve and the store in send order without waiting, and ranks agree how many are ready. <span class="src">managers/scheduler.py:5016 · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:291 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:541</span></p>
       <table>
-        <tr><th>When</th><th>SGLang scheduler</th><th>LMCache server</th><th>Chapter</th></tr>
-        <tr><td>Arrival</td><td>GPU match 384; LOOKUP 0 to 1,024; R queued</td><td>Locks c0, c1; starts reading c2 from fs</td><td><a href="sglang-radix.html#radix-match">7</a>, <a href="sglang-integration.html#integration-lookup">8</a></td></tr>
-        <tr><td>Next passes</td><td>Polls; R skipped; other requests run</td><td>c2 staged into L1 and locked</td><td><a href="prefetch.html">3</a>, <a href="sglang-integration.html#integration-lookup">8</a></td></tr>
-        <tr><td>Answer</td><td>Frees lock on c0; host hit 384</td><td>Reports 768</td><td><a href="sglang-integration.html#integration-lookup">8</a></td></tr>
-        <tr><td>Admission</td><td>Locks anchor; 24 pages; RETRIEVE; R in the batch</td><td>Copies 384 tokens into GPU pages</td><td><a href="sglang-integration.html#integration-load">8</a></td></tr>
-        <tr><td>Forward</td><td>Prefill 332 tokens after the copy event</td><td>—</td><td>—</td></tr>
-        <tr><td>Result</td><td>Checkpoint: publish, insert 1,088, STORE c3</td><td>Copies c3 into L1; writes it to fs</td><td><a href="sglang-integration.html#integration-store">8</a></td></tr>
-        <tr><td>Next steps</td><td>Load and store collected; locks released; decode</td><td>Releases read locks</td><td><a href="sglang-integration.html#integration-store">8</a></td></tr>
-        <tr><td>Finish</td><td>Release at 1,150: tree takes 1,136; no STORE; END_SESSION</td><td>Closes R's session</td><td><a href="sglang-radix.html#radix-checkpoint">7</a>, <a href="sglang-integration.html#integration-store">8</a></td></tr>
+        <tr><th>Event</th><th>What happens <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py</span></th></tr>
+        <tr><td>Retrieve collected</td><td>Once it is collected and the pages published, in either order, the anchor at 384 unlocks and the flow is removed <span class="src">:313, :751, :772</span></td></tr>
+        <tr><td>Store collected</td><td>The node at 1,024 unlocks, success or not; a failed store is retried from 768 at R's next checkpoint <span class="src">:318, :328 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1422</span></td></tr>
+        <tr><td>Decode</td><td>No checkpoint runs between decode steps (<a href="sglang-radix.html#radix-checkpoint">Chapter 7</a>), so R's 50 output tokens store nothing yet; output is stored like prompt once it fills a chunk (<a href="#journey-whatif">200 output tokens</a>)</td></tr>
+        <tr><td>Release</td><td>A last checkpoint covers what R owns, 1,100 + 50 = 1,150: the tree takes 71 pages (1,136 tokens) and the last 14 slots are freed; 1,136 floors to 1,024, already stored, so no STORE <span class="src">mem_cache/common.py:443, :484 · managers/req.py:919 · :921</span></td></tr>
+        <tr><td>END_SESSION</td><td>With no store pending, the lead rank closes R's session on the server <span class="src">:1007 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1478</span></td></tr>
       </table>
     </section>
 
     <section class="sec" id="journey-whatif"><h2>What if the scenario changes</h2>
-      <div class="cards">
-        <div class="card"><h3>c0 to c3 all on the GPU</h3><p>At TP=1, no LOOKUP is sent. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:849</span></p></div>
-        <div class="card"><h3>The server is down</h3><p>The heartbeat marks it unhealthy: lookups answer 0, stores are skipped, R is prefilled from 384. <a href="sglang-integration.html#integration-fail">Chapter 8</a></p></div>
-        <div class="card"><h3>No room for 24 pages</h3><p>Allocation evicts first. If it still fails, the load is declined, the lookup locks freed and R prefilled from 384. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:611</span></p></div>
-        <div class="card"><h3>fs is slow</h3><p>R waits in the queue as long as the server takes; there is no deadline like HiCache's prefetch timeout. <a href="sglang-choose.html#choose-compare">Chapter 9</a></p></div>
-        <div class="card"><h3>A 200-token prompt</h3><p>192 tokens in pages, less than a chunk: no LOOKUP, and no store unless output carries it past 256 before release.</p></div>
-        <div class="card"><h3>200 output tokens</h3><p>R ends with 1,300 tokens: 1,296 in pages, 1,280 in chunks. The release stores c4, 1,024 to 1,280. <a href="#journey-finish">Finish</a></p></div>
-        <div class="card"><h3>TP=2</h3><p>Each rank stores its own heads; every decision is first agreed with a MIN across ranks. <a href="sglang-integration.html#integration-tp">Chapter 8</a></p></div>
-      </div>
+      <p>Each change alters one step of R's journey.</p>
+      <table>
+        <tr><th>Change</th><th>What happens</th></tr>
+        <tr><td>c0 to c3 all on the GPU</td><td>At TP 1, no LOOKUP is sent. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:849</span></td></tr>
+        <tr><td>The server is down</td><td>The heartbeat marks it unhealthy: lookups answer 0, stores are skipped, R is prefilled from 384 (<a href="sglang-integration.html#integration-fail">Chapter 8</a>).</td></tr>
+        <tr><td>No room for 24 pages</td><td>Allocation evicts first; if it still fails, the load is declined, the lookup locks freed and R prefilled from 384. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:611</span></td></tr>
+        <tr><td><code>fs</code> is slow</td><td>R waits in the queue as long as the server takes; there is no deadline like HiCache's prefetch timeout (<a href="sglang-choose.html#choose-compare">Chapter 9</a>).</td></tr>
+        <tr><td>A 200-token prompt</td><td>192 tokens in pages, less than a chunk: no LOOKUP, and no store unless output carries it past 256 before release.</td></tr>
+        <tr><td>200 output tokens</td><td>R ends with 1,300 tokens: 1,296 in pages, 1,280 in chunks, so the release stores c4, 1,024 to 1,280.</td></tr>
+        <tr><td>TP 2</td><td>Each rank stores its own heads; every decision is first agreed with a MIN across ranks (<a href="sglang-integration.html#integration-tp">Chapter 8</a>).</td></tr>
+      </table>
     </section>
 
     <section class="sec" id="journey-recap"><h2>Where every token ended up</h2>
-      <table>
+      <p>R reused 768 tokens, computed 332 and added one chunk, c3, to LMCache.</p>
+      <table id="journey-timeline">
         <tr><th>Tokens</th><th>Came from</th><th>Ended up in</th></tr>
         <tr><td>0 to 384</td><td>SGLang's GPU tree (Q's node, split)</td><td>The tree; c0 was already in LMCache</td></tr>
         <tr><td>384 to 512</td><td>LMCache L1 (c1)</td><td>The tree, after publish</td></tr>

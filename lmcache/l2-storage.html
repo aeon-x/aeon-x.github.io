@@ -31,20 +31,8 @@
 
   <div class="band"><div class="wrap">
 
-    <section class="sec" id="l2-storage-object"><h2>Naming a chunk</h2>
-      <p><b>L2</b> is the tier below L1 (<a href="l1.html">Chapter 10</a>): a local disk, an object store, a key-value server or a peer. R’s setup has one L2 backend, <code>fs</code>, which writes files to a local directory (<a href="journey.html#journey-scenario">the scenario</a>).</p>
-      <p>Any server must find a chunk from the prompt alone, so there is no index: the name is a function of the chunk’s <b><code>ObjectKey</code></b> (L1’s key). Each field separates KV that cannot be shared:</p>
-      <ul>
-        <li><code>chunk_hash</code>: blake3 by default, chained over every earlier 256-token chunk, since KV depends on the whole prefix. <span class="src">multiprocess/config.py:52, :81 · multiprocess/modules/lookup.py:109</span></li>
-        <li><code>model_name</code>: may not contain <code>@</code>. <span class="src">common/identity.py:60</span></li>
-        <li><code>kv_rank</code>: each tensor-parallel (TP) rank holds its own heads. Four bytes: world size, global rank, local world size, local rank. <span class="src">distributed/api.py:508</span></li>
-        <li><code>object_group_id</code>: the KV cache group; 0 for single-group models. <span class="src">common/identity.py:49</span></li>
-        <li><code>cache_salt</code>: optional tenant label, ≤128 characters, no <code>@</code>, <code>/</code>, <code>\</code> or NUL (<a href="#l2-storage-tenant">Keeping tenants apart</a>). <span class="src">common/identity.py:64</span></li>
-        <li><code>tags</code>: optional match dimensions from <code>lmcache.tag.*</code> request configs. <span class="src">distributed/api.py:837</span></li>
-      </ul>
-      <p>One shared codec turns the key into a string (<a class="fref" href="#l2-key">Figure 1</a>). <code>encode_storage_key</code> joins the fields with <code>@</code> (<code>s3</code>, <code>hfbucket</code>, <code>bigtable</code> and others); <code>encode_fs_filename</code> also replaces <code>/</code> in the model with <code>-SEP-</code>, writes the rank in <code>0x</code> hex and adds <code>.data</code>. Salt and tags are appended only when set. <span class="src">distributed/key_codec.py:44, :104</span></p>
-      <p><b>R’s c4</b> at TP=1: rank = 1 × 2<sup>24</sup> + 0 × 2<sup>16</sup> + 1 × 2<sup>8</sup> + 0 = <code>0x01000100</code>. With no salt or tags, the file is <code>&lt;model&gt;@0x01000100@0@&lt;64 hex digits&gt;.data</code>: for <code>Qwen/Qwen3-8B</code>, 17 + 11 + 2 + 65 + 5 = 100 bytes.</p>
-      <p>A name over 255 bytes (long model path, salt, tags) becomes <code>l-</code> + SHA-256 of the name + <code>.data</code>: still deterministic, but a directory listing no longer decodes to keys. <span class="src">distributed/key_codec.py:98, :104</span></p>
+    <section class="sec" id="l2-storage-object"><h2>Object name in L2</h2>
+      <p><b>L2</b> is the tier below L1 (<a href="l1.html">Chapter 10</a>): a local disk, an object store, a key-value server or a peer; R’s setup has one L2 backend, <code>fs</code>, which writes files to a local directory (<a href="journey.html#journey-scenario">the scenario</a>). There is no index: every backend derives the object’s name from the chunk’s <code>ObjectKey</code> (L1’s key) with one shared codec, so any server finds c4 from the prompt alone (<a class="fref" href="#l2-key">Figure 1</a>). <span class="src">distributed/key_codec.py:44, :104</span></p>
       <figure class="fig" id="l2-key">
         <div class="stage">
           <svg class="dk" viewBox="0 0 920 410" role="img" aria-label="The six ObjectKey fields line up with the segments of the storage key and of the fs file name; a name over 255 bytes is replaced by a hash; kv_rank packs four 8-bit fields">
@@ -122,17 +110,23 @@
         </div>
         <figcaption>One <code>@</code> segment per field; dashed ones only when set. Shown at TP=4, worker 1 (<code>0x04010401</code>). <span class="src">distributed/key_codec.py:44, :104 · csrc/storage_backends/keys.h:110 · distributed/api.py:508</span></figcaption>
       </figure>
-      <p>At TP=4 a chunk is four objects, one per rank; MLA KV is identical on every rank, so one rank stores it (<a href="copy.html#copy-tp">Chapter 5</a>).</p>
+      <div class="tbl"><table>
+        <tr><th>Key field</th><th>Why it is in the name</th></tr>
+        <tr><td><code>chunk_hash</code></td><td>KV depends on the whole prefix, so the hash (blake3 by default) is chained over every earlier 256-token chunk. <span class="src">multiprocess/config.py:52, :81 · multiprocess/modules/lookup.py:109</span></td></tr>
+        <tr><td><code>model_name</code></td><td>Each model has its own KV; may not contain <code>@</code>. <span class="src">common/identity.py:60</span></td></tr>
+        <tr><td><code>kv_rank</code></td><td>Each tensor-parallel (TP) rank holds its own heads, so at TP 4 a chunk is four objects; MLA (multi-head latent attention) KV is the same on every rank, so one rank stores it (<a href="copy.html#copy-tp">Chapter 4</a>). Four bytes: world size, global rank, local world size, local rank; c4 at TP 1 is <code>0x01000100</code>. <span class="src">distributed/api.py:508</span></td></tr>
+        <tr><td><code>object_group_id</code></td><td>The KV cache group; 0 for single-group models. <span class="src">common/identity.py:49</span></td></tr>
+        <tr><td><code>cache_salt</code></td><td>Optional tenant label (<a href="#l2-storage-tenant">Tenant isolation and encryption</a>): ≤128 characters, no <code>@</code>, <code>/</code>, <code>\</code> or NUL. <span class="src">common/identity.py:64</span></td></tr>
+        <tr><td><code>tags</code></td><td>Optional match dimensions from <code>lmcache.tag.*</code> request configs. <span class="src">distributed/api.py:837</span></td></tr>
+      </table></div>
+      <p>On <code>fs</code>, R’s c4 is the file <code>&lt;model&gt;@0x01000100@0@&lt;64 hex digits&gt;.data</code> (<code>/</code> in the model becomes <code>-SEP-</code>; salt and tags are added only when set), and a name over 255 bytes becomes <code>l-</code> + SHA-256 of the name + <code>.data</code>. <span class="src">distributed/key_codec.py:98, :104</span></p>
 
       <h3>What the object holds</h3>
-      <p>The chunk’s KV exactly as L1 holds it. In <a href="copy.html#copy-object">Chapter 5</a>’s model: 256 tokens × 32 layers × 2 (K, V) × 8 heads × 128 × 2 bytes = 33,554,432 bytes, 32 MiB per file.</p>
-      <p>The adapter never sees the shape: a load fills caller-sized buffers with whole objects. <span class="src">distributed/l2_adapters/base.py:319</span> Two things change the bytes: <code>raw_block</code> writes a 24-byte header (magic <code>LMCBLK01</code>, slot identity, payload length) in a 4,096-byte region per slot, <span class="src">distributed/l2_adapters/raw_block_l2_adapter.py:232 · raw_block/core.py:1602</span> and a <b>serde</b> on an adapter (<code>fp8</code>, <code>turboquant</code>, <code>aesgcm</code>) rewrites them between L1 and the adapter. <span class="src">distributed/l2_adapters/serde_wrapper.py:1</span></p>
-      <p>R’s 120-token tail never reaches L2: by default it is not saved to L1 (<a href="journey.html#journey-save">Chapter 1</a>), and where tails are saved the store controller drops them, since lookups read partial chunks from L1 only. <span class="src">distributed/api.py:884 · distributed/storage_controllers/store_controller.py:658</span></p>
+      <p>c4’s KV exactly as L1 holds it, 32 MiB per file in the example model (<a href="copy.html#copy-object">Chapter 4</a>); only a <b>serde</b> (a byte transform wrapped around an adapter: <code>fp8</code>, <code>turboquant</code> or <code>aesgcm</code>) changes the bytes, and <code>raw_block</code> adds a 24-byte header per slot. <span class="src">distributed/l2_adapters/base.py:319 · serde_wrapper.py:1 · raw_block_l2_adapter.py:232</span> R’s 120-token tail never reaches L2: by default it is not saved to L1, and where tails are saved the store controller drops them. <span class="src">distributed/api.py:884 · distributed/storage_controllers/store_controller.py:658</span></p>
     </section>
 
-    <section class="sec" id="l2-storage-backends"><h2>One interface, 22 backends</h2>
-      <p>Two server threads drive every adapter: the <b>store controller</b> writes, the <b>prefetch controller</b> reads (<a href="prefetch.html">Chapter 3</a>). A blocking call would stall all of a thread’s adapters behind one slow S3 PUT.</p>
-      <p>So every operation is split: <i>submit</i> returns a task id, <i>collect</i> returns finished results. The adapter’s own workers do the I/O and signal an <b>event fd</b> (a Linux counter), so a controller waits on all adapters in one <code>poll()</code> (<a class="fref" href="#l2-contract">Figure 2</a>). <span class="src">distributed/l2_adapters/base.py:85, :162, :211, :236</span></p>
+    <section class="sec" id="l2-storage-adapter"><h2>Adapter interface</h2>
+      <p>Two server threads drive every adapter, the <b>store controller</b> (writes) and the <b>prefetch controller</b> (reads, <a href="prefetch.html">Chapter 5</a>), so no call blocks: submit returns a task id, the adapter’s own workers do the I/O and signal an <b>event fd</b> (a Linux counter), and the controller collects the results after one <code>poll()</code> over all adapters (<a class="fref" href="#l2-contract">Figure 2</a>). For R, c4 is one store task to <code>fs</code>, and c2 and c3 came back by lookup-and-lock, then load. <span class="src">distributed/l2_adapters/base.py:85, :162, :211, :236</span></p>
       <figure class="scene" id="l2-contract" data-pace="3600" aria-label="The non-blocking L2 adapter contract">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 320" role="img" aria-label="The store controller submits a task, gets a task id at once, the adapter does I/O on its own workers, signals an event fd, and the controller pops the result">
@@ -235,11 +229,16 @@
         </ol>
         <figcaption>The store side of the adapter contract.</figcaption>
       </figure>
-      <p>A store succeeds or fails as a whole task; lookup-and-lock and load report per key, so a prefetch can use a partial prefix (<a href="prefetch.html#prefetch-fetching">Chapter 3</a>). The lock keeps L2 eviction off a key until its load. Adapters must be thread-safe. <span class="src">distributed/l2_adapters/base.py:85, :275, :319, :345</span></p>
-      <p><b>For R</b>: c4 is one store task to <code>fs</code>; c2 and c3 came back by lookup-and-lock, then load (<a href="journey.html#journey-lookup">Chapter 1</a>).</p>
+      <div class="tbl"><table>
+        <tr><th>Operation</th><th>Submit</th><th>Result</th></tr>
+        <tr><td>Store</td><td><code>submit_store_task(keys, objects)</code></td><td><code>pop_completed_store_tasks()</code>: success or failure for the whole task, with bytes written <span class="src">base.py:211, :236</span></td></tr>
+        <tr><td>Lookup and lock</td><td><code>submit_lookup_and_lock_task(keys, …)</code></td><td><code>query_lookup_and_lock_result()</code>: a per-key bitmap; the lock keeps L2 eviction off a key until its load <span class="src">base.py:253, :275</span></td></tr>
+        <tr><td>Load</td><td><code>submit_load_task(keys, objects)</code></td><td><code>query_load_result()</code>: a per-key bitmap, so a prefetch can use a partial prefix (<a href="prefetch.html#prefetch-fetching">Chapter 5</a>) <span class="src">base.py:319, :345</span></td></tr>
+      </table></div>
+    </section>
 
-      <h3>Where the bytes go</h3>
-      <p>22 adapter types are registered, including the test doubles <code>mock</code> and <code>fault_inject</code>; they differ only in where bytes go (<a class="fref" href="#l2-adapters">Figure 3</a>).</p>
+    <section class="sec" id="l2-storage-backends"><h2>L2 backends</h2>
+      <p>22 adapter types are registered, including the test doubles <code>mock</code> and <code>fault_inject</code>, and they differ only in where the bytes go (<a class="fref" href="#l2-adapters">Figure 3</a>). The table lists the common KV backends, with the atomic write that matters for <a href="#l2-storage-durable">crash safety</a> and the declared capacity that <a href="#l2-storage-evict">eviction</a> needs.</p>
       <figure class="fig" id="l2-adapters">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 420" role="img" aria-label="The 22 registered L2 adapter types grouped into seven kinds">
@@ -337,7 +336,6 @@
         </div>
         <figcaption>The 22 adapter types by what they talk to. <code>plugin</code> loads a Python class from your module; <code>native_plugin</code> loads a pybind C++ connector. <span class="src">distributed/l2_adapters/*_l2_adapter.py · plugin_l2_adapter.py:1 · native_plugin_l2_adapter.py:1</span></figcaption>
       </figure>
-      <p>The common KV backends. Atomic writes matter for <a href="#l2-storage-durable">crashes</a>; a declared capacity, for <a href="#l2-storage-evict">eviction</a>.</p>
       <div class="tbl"><table>
         <tr><th>Backend</th><th>On media · atomic write</th><th>Byte path</th><th>Capacity declared</th></tr>
         <tr><td><code>fs</code></td><td>File per chunk · temp file, then <code>os.replace</code> <span class="src">distributed/l2_adapters/fs_l2_adapter.py:684</span></td><td>Page cache; <code>O_DIRECT</code> if <code>use_odirect: true</code> (default false)</td><td>No <span class="src">fs_l2_adapter.py:459</span></td></tr>
@@ -350,26 +348,10 @@
         <tr><td><code>raw_block</code></td><td>Fixed slots on a block device · slot header; CRC on the metadata checkpoint <span class="src">distributed/l2_adapters/raw_block/core.py:1852</span></td><td><code>O_DIRECT</code> by default; engine <code>posix</code> (default), <code>io_uring</code> or <code>spdk</code> <span class="src">raw_block/io_engine.py:84</span></td><td>Yes, from the device <span class="src">raw_block_l2_adapter.py:728</span></td></tr>
         <tr><td><code>dax</code></td><td>Fixed slots in an mmap arena · in-memory commit flag</td><td><code>ctypes.memmove</code> <span class="src">distributed/l2_adapters/dax/core.py:479</span></td><td>Yes, sum of devices</td></tr>
       </table></div>
-      <p><b>Reading back R’s c2 and c3</b> (2 × 32 MiB ≈ 67 MB) at LMCache’s measured <code>fs_native</code> rate takes ≈1.3 ms; <span class="src">docs/design/v1/distributed/l2_adapters/fs_native_read_depth.md:19</span> one drive, 5 to 10 ms; a 100 GbE link, at least 5.4 ms. Drive and NIC rates are typical hardware, not LMCache measurements.</p>
-      <div class="big">
-        <div><b>50.6 GB/s</b><code>fs_native</code> read, 6 MiB objects, 8× NVMe RAID0</div>
-        <div><b>~54 GB/s</b>that array’s ceiling</div>
-        <div><b>7–14 GB/s</b>one NVMe drive</div>
-        <div><b>12.5–25 GB/s</b>a 100 or 200 GbE NIC</div>
-      </div>
-      <p>Both file backends skip a key whose file exists: same name, same KV. <span class="src">fs_l2_adapter.py:667 · csrc/storage_backends/fs/connector.cpp:198</span></p>
     </section>
 
-    <section class="sec" id="l2-storage-write"><h2>When chunks are written</h2>
-      <p>A cache can write to L2 at once (<b>write-through</b>: writes chunks nobody rereads), on L1 eviction (<b>write-back</b>: eviction waits on I/O, and a crash loses L1-only data), or only for chunks predicted to be reused (<b>selective</b>).</p>
-      <p>LMCache writes through, in the background: every full chunk, to every adapter, with no request waiting. <a class="fref" href="#l2-hero">Figure 4</a> shows a richer setup (<code>fs</code> plus encrypted <code>s3</code>, TP=4); R’s c4 takes the same steps with <code>fs</code> alone:</p>
-      <ol class="flow">
-        <li><div><b>Wake.</b> c4’s L1 write finishes; <code>on_l1_keys_write_finished</code> queues the key and wakes the store controller. <span class="src">distributed/storage_controllers/store_controller.py:127</span></div></li>
-        <li><div><b>Filter and group.</b> L1-only keys are dropped, the rest grouped by shape: c4 is one group of one. <span class="src">store_controller.py:643, :658</span></div></li>
-        <li><div><b>Check the budget.</b> Groups go oldest first while in-flight stores lock under a share of L1 (below). <span class="src">store_controller.py:692</span></div></li>
-        <li><div><b>Route and lock.</b> The default policy gives <code>fs</code> ← c4; c4 is read-locked in L1 and submitted. <span class="src">store_controller.py:712, :729 · store_policy.py:128</span></div></li>
-        <li><div><b>Finish.</b> <code>fs</code> writes a temp file, renames it, signals. The lock is released; the default policy keeps c4 in L1. A failed store is logged, not retried. <span class="src">store_controller.py:869, :927</span></div></li>
-      </ol>
+    <section class="sec" id="l2-storage-write"><h2>Store: L1 to L2</h2>
+      <p>LMCache writes through in the background: once a full chunk’s L1 write finishes, the store controller read-locks it in L1 and submits it to the adapters its store policy picks, with no request waiting (<a class="fref" href="#l2-hero">Figure 4</a> shows <code>fs</code> plus encrypted <code>s3</code> at TP 4; R’s c4 takes the same steps with <code>fs</code> alone). When the adapters finish the lock is released and the default policy keeps c4 in L1; a failed store is logged, not retried. <span class="src">distributed/storage_controllers/store_controller.py:127, :729, :869, :927</span></p>
       <figure class="scene" id="l2-hero" data-pace="3800" aria-label="The trip of one chunk from L1 to L2">
       <div class="stage">
         <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="A chunk leaves L1, passes the store controller and store policy, is optionally encrypted, named by the key codec, and written by two adapters to disk and to S3">
@@ -526,18 +508,11 @@
         <figcaption>One chunk from L1 to two adapters at TP=4.</figcaption>
       </figure>
 
-      <h3>Why stores have a budget</h3>
-      <p>Read-locked objects cannot be evicted; if stores locked all of L1, eviction could free nothing. So the controller submits only while in-flight stores lock under <code>trigger_watermark × (1 − eviction_ratio)</code> of L1: 0.8 × (1 − 0.2) = 0.64 by default. <span class="src">store_controller.py:692</span></p>
-      <p>With equal-size objects, 64% is also where an L1 pass stops (80% minus a fifth of the keys, <a href="l1.html#l1-evict">Chapter 10</a>), which suggests the budget leaves each pass enough unlocked objects.</p>
-      <p><b>Work it out</b> for <a href="l1.html">Chapter 10</a>’s example 20 GiB L1: 0.64 × 20 GiB = 12.8 GiB, about 409 chunks of 32 MiB in flight. Past it, groups queue unlocked; one that L1 evicts first is skipped.</p>
-      <ul>
-        <li>With nothing in flight, one group goes even if larger than the budget. <span class="src">store_controller.py:696</span></li>
-        <li>With the <code>noop</code> L1 eviction policy there is no budget.</li>
-        <li>A chunk sent to two adapters counts once; a store whose lock outlives its time limit stops counting. <span class="src">store_controller.py:673, :806</span></li>
-      </ul>
+      <h3>Store budget</h3>
+      <p>Read-locked objects cannot be evicted, so the controller submits only while in-flight stores lock under <code>trigger_watermark × (1 − eviction_ratio)</code> of L1, 0.8 × (1 − 0.2) = 64% by default: 12.8 GiB, about 409 chunks of 32 MiB, in <a href="l1.html">Chapter 10</a>’s 20 GiB L1. Past it, chunks wait in the queue unlocked. <span class="src">store_controller.py:692</span></p>
 
-      <h3>The store policy</h3>
-      <p><code>--l2-store-policy</code> picks the adapters for each chunk and whether L1 keeps it (<a class="fref" href="#l2-policies">Figure 5</a>). <span class="src">distributed/config.py:1255 · storage_controllers/p2p_store_policy.py:38</span></p>
+      <h3>Store policy</h3>
+      <p><code>--l2-store-policy</code> picks the adapters for each chunk and whether L1 keeps it; no policy looks at reuse or size, so c4 costs 32 MiB per adapter whether or not anyone reuses it (<a class="fref" href="#l2-policies">Figure 5</a>). <span class="src">distributed/config.py:1255 · store_policy.py:38</span></p>
       <figure class="scene" id="l2-policies" data-pace="4200" aria-label="What each store policy does with a chunk">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 300" role="img" aria-label="Under default and skip_l1 a chunk goes to every adapter; skip_l1 then deletes it from L1. Under p2p it goes to a peer only once local DRAM passes 0.7, and then leaves L1">
@@ -617,29 +592,22 @@
         <tr><td><code>skip_l1</code></td><td>Every key to every adapter <span class="src">store_policy.py:169</span></td><td>Always</td></tr>
         <tr><td><code>p2p</code></td><td>Every non-P2P adapter; one peer in turn above the threshold <span class="src">storage_controllers/p2p_store_policy.py:38</span></td><td>Only keys stored to a peer</td></tr>
       </table></div>
-      <p>A policy sees only keys and adapter descriptors: none filters by reuse, counts bytes or treats attention types differently. <span class="src">store_policy.py:38</span> c4 costs 32 MiB per adapter whether or not anyone reuses R’s first 1,280 tokens. (The write policy picks which L1 a key lands in, not L2. <span class="src">storage_controllers/write_policy.py:103</span>)</p>
     </section>
 
-    <section class="sec" id="l2-storage-evict"><h2>Bounding L2</h2>
-      <p>Write-through means L2 only grows: <code>fs</code> holds R’s c1 to c4, 128 MiB (<a href="journey.html#journey-later">Chapter 1</a>); a thousand prompts with one new chunk each add 31 GiB.</p>
-      <p>L2 evicts only if an adapter spec has an <code>eviction</code> block: <code>LRU</code>, <code>ARC</code>, <code>FIFO</code>, <code>IsolatedLRU</code> or <code>noop</code>, with L1’s defaults (start at 0.8 full, evict 0.2). One thread checks those adapters once per second. <span class="src">distributed/l2_adapters/config.py:175 · distributed/config.py:577 · storage_controllers/eviction_controller.py:305</span></p>
-      <p>Bytes are counted per adapter and per salt, <span class="src">distributed/l2_adapters/base.py:426</span> but <b>global eviction</b> needs a declared <code>max_capacity_gb</code> and skips (with a warning) adapters without one. <span class="src">eviction_controller.py:319 · distributed/storage_manager.py:1701</span> <code>fs</code> declares none, so an <code>LRU</code> block on R’s <code>fs</code> never evicts and the disk fills. <span class="src">fs_l2_adapter.py:459</span></p>
-      <p><b>Per-tenant eviction</b> (<code>IsolatedLRU</code>) needs no capacity: it trims each salt to its HTTP-set quota from that salt’s LRU list. No quota means a limit of 0. <span class="src">eviction_controller.py:347, :375 · distributed/quota_manager.py:86</span> R is unsalted (<code>""</code>), so without <code>PUT /quota/_default</code> its chunks are deleted within about a second. <span class="src">multiprocess/http_apis/quota_api.py:31</span></p>
+    <section class="sec" id="l2-storage-evict"><h2>Eviction in L2</h2>
+      <p>Write-through means L2 only grows (<code>fs</code> holds R’s c1 to c4, 128 MiB), and an adapter evicts only if its spec has an <code>eviction</code> block (<code>LRU</code>, <code>ARC</code>, <code>FIFO</code>, <code>IsolatedLRU</code> or <code>noop</code>, with L1’s defaults: start at 0.8 full, evict 0.2), checked once per second. Global eviction needs a declared <code>max_capacity_gb</code> and skips adapters without one, with a warning. <span class="src">distributed/l2_adapters/config.py:175 · distributed/config.py:577 · storage_controllers/eviction_controller.py:305, :319 · distributed/storage_manager.py:1701</span></p>
       <div class="tbl"><table>
         <tr><th>Backend</th><th>How to bound it</th></tr>
-        <tr><td><code>fs</code></td><td>Only per-tenant quotas; it declares no capacity</td></tr>
+        <tr><td><code>fs</code></td><td>Declares no capacity, so an <code>LRU</code> block never evicts and the disk fills; only per-tenant quotas bound it <span class="src">fs_l2_adapter.py:459</span></td></tr>
         <tr><td><code>fs_native</code>, <code>s3</code>, <code>resp</code>, <code>valkey</code></td><td><code>max_capacity_gb</code> plus an <code>eviction</code> block</td></tr>
         <tr><td><code>raw_block</code></td><td>Fixed slots: when none is free, the store of that key fails <span class="src">raw_block/core.py:677</span></td></tr>
       </table></div>
-      <div class="callout warn"><b>Not confirmed</b>
-        <p>Whether <code>resp</code>, <code>valkey</code> and <code>s3</code> without <code>max_capacity_gb</code> do more than per-salt byte counting.</p>
-      </div>
+      <h3>Per-tenant quotas</h3>
+      <p><code>IsolatedLRU</code> needs no capacity: it trims each <code>cache_salt</code> to a quota set over HTTP, and a salt with no quota has a limit of 0, so R, unsalted (<code>""</code>), loses its chunks within about a second unless <code>PUT /quota/_default</code> sets one. <span class="src">eviction_controller.py:347, :375 · distributed/quota_manager.py:86 · multiprocess/http_apis/quota_api.py:31</span></p>
     </section>
 
-    <section class="sec" id="l2-storage-durable"><h2>What survives a crash</h2>
-      <p>A write is <b>atomic</b> if a reader sees the whole object or none, and <b>durable</b> if it survives a power loss once reported done.</p>
-      <p>A reader must never find half of c4 under its final name, so <code>fs</code>, <code>fs_native</code> and <code>nixl_store_dynamic</code> write a temp file and rename it, which is atomic within a directory. <span class="src">fs_l2_adapter.py:684 · csrc/storage_backends/fs/connector.cpp:234 · nixl_store_agents/file_dynamic_nixl_store_agent.py:112</span></p>
-      <p>No L2 path calls <code>fsync</code>, which forces data from the page cache to disk. A power loss after “stored” can leave c4 missing or short (<a class="fref" href="#l2-fsync">Figure 6</a>).</p>
+    <section class="sec" id="l2-storage-durable"><h2>Crash safety</h2>
+      <p>The file backends write a temp file and rename it, so a reader sees all of c4 or none (<b>atomic</b>), but no L2 path calls <code>fsync</code> (which forces the page cache to disk), so a power loss after “stored” can leave c4 missing or short (<a class="fref" href="#l2-fsync">Figure 6</a>). <span class="src">fs_l2_adapter.py:684 · csrc/storage_backends/fs/connector.cpp:234 · nixl_store_agents/file_dynamic_nixl_store_agent.py:112</span> A short file is never served, because a load fails unless it reads exactly the expected bytes, so the loss costs one 256-token recompute. <span class="src">fs_l2_adapter.py:800 · csrc/storage_backends/fs/connector.cpp:179</span></p>
       <figure class="fig" id="l2-fsync">
         <div class="stage">
           <svg class="dk" viewBox="0 0 920 290" role="img" aria-label="Timeline of an fs store: write temp file and rename land in the page cache, the store is reported done, and data reaches disk only at later kernel writeback; a power loss in between loses or truncates the file">
@@ -709,23 +677,10 @@
         </div>
         <figcaption>The window before kernel writeback. <code>fsync</code>, <code>fdatasync</code> and <code>O_SYNC</code> do not occur under <code>lmcache/v1/distributed/</code> or <code>csrc/storage_backends/</code>; elsewhere only the trace recorder, the memory orchestrator’s startup marker and coordinator persistence call <code>fsync</code>. <span class="src">mp_observability/trace/recorder.py:167 · memory_orchestrator/server.py:246 · mp_coordinator/persistence/store.py:100</span></figcaption>
       </figure>
-      <p>For a cache that is a fair trade: a lost c4 costs one 256-token recompute, and a short file is never served, because a load fails unless it reads exactly the expected bytes. <span class="src">fs_l2_adapter.py:800 · csrc/storage_backends/fs/connector.cpp:179</span></p>
-      <p><code>nixl_store</code> keeps its key-to-slot map only in memory, so after a restart its data cannot be found. <span class="src">nixl_store_l2_adapter.py:521</span> <code>s3</code>’s atomicity rests on S3’s single PUT. <span class="src">s3_l2_adapter.py:1024</span></p>
-      <div class="callout warn"><b>Not confirmed</b>
-        <p>The <code>nixl_store</code> loss is inferred from the in-memory map; no recovery path was searched for. Whether <code>s3</code> checks object size on load was not read.</p>
-      </div>
     </section>
 
-    <section class="sec" id="l2-storage-tenant"><h2>Keeping tenants apart</h2>
-      <p>A shared cache leaks: a fast reply tells tenant B that someone sent the same prefix. A <code>cache_salt</code> is part of the key, so different salts never match; quotas are per salt too (<a href="#l2-storage-evict">Bounding L2</a>).</p>
-      <p>In storage, the name is the only separation: without a serde, payloads are plaintext, and both file backends create files with mode 0644, readable by every local user. <span class="src">fs_l2_adapter.py:678 · csrc/storage_backends/fs/connector.cpp:216</span></p>
-      <p>The <code>aesgcm</code> serde encrypts at rest, in L2 only: it wraps an adapter’s store and load, and lookup, unlock and delete pass through. <span class="src">distributed/l2_adapters/serde_wrapper.py:1</span> Its parts (<a class="fref" href="#l2-aesgcm">Figure 7</a>):</p>
-      <ul>
-        <li>HKDF derives one AES-GCM key per <code>cache_salt</code> from a master key file, 128-bit by default (256 optional), so A’s key cannot decrypt B’s objects. <span class="src">distributed/serde/aesgcm.py:117, :198, :199</span></li>
-        <li>A frame: version byte, random 12-byte IV, ciphertext, 16-byte tag. <span class="src">aesgcm.py:32, :118</span></li>
-        <li>Every identity field is associated data, so a frame copied to another object’s name fails the tag check. <span class="src">aesgcm.py:66</span></li>
-      </ul>
-      <p><b>c4’s frame</b>: 1 + 12 + 33,554,432 + 16 = 33,554,461 bytes, 29 more than raw. <span class="src">aesgcm.py:39</span></p>
+    <section class="sec" id="l2-storage-tenant"><h2>Tenant isolation and encryption</h2>
+      <p>A <code>cache_salt</code> is part of the object name, so tenants with different salts never share KV, but without a serde payloads are plaintext and both file backends create files with mode 0644, readable by every local user. <span class="src">fs_l2_adapter.py:678 · csrc/storage_backends/fs/connector.cpp:216</span> The <code>aesgcm</code> serde encrypts payloads in L2 only, wrapping an adapter’s store and load (<a class="fref" href="#l2-aesgcm">Figure 7</a>). <span class="src">distributed/l2_adapters/serde_wrapper.py:1</span></p>
       <figure class="fig" id="l2-aesgcm">
         <div class="stage">
           <svg class="dk" viewBox="0 0 880 270" role="img" aria-label="aesgcm derives one key per cache_salt from a master key with HKDF; each frame is a version byte, a 12-byte IV, the ciphertext and a 16-byte tag; the associated data binds all identity fields">
@@ -773,32 +728,27 @@
         </div>
         <figcaption>How <code>aesgcm</code> derives keys and lays out a frame. <span class="src">distributed/serde/aesgcm.py:32 (frame), :39 (overhead), :66 (associated data), :117 (key per salt), :118 (IV), :198 (HKDF default), :199 (AES-128 default)</span></figcaption>
       </figure>
-      <p>Object names, salt included, stay plaintext.</p>
+      <div class="tbl"><table>
+        <tr><th>Part</th><th>What it does</th></tr>
+        <tr><td>Key</td><td>HKDF (HMAC-based key derivation) derives one AES-GCM key (AES with an authentication tag) per <code>cache_salt</code> from a master key file, 128-bit by default (256 optional), so tenant A’s key cannot decrypt B’s objects <span class="src">distributed/serde/aesgcm.py:117, :198, :199</span></td></tr>
+        <tr><td>Frame</td><td>Version byte, random 12-byte IV (initialization vector), ciphertext, 16-byte tag: c4’s is 33,554,461 bytes, 29 more than raw <span class="src">aesgcm.py:32, :39, :118</span></td></tr>
+        <tr><td>Associated data</td><td>Every identity field, so a frame copied to another object’s name fails the tag check <span class="src">aesgcm.py:66</span></td></tr>
+        <tr><td>Not encrypted</td><td>Object names, salt included; lookup, unlock and delete pass through <span class="src">serde_wrapper.py:1</span></td></tr>
+      </table></div>
     </section>
 
-    <section class="sec" id="l2-storage-others"><h2>How other systems decide when to write</h2>
+    <section class="sec" id="l2-storage-others"><h2>Write policy in LMCache, vLLM and SGLang</h2>
+      <p>A cache can write to storage at once (<b>write-through</b>), on eviction from memory (<b>write-back</b>), or only for data likely to be reused (<b>selective</b>); LMCache writes through every full chunk, braked only by the 64% store budget, while vLLM skips under backpressure and SGLang can wait for a second hit.</p>
       <div class="tbl"><table>
         <tr><th>System</th><th>Writes when</th><th>Unit</th><th>Byte path</th></tr>
         <tr><td>LMCache MP</td><td>After every L1 write, to every adapter (<code>default</code> policy)</td><td>256-token chunk per rank</td><td>Per adapter, above</td></tr>
         <tr><td>vLLM KV offloading</td><td>On compute (<code>StoreTrigger.ON_COMPUTE</code>); once in the CPU tier, cascaded to every writable secondary tier unless its backpressure detector says skip <span class="src">vllm/v1/kv_offload/base.py:149 · vllm/v1/kv_offload/tiering/manager.py:883</span></td><td>One block by default <span class="src">vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py:148</span></td><td>File per chunk, temp then <code>os.replace</code>; <code>O_DIRECT</code> if a probe succeeds <span class="src">vllm/v1/kv_offload/tiering/fs/io.py:90</span></td></tr>
-        <tr><td>SGLang HiCache <b>(not rechecked)</b></td><td><code>write_through</code> by default; <code>write_back</code> on eviction; <code>write_through_selective</code> at the second hit</td><td>Page</td><td>File per page, NIXL, 3FS and others</td></tr>
+        <tr><td>SGLang HiCache</td><td><code>write_through</code> by default; <code>write_back</code> on eviction; <code>write_through_selective</code> at the second hit <span class="src">SGLang 17e1daa: python/sglang/srt/arg_groups/fields/memory.py:143 · python/sglang/srt/mem_cache/unified_radix_cache.py:782</span></td><td>Page</td><td><code>file</code> (one <code>.bin</code> per page), <code>hf3fs</code>, <code>nixl</code>, <code>mooncake</code> and others <span class="src">SGLang 17e1daa: python/sglang/srt/mem_cache/hicache_storage.py:1297, :1310 · python/sglang/srt/arg_groups/fields/memory.py:166</span></td></tr>
       </table></div>
-      <div class="callout warn"><b>Not confirmed</b>
-        <p>The SGLang row comes from earlier research, not rechecked against SGLang.</p>
-      </div>
-      <p>LMCache has neither vLLM’s backpressure skip nor SGLang’s second-hit filter: its only brake is the 64% budget, which delays stores. Writing everything wears a local SSD; on <code>s3</code>, <code>resp</code> or <code>valkey</code> it costs bandwidth and space. Two papers disagree:</p>
-      <div class="cards">
-        <div class="card"><span class="tag">paper</span><h3>Gandalf: write only what pays</h3><p>Hybrid models on Claude Code traces make 81 to 240 TB of KV a day, wearing out an SSD in 0.2 to 0.4 years (five-year warranty). Writes a chunk only when saved recompute beats wear; keeps read-once linear-attention states in DRAM. Trace from vLLM with LMCache <code>raw_block</code>.</p></div>
-        <div class="card"><span class="tag">paper</span><h3>MFlashKV: write all, read cheaply</h3><p>Writes every 16-token block to SSD; GPU-driven, batched 4 KiB NVMe reads keep reads cheap. Needs a retrained sparse-attention model.</p></div>
-      </div>
-      <div class="callout warn"><b>Not confirmed</b>
-        <p>Paper numbers come from earlier research notes; the papers were not re-read.</p>
-      </div>
     </section>
 
-
-
   </div></div>
+
 
 <footer class="band"><div class="wrap"><p>Written from the source of LMCache (<code>dev</code>, <code>0eb1f77</code>) and vLLM (<code>main</code>, <code>0e2881a</code>). File references are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>, <code>vllm/</code>, <code>csrc/</code> or <code>docs/</code>. Notes marked “Not confirmed” were read from code but not run.</p></div></footer>
 </main>

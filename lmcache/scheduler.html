@@ -31,10 +31,9 @@
 
   <div class="band"><div class="wrap">
 
-    <section class="sec" id="scheduler-why"><h2>KV that arrives on its own schedule</h2>
-      <p>vLLM runs in <b>steps</b>: the scheduler picks requests and how many tokens each computes, then the worker runs one forward pass for all of them. Anything the scheduler waits for, every running request waits for.</p>
-      <p>LMCache’s KV sits in host memory (L1) or storage (L2), and fetching it takes time the scheduler does not control. So the scheduler never waits: it <a href="#scheduler-poll">asks without blocking</a>, <a href="#scheduler-states">parks a request with a hit</a> outside the batch, has the worker <a href="#scheduler-hooks">copy the KV in</a> beside the forward pass, then admits the request to compute only the rest.</p>
-      <p><b>Example.</b> As in <a href="journey.html#journey-scenario">Chapter 1</a>, R is a 1,400-token prompt in 256-token chunks: c0 to c4 and a 120-token tail. c0 is in vLLM’s GPU prefix cache, c1 in L1, c2 and c3 only in L2, and c4 and the tail are new: 256 on the GPU + 768 loaded + 376 computed = 1,400 (<a class="fref" href="#scheduler-hero">Figure 1</a>).</p>
+    <section class="sec" id="scheduler-why"><h2>Why the scheduler never waits for LMCache</h2>
+      <p>vLLM’s scheduler plans each <b>step</b> for all running requests at once, so if it waited for LMCache, every request would stall. Loading KV from L1 or L2 takes unpredictable time, so the scheduler <a href="#scheduler-poll">asks without blocking</a>, <a href="#scheduler-states">parks a request with a hit</a>, has the worker <a href="#scheduler-hooks">copy the KV in</a> beside the forward pass, then lets the request compute only the rest.</p>
+      <p><b>Example.</b> <a href="journey.html#journey-scenario">Chapter 1</a>’s R: 1,400 tokens = 256 from vLLM’s prefix cache + 768 loaded from LMCache + 376 computed (<a class="fref" href="#scheduler-hero">Figure 1</a>).</p>
       <figure class="scene" id="scheduler-hero" data-pace="3800" aria-label="One request with an LMCache hit, from the waiting queue to running">
         <div class="stage">
           <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="A request moves from waiting, through admission and an LMCache lookup, is parked in kv_holding_waiting while the worker loads its KV, then runs">
@@ -201,17 +200,7 @@
     </section>
 
     <section class="sec" id="scheduler-step"><h2>Token budget and running slots</h2>
-      <p>Each step builds one batch under two limits. <span class="src">vllm/v1/core/sched/scheduler.py:828, :1199-1206</span> The <b>token budget</b>, <code>max_num_batched_tokens</code>, caps the tokens all requests compute; a decode costs 1, and cached tokens cost nothing. <span class="src">vllm/config/scheduler.py:48</span> The <b>running slots</b>, <code>max_num_seqs</code>, cap the <code>running</code> queue. <span class="src">vllm/config/scheduler.py:62</span> Unset, both depend on the GPU: <span class="src">vllm/engine/arg_utils.py:3087-3118</span></p>
-      <table>
-        <thead><tr><th>GPU memory</th><th>Token budget, <code>vllm serve</code></th><th>Token budget, <code>LLM</code> class</th><th>Running slots</th></tr></thead>
-        <tbody>
-          <tr><td>≥ 160 GB (B200 class)</td><td>16,384</td><td>16,384</td><td>1,024</td></tr>
-          <tr><td>≥ 70 GB, not A100 (H100 class)</td><td>8,192</td><td>16,384</td><td>1,024</td></tr>
-          <tr><td>Anything else</td><td>2,048</td><td>8,192</td><td>256</td></tr>
-        </tbody>
-      </table>
-      <p>Running requests take budget first (each capped by <code>long_prefill_token_threshold</code> if set), then waiting requests in queue order until budget or slots run out. <b>Chunked prefill</b>, on by default, lets a long prompt take what is left and continue next step. <span class="src">vllm/v1/core/sched/scheduler.py:877, :912-917 · vllm/config/scheduler.py:166</span></p>
-      <p><b>Example step</b> on the last row’s GPU: 2,048 tokens, 256 slots. Running: 40 decodes and P, mid-prefill. Waiting: R, then B (900 tokens, nothing cached), C and D (<a class="fref" href="#scheduler-budget-scene">Figure 2</a>).</p>
+      <p>Each step has a <b>token budget</b> (<code>max_num_batched_tokens</code>; a decode costs 1, cached tokens 0) and a cap on <b>running slots</b> (<code>max_num_seqs</code>). Running requests spend it first, then waiting ones in order; R, parked while its KV loads, costs neither (<a class="fref" href="#scheduler-budget-scene">Figure 2</a>).</p>
       <figure class="scene" id="scheduler-budget-scene" aria-label="Spending the token budget of one step">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 384" role="img" aria-label="A 2,048-token budget bar filled by 40 decodes, a running prefill and a new request, while R, which has an LMCache hit, parks at no token cost">
@@ -321,24 +310,13 @@
           <li>Budget spent: C and D wait. 42 of 256 slots are used, so <b>tokens</b> are the limit; with many short requests, slots are. <span class="src">scheduler.py:1203-1206</span></li>
           <li><b>Next step:</b> if R’s load is done, R is admitted before other waiting requests and computes 1,400 − 1,024 = 376 tokens. <span class="src">scheduler.py:1209-1212</span></li>
         </ol>
-        <figcaption>One step with a 2,048-token budget: R’s hit costs nothing; B fills the rest.</figcaption>
+        <figcaption>One step, 2,048-token budget and 256 slots. Running: 40 decodes and P, mid-prefill. Waiting: R, then B (900 tokens, nothing cached), C and D.</figcaption>
       </figure>
-      <p>Without LMCache, R would compute 1,400 − 256 = 1,144 tokens and hold a slot from its first step. With the hit it uses no budget or slot while loading, then 376 tokens. It still holds blocks for its first 1,024 tokens (APC’s 256 shared, 768 new), admission first checks that all 1,400 fit (<code>scheduler_reserve_full_isl</code>, on by default), and it starts at least one step later. <span class="src">vllm/v1/core/sched/scheduler.py:1643 · vllm/v1/core/kv_cache_manager.py:586 · vllm/config/scheduler.py:232</span></p>
-      <h3>What stops admission</h3>
-      <p>Admission of waiting requests ends at the first of these. The second and third stop it before LMCache is asked (<a href="#scheduler-practice">Latency and hit rate</a>).</p>
-      <ol class="flow">
-        <li><div><b>A running request was preempted this step</b> (out of KV blocks): nothing is admitted. Waiting requests never preempt running ones. <span class="src">vllm/v1/core/sched/scheduler.py:1169-1170</span></div></li>
-        <li><div><b>Running slots are full</b> (<code>len(running) ≥ max_num_active_seqs</code>, default <code>max_num_seqs</code>), checked before the lookup. <span class="src">scheduler.py:154, :1201-1206</span></div></li>
-        <li><div><b>The token budget is spent</b>, also checked before the lookup. <span class="src">scheduler.py:1203-1206</span></div></li>
-        <li><div><b>The head request cannot get KV blocks</b>; those behind it wait too. A hit must also fit beside blocks reserved by other in-flight loads, so loads cannot fill the cache and deadlock. <span class="src">scheduler.py:1629-1638, :1664-1672</span></div></li>
-        <li><div><b><code>--max-async-kv-loads-per-step</code> is reached</b> (off by default; counts LMCache loads). The request waits at the head of <code>waiting</code> and admission stops for this step. <span class="src">scheduler.py:1457-1466, :1734</span></div></li>
-      </ol>
+      <p>Admission stops when the budget or slots run out, a running request was preempted this step, or the next request can’t get KV blocks.</p>
     </section>
 
     <section class="sec" id="scheduler-lookup"><h2>The lookup starts where APC stops</h2>
-      <p>vLLM checks its own GPU prefix cache, <b>APC</b>, first: for R it finds c0, 256 tokens. To avoid locking and prefetching chunks vLLM already has, the scheduler passes its block-aligned APC hit to <code>get_num_new_matched_tokens</code>, and the lookup starts there, floored to a chunk boundary, since LMCache keeps whole chunks. <span class="src">vllm/v1/core/sched/scheduler.py:1283-1291 · lmcache/integration/vllm/lmcache_mp_connector.py:1601</span></p>
-      <p>R’s lookup starts at 256 and ends at the prompt floored to whole chunks, 5 × 256 = 1,280: tokens 256 to 1,280, c1 to c4. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:899, :902</span></p>
-      <p>Had APC held 384, the lookup would still start at 256 (<a class="fref" href="#scheduler-lookup-fig">Figure 3</a>). Chunks below the start are only touched, to keep them recent, not locked or prefetched. <span class="src">lmcache/v1/multiprocess/modules/lookup.py:508</span> The retrieve later skips the 128 tokens APC has, so it never writes into shared blocks. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:681</span></p>
+      <p>The lookup covers only what vLLM’s own prefix cache (<b>APC</b>) lacks, in whole chunks: for R, APC has c0, so LMCache is asked for tokens 256 to 1,280, c1 to c4 (<a class="fref" href="#scheduler-lookup-fig">Figure 3</a>).</p>
       <figure class="fig" id="scheduler-lookup-fig">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 220" role="img" aria-label="A prompt bar: the APC hit is block-aligned, the lookup starts at the chunk boundary below it, the LMCache hit ends at H, the rest is computed">
@@ -385,30 +363,18 @@
             <rect class="bx" x="10" y="227" width="14" height="14" rx="3"/><text class="sm" x="30" y="239">prefilled by vLLM</text>
           </svg>
         </div>
-        <figcaption>APC holds 384: the lookup starts at 256, so c1 is locked though APC has its first 128 tokens; c0 is only touched. If the APC hit later shrinks below the start, LMCache looks up again from token 0. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1601, :1646</span></figcaption>
+        <figcaption>APC holds 384, but the lookup starts at the chunk boundary, 256.</figcaption>
       </figure>
       <p>LMCache counts its hit from token 0, so the connector reports 1,024 − 256 = <b>768</b> beyond APC. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1692</span></p>
       <div class="callout"><b>Every LMCache hit is an async load</b>
         <p><code>get_num_new_matched_tokens</code> returns (tokens, async); LMCache sets async to <code>need_to_load &gt; 0</code>, so every hit goes through <code>WAITING_FOR_REMOTE_KVS</code>, never the synchronous path. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1730</span></p>
       </div>
       <h3>The last token is always computed</h3>
-      <p>Even a full-prompt hit leaves the last token to compute: its logits produce the first output token. Who drops it depends on the model. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1596, :1706-1728</span></p>
-      <table>
-        <thead><tr><th>Model</th><th>LMCache reports, for a P-token prompt</th></tr></thead>
-        <tbody>
-          <tr><td>Plain attention</td><td>All P; vLLM recomputes the last one. <span class="src">vllm/v1/core/sched/scheduler.py:4127</span></td></tr>
-          <tr><td>Sliding-window groups</td><td>P − 1, or only the full chunks if P − 1 would leave the last block unallocated.</td></tr>
-          <tr><td>Mamba, <code>align</code> or <code>all</code> cache mode</td><td>The lookup itself excludes the last token (<code>reserve_last_token</code>).</td></tr>
-          <tr><td>Bounded sliding-window replay</td><td>The hit floored to a chunk boundary.</td></tr>
-        </tbody>
-      </table>
+      <p>Even a full-prompt hit leaves the last token for vLLM to compute, because its output gives the first generated token; depending on the model, LMCache reports one token less or vLLM drops it.</p>
     </section>
 
     <section class="sec" id="scheduler-poll"><h2>A lookup that never blocks</h2>
-      <p>Waiting for the reply would put a server round trip on the scheduler thread, <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:913</span> and R’s true hit depends on reading c2 and c3 from L2. So the exchange is two messages, and the scheduler waits for neither.</p>
-      <p><b>LOOKUP</b> makes the server lock what is in L1 (c1) and start a <b>prefetch job</b> for what is only in L2 (c2, c3); its reply carries no count. <span class="src">lmcache/v1/multiprocess/modules/lookup.py:349</span> <b>QUERY_PREFETCH_STATUS</b> gets <code>None</code> while the job runs, then the hit count, exactly once. <span class="src">lmcache/v1/multiprocess/modules/lookup.py:613</span></p>
-      <p>In vLLM, one <code>LookupState</code> per request runs this with every server, in callbacks off the scheduler thread, sending at most one new query per check; the hit is the minimum across servers. <span class="src">lmcache/integration/vllm/mp_lookup_state.py:69-96</span></p>
-      <p>While any server is pending, <code>check_lookup_result</code> returns <code>None</code>, <code>get_num_new_matched_tokens</code> returns <code>(None, True)</code>, and <code>skip_request</code> puts R back at the front of <code>waiting</code>; admission moves on to B (<a class="fref" href="#scheduler-poll-scene">Figure 4</a>). <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:929 · vllm/v1/core/sched/scheduler.py:1300-1305, :1828</span></p>
+      <p>vLLM checks LMCache once per step without waiting: while LMCache prefetches R’s chunks from L2 into L1, R is skipped and B goes ahead; once they are in L1, R gets its 768-token hit and is parked (<a class="fref" href="#scheduler-poll-scene">Figure 4</a>).</p>
       <figure class="scene" id="scheduler-poll-scene" data-pace="3800" aria-label="How vLLM learns about an LMCache hit across scheduler steps">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 330" role="img" aria-label="Swimlanes for the scheduler thread, background reply callbacks and the LMCache server across three scheduler steps: LOOKUP goes out, status queries return None while the prefetch runs, then the hit count arrives and the request is parked">
@@ -540,19 +506,9 @@
         </ol>
         <figcaption>R’s hit across scheduler steps. The scheduler reads only results a callback has stored; the wait lasts as long as the L2 read.</figcaption>
       </figure>
-      <p>Reporting only after the prefetch means a hit is in L1 and locked, so the RETRIEVE never waits on L2. <code>lmcache.mp.nonblocking_lookup_status</code> (default on) keeps checks from waiting; set to false, a check waits for replies in flight. <code>lmcache.mp.mq_timeout</code> defaults to 300 s. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:133-138, :929</span></p>
-      <p class="meta">Paths in this section without a prefix are under <code>lmcache/integration/vllm/</code>.</p>
     </section>
 
-    <section class="sec" id="scheduler-states"><h2>Parking a request with a hit</h2>
-      <p>The copy takes at least one step. R needs blocks now, so the copy has a destination, but not a running slot. On a hit, admission: <span class="src">vllm/v1/core/sched/scheduler.py:1729-1756</span></p>
-      <ol class="flow">
-        <li><p>schedules 0 tokens for R and allocates blocks for its first 1,024;</p></li>
-        <li><p>sets R to <code>WAITING_FOR_REMOTE_KVS</code>, a blocked <code>RequestStatus</code>, <span class="src">vllm/v1/request.py:430</span> and its computed count to 1,024, unread until the load finishes;</p></li>
-        <li><p>skips R into <code>kv_holding_waiting</code>, the queue of waiting requests that hold blocks. <span class="src">scheduler.py:1180-1191, :1829-1830</span></p></li>
-      </ol>
-      <p><code>kv_holding_waiting</code> is drained before <code>waiting</code> every step, so a request holding blocks never sits behind one that cannot get any. <span class="src">scheduler.py:262-266, :1209-1212</span></p>
-      <p>When the load finishes, R’s ID goes into <code>finished_recving_kv_req_ids</code>. <span class="src">scheduler.py:4182-4201</span> Next pass, <code>_handle_blocked_waiting_request</code> adds the blocks to the prefix cache and sets R back to <code>WAITING</code> (or <code>PREEMPTED</code>); R is admitted with 1,024 tokens cached and computes 376 (<a class="fref" href="#scheduler-life">Figure 5</a>). <span class="src">scheduler.py:4143, :4078</span></p>
+    <section class="sec" id="scheduler-states"><h2>Request states on a hit</h2>
       <figure class="scene" id="scheduler-life" data-pace="3600" aria-label="Request states for one request with an L2 hit, from arrival to finish">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 420" role="img" aria-label="State diagram of WAITING, WAITING_FOR_REMOTE_KVS, RUNNING, PREEMPTED and FINISHED, above a bar showing which prompt tokens come from APC, LMCache and prefill">
@@ -691,21 +647,9 @@
         </ol>
         <figcaption>R’s states and where its 1,400 tokens come from. Faint path: preemption.</figcaption>
       </figure>
-      <p><b>Preemption:</b> when <code>running</code> runs out of blocks, vLLM frees a running request’s blocks and puts it at the front of <code>waiting</code> to restart from token 0, with a fresh LMCache lookup and request tracker, so its stored prompt chunks can load again. <span class="src">scheduler.py:2093 · lmcache/integration/vllm/lmcache_mp_connector.py:2350</span></p>
-      <table>
-        <thead><tr><th>Name</th><th>Holds</th><th>Source</th></tr></thead>
-        <tbody>
-          <tr><td><code>waiting</code></td><td>New, skipped and preempted requests</td><td><span class="src">vllm/v1/core/sched/scheduler.py:262</span></td></tr>
-          <tr><td><code>kv_holding_waiting</code></td><td>Waiting requests that already hold KV blocks, such as R while its load runs. Drained first.</td><td><span class="src">:266</span></td></tr>
-          <tr><td><code>async_kv_waiting</code></td><td>Requests that may load KV asynchronously, kept apart only when one of the opt-in load limits is set (see <a href="#scheduler-unused">Scheduler options LMCache does not use</a>)</td><td><span class="src">:269, :3172</span></td></tr>
-          <tr><td><code>finished_recving_kv_req_ids</code></td><td>IDs of loads the workers reported finished (a set)</td><td><span class="src">:294</span></td></tr>
-        </tbody>
-      </table>
     </section>
 
     <section class="sec" id="scheduler-hooks"><h2>The connector hooks</h2>
-      <p>The copy runs on the worker. vLLM drives external KV stores through a <b>KV connector</b>: <b>hooks</b> the scheduler and worker call at fixed points in a step. LMCache implements them in <code>LMCacheMPConnector</code>, one instance on the scheduler and one per worker. vLLM’s own copy of the class is used only if the import from <code>lmcache</code> fails or <code>LMCACHE_USE_UPSTREAM_MP</code> is set, so the installed LMCache is the code that runs. <span class="src">vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py:2317</span></p>
-      <p>For R, the step after parking: <code>build_connector_meta</code> plans a RETRIEVE for tokens 256 to 1,024, and on the worker <code>start_load_kv</code> submits it after the forward pass for the others is launched (<a class="fref" href="#scheduler-tl">Figure 6</a>).</p>
       <figure class="scene" id="scheduler-tl" data-pace="3800" aria-label="One engine step: the connector hooks in order on the scheduler and the worker">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 620" role="img" aria-label="Timeline of one engine step, time flowing down: scheduler hooks on the left, worker hooks on the right">
@@ -832,8 +776,7 @@
         </ol>
         <figcaption>One engine step, time flowing down.</figcaption>
       </figure>
-      <p>Synchronous loads go before the forward, which needs them; an async load is not needed until a later step, so it starts after, off the critical path. <span class="src">vllm/v1/worker/gpu/kv_connector.py:232-236, :276-284</span></p>
-      <p>The overlapping copy is safe: it waits only for GPU work before the bind event, <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1121-1143</span> it writes R’s blocks, which nothing in the batch reads, and it skips the first <code>num_vllm_hit_tokens − start</code> tokens (0 for R, 128 with APC at 384), so shared APC blocks are never overwritten. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:681</span></p>
+      <p>LMCache implements these hooks in <code>LMCacheMPConnector</code>, one instance on the scheduler and one per worker. For R, <code>build_connector_meta</code> plans a RETRIEVE for tokens 256 to 1,024, and <code>start_load_kv</code> submits it after the forward pass for the others is launched; the copy can overlap because it writes only R’s blocks, which nothing else in the batch reads (<a class="fref" href="#scheduler-tl">Figure 6</a>).</p>
       <table>
         <thead><tr><th>Hook</th><th>When vLLM calls it</th><th>What LMCache does</th></tr></thead>
         <tbody>
@@ -855,9 +798,7 @@
     </section>
 
     <section class="sec" id="scheduler-store"><h2>What gets stored</h2>
-      <p><code>build_connector_meta</code> also offers each request’s newly complete chunks as STOREs, submitted in <code>wait_for_save</code>: of the computed, allocated and (by default) prompt tokens not yet counted as stored, as many <b>whole chunks</b> as fit. <span class="src">lmcache/integration/vllm/lmcache_mp_metadata.py:448-460</span></p>
-      <p>R’s 1,024 hit tokens already count as stored. <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1687</span> The 376 new tokens hold one whole chunk, c4 (1,024 to 1,279); the 120-token tail stays on the GPU.</p>
-      <p>A partial chunk is not stored because lookups also end on whole chunks, so it would never be found; <code>lmcache.mp.save_unfull_chunk</code> changes both. Generated tokens are stored only with <code>lmcache.mp.save_decode_cache</code>, so after a preemption they are recomputed (<a class="fref" href="#scheduler-store-fig">Figure 7</a>). <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:899-902</span></p>
+      <p>Each step, every new whole prompt chunk is stored: for R that is c4 (tokens 1,024 to 1,279), while the 120-token tail and generated tokens stay only on the GPU (<a class="fref" href="#scheduler-store-fig">Figure 7</a>).</p>
       <figure class="fig" id="scheduler-store-fig">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 200" role="img" aria-label="A prompt of three full chunks and a partial chunk, followed by generated tokens; only the full prompt chunks are stored by default">
@@ -896,7 +837,6 @@
         </div>
         <figcaption>What is stored by default, drawn with three full chunks and a tail.</figcaption>
       </figure>
-      <p>The chunk size is the server’s <code>--chunk-size</code> (default 256) or a larger <code>lmcache.mp.chunk_size</code>, rounded up to vLLM’s block size. <span class="src">lmcache/v1/multiprocess/config.py:457 · lmcache/integration/vllm/vllm_multi_process_adapter.py:269 · lmcache/integration/vllm/lmcache_mp_metadata.py:453</span></p>
       <table>
         <thead><tr><th>Option (<code>kv_connector_extra_config</code>)</th><th>Default</th><th>Effect</th></tr></thead>
         <tbody>
@@ -911,8 +851,7 @@
     </section>
 
     <section class="sec" id="scheduler-practice"><h2>Latency and hit rate</h2>
-      <p>Each of these changes R’s hit or its <b>time to first token</b> (TTFT).</p>
-      <p><b>A full batch hides waiting requests from LMCache.</b> Admission stops before the lookup, so c2 and c3 leave L2 only when R reaches admission. <code>lmcache.mp.eager_prefetch</code> looks up from <code>on_new_request</code> at arrival instead (<a class="fref" href="#scheduler-practice-fig">Figure 8</a>). <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:1732-1757 · vllm/v1/core/sched/scheduler.py:3468</span></p>
+      <p>A full batch stops admission before the lookup, so R’s L2 prefetch waits for a free slot unless <code>lmcache.mp.eager_prefetch</code> looks up at arrival (<a class="fref" href="#scheduler-practice-fig">Figure 8</a>).</p>
       <figure class="fig" id="scheduler-practice-fig">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 250" role="img" aria-label="Left: with a full running batch, admission stops before LMCache is asked. Right: with eager_prefetch, the lookup is sent when the request arrives">
@@ -973,9 +912,11 @@
         </div>
         <figcaption>A full batch blocks lookups for queued requests; <code>eager_prefetch</code> looks up at arrival.</figcaption>
       </figure>
-      <p><b>Waits cost TTFT, not throughput.</b> A slow lookup or load delays only its own request; slow L2 shows as high TTFT on hits, not fewer tokens per step for others.</p>
-      <p><b>A busy L1 delays lookups.</b> New L2 prefetches start only while in-flight and unread prefetch bytes stay under <code>--l2-prefetch-inflight-watermark</code> (0.5 of L1); past it, lookups answer “not yet” (<a href="prefetch.html">Chapter 3</a>). <span class="src">lmcache/v1/distributed/config.py:1275</span></p>
-      <p><b>Some requests skip LMCache.</b> vLLM forces the hit to 0 when a request wants prompt logprobs, skips the prefix cache, or had a failed load. <span class="src">vllm/v1/request.py:367</span></p>
+      <ul>
+        <li>A slow lookup or load raises only its own request’s TTFT, not other requests’ throughput.</li>
+        <li>When in-flight prefetches pass half of L1 (<code>--l2-prefetch-inflight-watermark</code>), lookups answer “not yet” (<a href="prefetch.html">Chapter 5</a>).</li>
+        <li>vLLM skips LMCache for requests that want prompt logprobs, skip the prefix cache, or had a failed load.</li>
+      </ul>
     </section>
 
     <section class="sec" id="scheduler-fail"><h2>Failures</h2>
@@ -1039,7 +980,7 @@
         </div>
         <figcaption>L2 errors and timeouts become smaller hits or misses. A failed GPU load goes to vLLM’s <code>kv_load_failure_policy</code>, default <code>"fail"</code>. <span class="src">vllm/config/kv_transfer.py:117; lmcache/integration/vllm/vllm_multi_process_adapter.py:310</span></figcaption>
       </figure>
-      <p>L2 reads and their failures: <a href="prefetch.html">Chapter 3</a> and <a href="l2-storage.html">Chapter 11</a>.</p>
+      <p>L2 reads and their failures: <a href="prefetch.html">Chapter 5</a> and <a href="l2-storage.html">Chapter 11</a>.</p>
     </section>
 
     <section class="sec" id="scheduler-unused"><h2>Scheduler options LMCache does not use</h2>
@@ -1053,7 +994,7 @@
           <tr><td><code>supports_transfer_polling</code> <span class="src">vllm/distributed/kv_transfer/kv_connector/v1/base.py:214</span></td><td>Worker polls finished transfers between steps</td><td>LMCache leaves it False.</td></tr>
         </tbody>
       </table>
-      <p>Next: how lookup, retrieve and store messages reach the server, <a href="ipc.html">Chapter 4</a>; what it does with them, <a href="l1.html">Chapter 10</a>.</p>
+      <p>Next: how lookup, retrieve and store messages reach the server, <a href="ipc.html">Chapter 3</a>; what it does with them, <a href="l1.html">Chapter 10</a>.</p>
     </section>
 
 
