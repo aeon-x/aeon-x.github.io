@@ -506,6 +506,13 @@
         </ol>
         <figcaption>R’s hit across scheduler steps. The scheduler reads only results a callback has stored; the wait lasts as long as the L2 read.</figcaption>
       </figure>
+      <p>The wait comes from L2, not L1: an L1 hit is only a table check, while an L2 chunk must first be read into L1, which takes longer than a step.</p>
+      <table>
+        <tr><th>Where a chunk is</th><th>What answering the lookup needs</th><th>Rough time per 32 MiB chunk (estimate)</th></tr>
+        <tr><td>L1 (host DRAM)</td><td>A dict lookup in L1’s object table and a read-lock count, under one lock; no data moves <span class="src">distributed/l1_manager/base.py:325-370</span></td><td>Microseconds</td></tr>
+        <tr><td>L2 file on local NVMe (<code>fs</code>)</td><td>Read the 32 MiB file into L1 (<a href="l2-storage.html">Chapter 11</a>)</td><td>About 5 ms at 7 GB/s</td></tr>
+        <tr><td>L2 remote store</td><td>Fetch 32 MiB over the network</td><td>Several ms or more</td></tr>
+      </table>
     </section>
 
     <section class="sec" id="scheduler-states"><h2>Request states on a hit</h2>
