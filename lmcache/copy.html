@@ -206,8 +206,21 @@
 
     <section class="sec" id="copy-gpu">
       <h2>KV layout on the GPU</h2>
-      <p>All layers share one GPU allocation, each layer a <code>[blocks, tokens, heads, K+V]</code> array in vLLM’s fallback NHD layout, so one page of one layer is a single 64 KiB run; older vLLM, MLA and hybrid models change the shape (<a class="fref" href="#copy-layouts">Figure 2</a>). <span class="src">vllm/v1/worker/utils.py:603-607</span> <span class="src">vllm/v1/kv_cache_layout.py:24-25</span></p>
-      <figure class="fig" id="copy-layouts">
+      <p>All layers share one GPU allocation, and each layer is a <code>[blocks, tokens, heads, K+V]</code> array, vLLM’s default NHD order, so one page of one layer is a single 64 KiB run; other attention types change the shape (<a class="fref" href="#copy-layouts">Figure 2</a>). <span class="src">vllm/v1/worker/utils.py:603-607</span> <span class="src">vllm/v1/attention/backends/utils.py:296</span></p>
+      <table>
+        <tr><th>Short form</th><th>Meaning</th></tr>
+        <tr><td>NHD, HND</td><td>Order inside a page: tokens (N), heads (H), one head’s values (D); HND puts heads first</td></tr>
+        <tr><td>NB, BS</td><td>Pages in the pool; page size (16 tokens)</td></tr>
+        <tr><td>NH, HS</td><td>KV heads (8); values per head (128)</td></tr>
+        <tr><td>K|V</td><td>One head’s key and value vectors, side by side</td></tr>
+        <tr><td>L, T, D</td><td>Layers (32); tokens in a chunk (256); one token’s bytes in one layer (4 KiB)</td></tr>
+        <tr><td>Plane</td><td>A part stored separately: two planes means all K, then all V</td></tr>
+        <tr><td>MHA, GQA</td><td>Multi-head and grouped-query attention: a K and a V per head</td></tr>
+        <tr><td>MLA</td><td>Multi-head latent attention: one compressed latent per token instead of K and V</td></tr>
+        <tr><td>SW, W</td><td>Sliding-window attention; W is the window in tokens</td></tr>
+        <tr><td>Mamba, GDN</td><td>State-space and Gated DeltaNet layers: one recurrent state instead of per-token KV</td></tr>
+        <tr><td>TP</td><td>Tensor parallelism: heads split across GPUs (<a href="#copy-tp">below</a>)</td></tr>
+      </table>      <figure class="fig" id="copy-layouts">
         <div class="stage">
         <svg class="dk" viewBox="0 0 900 360" role="img" aria-label="Four KV layouts and the L1 object each one produces">
           <rect class="grp" x="10" y="10" width="208" height="340" rx="8"/>
@@ -317,13 +330,13 @@
         <figcaption>GPU layout (red) and its L1 object (teal), per family. The object is always <code>[planes, layers, tokens, D]</code>.</figcaption>
       </figure>
       <table>
-        <tr><th>Layout</th><th>What changes in the copy</th><th>Where</th></tr>
-        <tr><td>MHA / GQA on vLLM main</td><td>Rank-4 fused tensor: one plane, D = heads × (K+V). NHD gives format 13, HND gives 12.</td><td><span class="src">common/kv_format/detectors/vllm.py:66-86</span></td></tr>
-        <tr><td>5-D K/V split (older vLLM, FlashInfer layouts)</td><td>K and V are planes 0 and 1: the kernel grid’s x axis is the plane.</td><td><span class="src">detectors/vllm.py:119-127</span> <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:467</span></td></tr>
-        <tr><td>MLA</td><td>One latent row per token. Replicated on every TP rank, so only the keyed rank stores it.</td><td><span class="src">vllm/v1/kv_cache_interface.py:656-667</span> <span class="src">common/group_view.py:115-135</span></td></tr>
-        <tr><td>Hybrid: several KV cache groups</td><td>Each group has its own block table, so STORE carries one block-id list per kernel group. Groups split into object groups by window and recurrent state (<code>--separate-object-groups</code>, default on).</td><td><span class="src">common/kv_layer_groups.py:670-700</span> <span class="src">multiprocess/config.py:595</span></td></tr>
-        <tr><td>Sliding window narrower than a chunk</td><td>Only the last W tokens’ blocks of each chunk are copied; a retrieve reads only the chunks inside the window.</td><td><span class="src">object_group_transfer/planning.py:55-125</span> <span class="src">modules/lmcache_driven_transfer.py:1575</span></td></tr>
-        <tr><td>Mamba / GDN state</td><td>One state block per chunk. A chunk whose blocks are all the null block (id 0 by default) is not stored.</td><td><span class="src">modules/lmcache_driven_transfer.py:116, :1139</span> <span class="src">multiprocess/config.py:465</span></td></tr>
+        <tr><th>Model or layout</th><th>What changes in the copy</th><th>Source</th></tr>
+        <tr><td>Standard attention (MHA, GQA) on vLLM main</td><td>One tensor per layer with K|V packed per head, so one plane. LMCache calls it format 13 (12 if HND).</td><td><span class="src">common/kv_format/detectors/vllm.py:66-86</span></td></tr>
+        <tr><td>K and V in separate tensors (older vLLM, some FlashInfer setups)</td><td>Copied as two planes, K then V.</td><td><span class="src">detectors/vllm.py:119-127</span> <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:467</span></td></tr>
+        <tr><td>MLA</td><td>One latent per token. Every TP rank holds the same copy, so only one rank stores it.</td><td><span class="src">vllm/v1/kv_cache_interface.py:656-667</span> <span class="src">common/group_view.py:115-135</span></td></tr>
+        <tr><td>Hybrid models (several KV cache groups)</td><td>Each group has its own block table, so STORE sends one block-ID list per group, and each kind of layer (full, SW, state) gets its own object (<code>--separate-object-groups</code>, default on).</td><td><span class="src">common/kv_layer_groups.py:670-700</span> <span class="src">multiprocess/config.py:595</span></td></tr>
+        <tr><td>SW smaller than a chunk</td><td>Only the pages of the last W tokens of each chunk are copied; a retrieve reads only the chunks inside the window.</td><td><span class="src">object_group_transfer/planning.py:55-125</span> <span class="src">modules/lmcache_driven_transfer.py:1575</span></td></tr>
+        <tr><td>Mamba, GDN</td><td>One state page per chunk. A chunk whose pages are all the null page (ID 0) is not stored.</td><td><span class="src">modules/lmcache_driven_transfer.py:116, :1139</span> <span class="src">multiprocess/config.py:465</span></td></tr>
       </table>
     </section>
 
