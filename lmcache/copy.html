@@ -725,6 +725,7 @@
         <tr><td>Costs</td><td>SMs and 4 staging slots (128 MiB) <span class="src">platform/devices/cuda/cache_context.py:476</span></td><td>About 0.6 µs of CPU per entry, no GPU memory <span class="src">docs/design/v1/multiprocess/lmcache_driven_transfer_copy_paths.md:425-436</span></td></tr>
         <tr><td>Used when</td><td>Otherwise, any layout</td><td>CUDA ≥ 12.8, token-major layout, ≥ 32 KiB per page per layer <span class="src">object_group_transfer/gpu_dma.py:66-108</span> <span class="src">object_group_transfer/direct_copy.py:41-45</span></td></tr>
       </table>
+      <p id="copy-tp">At TP 4 each GPU holds 2 of the 8 heads and stores its own 8 MiB object for c4 (same hash, its own rank; <a href="l2-storage.html">Chapter 11</a>); its pages are 16 KiB, under the 32 KiB floor, so it uses the kernel path. <span class="src">distributed/api.py:63-93</span> <span class="src">object_group_transfer/direct_copy.py:41-45</span></p>
     </section>
 
 
@@ -824,10 +825,6 @@
       </table>
     </section>
 
-    <section class="sec" id="copy-tp">
-      <h2>Copying with tensor parallelism</h2>
-      <p>At TP 4 each rank copies its own 2 heads into its own object, 8 MiB for c4 with the same hash and a different rank (<a href="l2-storage.html">Chapter 11</a>), and its 16 KiB pages fall under the 32 KiB floor, so it uses the kernel path. <span class="src">distributed/api.py:63-93</span> <span class="src">object_group_transfer/direct_copy.py:41-45</span></p>
-    </section>
 
     <section class="sec" id="copy-cpu">
       <h2>CPU-only hosts</h2>
