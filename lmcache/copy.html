@@ -217,6 +217,7 @@
         <tr><td>Plane</td><td>A part stored separately: two planes means all K, then all V</td></tr>
         <tr><td>MHA, GQA</td><td>Multi-head and grouped-query attention: a K and a V per head</td></tr>
         <tr><td>MLA</td><td>Multi-head latent attention: one compressed latent per token instead of K and V</td></tr>
+        <tr><td>Latent</td><td>MLA’s compressed vector for one token in one layer (576 values in DeepSeek-V3), from which each head’s K and V are recovered at attention time</td></tr>
         <tr><td>SW, W</td><td>Sliding-window attention; W is the window in tokens</td></tr>
         <tr><td>Mamba, GDN</td><td>State-space and Gated DeltaNet layers: one recurrent state instead of per-token KV</td></tr>
         <tr><td>TP</td><td>Tensor parallelism: heads split across GPUs (<a href="#copy-tp">below</a>)</td></tr>
