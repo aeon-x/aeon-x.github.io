@@ -208,6 +208,12 @@
       <h2>KV layout on the GPU</h2>
       <p>All layers share one GPU allocation, and each layer is a <code>[blocks, tokens, heads, K+V]</code> array, vLLM’s default NHD order, so one page of one layer is a single 64 KiB run; other attention types change the shape (<a class="fref" href="#copy-layouts">Figure 2</a>). <span class="src">vllm/v1/worker/utils.py:603-607</span> <span class="src">vllm/v1/attention/backends/utils.py:296</span></p>
       <table>
+        <tr><th>Unit (example model, bf16)</th><th>Holds</th><th>Size</th></tr>
+        <tr><td>One head</td><td>K (128 values), then V (128 values)</td><td>512 B</td></tr>
+        <tr><td>One token’s row</td><td>Heads 0 to 7, one after another: the token’s KV for one layer</td><td>4 KiB</td></tr>
+        <tr><td>One page</td><td>16 token rows</td><td>64 KiB</td></tr>
+      </table>
+      <table>
         <tr><th>Short form</th><th>Meaning</th></tr>
         <tr><td>NHD, HND</td><td>Order inside a page: tokens (N), heads (H), one head’s values (D); HND puts heads first</td></tr>
         <tr><td>NB, BS</td><td>Pages in the pool; page size (16 tokens)</td></tr>
