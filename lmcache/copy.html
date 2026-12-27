@@ -327,7 +327,7 @@
           <text class="sm" x="18" y="592">one object per window; SW keeps the last W</text><text class="sm" x="18" y="608">tokens of each chunk; Mamba: 1 state block</text>
           </svg>
         </div>
-        <figcaption>GPU layout (red) and its L1 object (teal), per family. The object is always <code>[planes, layers, tokens, D]</code>.</figcaption>
+        <figcaption><span aria-hidden="true" style="display:inline-block;width:14px;height:10px;border-radius:2px;border:1.5px solid var(--c1);background:var(--c1-t);vertical-align:-1px"></span> vLLM’s GPU tensor → copied into <span aria-hidden="true" style="display:inline-block;width:14px;height:10px;border-radius:2px;border:1.5px solid var(--c2);background:var(--c2-t);vertical-align:-1px"></span> LMCache’s L1 object, per model type. The object is always <code>[planes, layers, tokens, D]</code>.</figcaption>
       </figure>
       <table>
         <tr><th>Model or layout</th><th>What changes in the copy</th><th>Source</th></tr>
