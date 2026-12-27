@@ -606,6 +606,7 @@
     <section class="sec" id="copy-engines">
       <h2>Kernel copy vs direct copy</h2>
       <p>The kernel path runs LMCache’s own CUDA kernel on the GPU cores (SMs) to gather the pages into a staging buffer, then a built-in CUDA copy moves it to L1; the direct path is the built-in copy alone, one <code>cudaMemcpyBatchAsync</code> that the GPU’s copy engine (its DMA unit) runs straight into L1, so no GPU code runs. The server takes the direct path whenever it can: at 64 KiB per page per layer, c1 to c4 go direct (<a class="fref" href="#copy-paths">Figure 5</a>).</p>
+      <p>Either way, c4 moves as 512 pieces of 64 KiB, one per page per layer (16 pages × 32 layers): on the GPU the pages are scattered over vLLM’s block pool and each layer has its own tensor, while L1 lays them out layer by layer, but inside a piece the 16 token rows are contiguous on both sides.</p>
       <figure class="scene" id="copy-paths" aria-label="Staged kernel path and direct copy path" data-pace="3800">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 400" role="img" aria-label="The kernel path stages through GPU slots; the direct path copies pages straight to pinned host memory">
