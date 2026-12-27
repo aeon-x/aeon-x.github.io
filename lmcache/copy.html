@@ -524,8 +524,8 @@
     </section>
 
     <section class="sec" id="copy-address">
-      <h2>Finding a token on the GPU and in L1</h2>
-      <p>The copy moves whole pages, one 64 KiB run per page per layer, and the server must find each run in two places: on the GPU it needs R’s block table to know which page holds the tokens, while in L1 their position in the chunk is enough. Following one token, 1,100 of R (in c4), in layer 5 shows the math (<a class="fref" href="#copy-addr">Figure 4</a>):</p>
+      <h2>Where a token sits on the GPU and in L1</h2>
+      <p>Before any copy, the server must know where data sits on each side; for one token, 1,100 of R (in c4) in layer 5, the GPU side needs R’s block table, while in L1 the position in the chunk is enough (<a class="fref" href="#copy-addr">Figure 4</a>):</p>
       <table>
         <tr><th></th><th>GPU (vLLM’s layer-5 tensor)</th><th>L1 (c4’s object)</th></tr>
         <tr><td>1</td><td>R’s page: 1,100 // 16 = 68</td><td>Chunk: 1,100 // 256 = 4, so c4</td></tr>
@@ -533,7 +533,7 @@
         <tr><td>3</td><td>Slot in the block: 1,100 % 16 = 12</td><td>Layer 5 starts after 5 × 256 rows</td></tr>
         <tr><td>Row at</td><td>base + 28 × 64 KiB + 12 × 4 KiB</td><td>base + (5 × 256 + 76) × 4 KiB</td></tr>
       </table>
-      <p>Only the GPU side needs a lookup, so a STORE or RETRIEVE sends just block IDs and the server computes the rest. <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:62-135, :153-166</span></p>
+      <p>The copy itself (next sections) moves whole pages, with the same math at slot 0; only the GPU side needs a lookup, so a STORE or RETRIEVE sends just block IDs. <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:62-135, :153-166</span></p>
       <figure class="fig" id="copy-addr">
         <div class="stage">
         <svg class="dk" viewBox="0 0 900 330" role="img" aria-label="Address arithmetic for token 1,100 of R, layer 5">
