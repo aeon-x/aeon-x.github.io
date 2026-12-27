@@ -596,7 +596,7 @@
 
     <section class="sec" id="copy-engines">
       <h2>Kernel copy vs direct copy</h2>
-      <p>The server copies either with a kernel through a GPU staging slot or with one batched copy straight to L1, and takes the direct path whenever it can: at 64 KiB per page per layer, c1 to c4 go direct (<a class="fref" href="#copy-paths">Figure 5</a>).</p>
+      <p>The kernel path runs LMCache’s own CUDA kernel on the GPU cores (SMs) to gather the pages into a staging buffer, then a built-in CUDA copy moves it to L1; the direct path is the built-in copy alone, one <code>cudaMemcpyBatchAsync</code> that the GPU’s copy engine (its DMA unit) runs straight into L1, so no GPU code runs. The server takes the direct path whenever it can: at 64 KiB per page per layer, c1 to c4 go direct (<a class="fref" href="#copy-paths">Figure 5</a>).</p>
       <figure class="scene" id="copy-paths" aria-label="Staged kernel path and direct copy path" data-pace="3800">
         <div class="stage">
           <svg class="dk" viewBox="0 0 900 400" role="img" aria-label="The kernel path stages through GPU slots; the direct path copies pages straight to pinned host memory">
@@ -709,7 +709,9 @@
       </figure>
       <table>
         <tr><th></th><th>Kernel path</th><th>Direct path</th></tr>
-        <tr><td>How</td><td>One kernel gathers every page into a 32 MiB GPU staging slot, then one copy to pinned memory <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:441-473</span></td><td>One <code>cudaMemcpyBatchAsync</code> per chunk: 512 entries of 64 KiB <span class="src">csrc/cuda/mp_mem_kernels.cu:612-725</span></td></tr>
+        <tr><td>Step 1</td><td>LMCache’s kernel gathers c4’s 512 pieces into a 32 MiB GPU staging slot, on the SMs <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:441-473</span></td><td>None: no staging</td></tr>
+        <tr><td>Step 2</td><td>Built-in <code>cudaMemcpyAsync</code> moves the slot to L1, on the copy engine <span class="src">csrc/cuda/mp_mem_kernels.cu:131-232</span></td><td>Built-in <code>cudaMemcpyBatchAsync</code> (CUDA 12.8+) moves all 512 pieces of 64 KiB straight to their places in L1, on the copy engine <span class="src">csrc/cuda/mp_mem_kernels.cu:612-725</span></td></tr>
+        <tr><td>Why staging</td><td>512 separate copies would each pay launch overhead, so the kernel makes one contiguous block</td><td>Not needed: one call takes the list of 512 (source, destination, size) entries</td></tr>
         <tr><td>Costs</td><td>SMs and 4 staging slots (128 MiB) <span class="src">platform/devices/cuda/cache_context.py:476</span></td><td>About 0.6 µs of CPU per entry, no GPU memory <span class="src">docs/design/v1/multiprocess/lmcache_driven_transfer_copy_paths.md:425-436</span></td></tr>
         <tr><td>Used when</td><td>Otherwise, any layout</td><td>CUDA ≥ 12.8, token-major layout, ≥ 32 KiB per page per layer <span class="src">object_group_transfer/gpu_dma.py:66-108</span> <span class="src">object_group_transfer/direct_copy.py:41-45</span></td></tr>
       </table>
