@@ -525,7 +525,7 @@
 
     <section class="sec" id="copy-address">
       <h2>Finding a token on the GPU and in L1</h2>
-      <p>To copy a token, the server must find its 4 KiB row in two places: on the GPU it needs R’s block table to know which page holds it, while in L1 its position in the chunk is enough. For token 1,100 of R in layer 5 (<a class="fref" href="#copy-addr">Figure 4</a>):</p>
+      <p>The copy moves whole pages, one 64 KiB run per page per layer, and the server must find each run in two places: on the GPU it needs R’s block table to know which page holds the tokens, while in L1 their position in the chunk is enough. Following one token, 1,100 of R (in c4), in layer 5 shows the math (<a class="fref" href="#copy-addr">Figure 4</a>):</p>
       <table>
         <tr><th></th><th>GPU (vLLM’s layer-5 tensor)</th><th>L1 (c4’s object)</th></tr>
         <tr><td>1</td><td>R’s page: 1,100 // 16 = 68</td><td>Chunk: 1,100 // 256 = 4, so c4</td></tr>
