@@ -113,6 +113,12 @@ window.SITE_NAV = {
        "num": 13,
        "title": "Design patterns in LMCache MP",
        "blurb": "Plugins, adapters, strategies, two-phase writes and observers: the problem each solves."
+      },
+      {
+       "href": "lmcache/apis.html",
+       "num": 14,
+       "title": "LMCache server APIs",
+       "blurb": "Every gRPC and HTTP call the server answers: lookup, store, retrieve, register, heartbeat, management and the optional services."
       }
      ]
     }
