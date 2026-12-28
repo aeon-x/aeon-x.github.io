@@ -428,7 +428,7 @@
       </figure>
     </section>
 
-    <section class="sec" id="prefetch-policy"><h2>Choosing a source per object</h2>
+    <section class="sec" id="prefetch-policy"><h2>Which tier each chunk loads from</h2>
       <p><code>plan_load</code>, a pure function of the three lock bitmaps, loads each object once: every L1 manager first, then every L2 adapter by index, lowest first rather than first to answer, each taking the still-needed objects it holds; <code>plan_l1_retention</code> then decides per loaded key whether it stays in L1 after the read. <span class="src">distributed/storage_controllers/prefetch_policy.py:68, :168, :280</span></p>
       <table>
         <tr><th><code>--l2-prefetch-policy</code></th><th>Plan</th><th>Loaded chunks after the read</th></tr>
