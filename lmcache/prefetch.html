@@ -96,7 +96,7 @@
       </table>
     </section>
 
-    <section class="sec" id="prefetch-grid"><h2>Request grid and lock maps</h2>
+    <section class="sec" id="prefetch-grid"><h2>What a lookup loads and locks</h2>
       <p>The lookup handler hashes the prompt into chunk keys and hands the chunks after vLLM’s hit to the <code>PrefetchController</code> (one thread per server) as a <code>PrefetchTaskSpec</code>: a grid with a row per object group (layers sharing a memory layout) and KV rank, a column per chunk and one object per <b>cell</b>, so R (TP 1, one group) is 1 row × 4 columns, at most 4 × 32 MiB = 128 MiB to load. <span class="src">multiprocess/modules/lookup.py:513, :575</span> <span class="src">distributed/storage_controllers/prefetch_controller.py:568</span> <span class="src">distributed/api.py:635</span></p>
       <p>The controller keeps one bitmap over the grid per L1 manager or L2 adapter; three kinds always name everything the request holds, so on any error it releases exactly those and reports a zero hit. <span class="src">prefetch_controller.py:14, :437, :1898</span></p>
       <table>
@@ -153,7 +153,7 @@
           <path id="prefetch-h-l2b" class="ln" data-hi="3" d="M440 70C453 70 453 150 466 150" marker-end="url(#ar)"/>
 
           <rect class="grp" data-hi="4" x="220" y="104" width="220" height="142" rx="8"/>
-          <text class="b" x="232" y="124">Request grid</text>
+          <text class="b" x="232" y="124">Chunks to load</text>
           <text class="sm" x="232" y="151">g0</text><text class="sm" x="232" y="177">g1</text>
           <g class="fmute">
             <rect x="256" y="136" width="24" height="20" rx="3"/><rect x="286" y="136" width="24" height="20" rx="3"/><rect x="316" y="136" width="24" height="20" rx="3"/><rect x="346" y="136" width="24" height="20" rx="3"/><rect x="376" y="136" width="24" height="20" rx="3"/><rect x="406" y="136" width="24" height="20" rx="3"/>
@@ -224,7 +224,7 @@
           <text class="mono" x="338" y="132" text-anchor="end" data-show="1-">spec: "prefix", LOCK</text>
 
           <rect class="grp" data-hi="4" x="20" y="142" width="320" height="138" rx="8"/>
-          <text class="b" x="32" y="162">Request grid</text>
+          <text class="b" x="32" y="162">Chunks to load</text>
           <text class="sm" x="32" y="187">g0</text><text class="sm" x="32" y="213">g1</text>
           <g class="fmute">
             <rect x="56" y="172" width="36" height="20" rx="3"/><rect x="100" y="172" width="36" height="20" rx="3"/><rect x="144" y="172" width="36" height="20" rx="3"/><rect x="188" y="172" width="36" height="20" rx="3"/><rect x="232" y="172" width="36" height="20" rx="3"/><rect x="276" y="172" width="36" height="20" rx="3"/>
@@ -376,7 +376,7 @@
     </section>
 
     <section class="sec" id="prefetch-policy"><h2>Choosing a source per cell</h2>
-      <p><code>plan_load</code>, a pure function of the lock maps, loads each cell once: every L1 manager first, then every L2 adapter by index, lowest first rather than first to answer, each taking the still-needed cells it holds; <code>plan_l1_retention</code> then decides per loaded key whether it stays in L1 after the read. <span class="src">distributed/storage_controllers/prefetch_policy.py:68, :168, :280</span></p>
+      <p><code>plan_load</code>, a pure function of the three lock bitmaps, loads each cell once: every L1 manager first, then every L2 adapter by index, lowest first rather than first to answer, each taking the still-needed cells it holds; <code>plan_l1_retention</code> then decides per loaded key whether it stays in L1 after the read. <span class="src">distributed/storage_controllers/prefetch_policy.py:68, :168, :280</span></p>
       <table>
         <tr><th><code>--l2-prefetch-policy</code></th><th>Plan</th><th>Loaded chunks after the read</th></tr>
         <tr><td><code>default</code></td><td>L1 first, then the lowest-indexed L2 adapter</td><td>Stay cached in L1</td></tr>
