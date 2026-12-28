@@ -22,7 +22,7 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 12</div>
+      <div class="kicker">Chapter 11</div>
       <h1>How the GDS L1 keeps KV on NVMe</h1>
       <p class="lede">How an L1 on an NVMe file serves R’s chunks: cuFile reads c1 to c3 straight into GPU memory on parallel streams while the request handler moves on.</p>
       <nav class="onpage" aria-label="On this page"></nav>
@@ -151,7 +151,7 @@
   <div class="band"><div class="wrap">
 
     <section class="sec" id="gds-why"><h2>What a GDS L1 is</h2>
-      <p>A GDS L1 keeps chunks in one preallocated file on an NVMe drive, the slab, instead of host DRAM (<a href="l1.html">Chapter 10</a>), and cuFile DMAs them between the drive and GPU memory with no copy through host memory. The file is truncated at startup, so nothing survives a restart. <span class="src">distributed/l1_manager/gds.py:23 · gpu_connector/gds_backends/cufile.py:2, :84</span> <span class="src">gpu_connector/gds_context.py:10 · gpu_connector/gds_backends/_file.py:13, :41-45</span></p>
+      <p>A GDS L1 keeps chunks in one preallocated file on an NVMe drive, the slab, instead of host DRAM (<a href="l1.html">Chapter 9</a>), and cuFile DMAs them between the drive and GPU memory with no copy through host memory. The file is truncated at startup, so nothing survives a restart. <span class="src">distributed/l1_manager/gds.py:23 · gpu_connector/gds_backends/cufile.py:2, :84</span> <span class="src">gpu_connector/gds_context.py:10 · gpu_connector/gds_backends/_file.py:13, :41-45</span></p>
       <p>In the example, the server’s only L1 is a 400 GiB slab, room for 12,800 chunks of 32 MiB: an earlier request stored c1 to c3 there, R loads them and stores c4 (<a href="journey.html#journey-scenario">Chapter 1</a>).</p>
 <pre><code>lmcache server --chunk-size 256 --eviction-policy LRU \
   --l1-manager '{"type":"GDS","tag":"gds","size_gb":400,
@@ -196,8 +196,8 @@
       </figure>
       <table>
         <tr><th>Layer</th><th>What it does here</th><th>Source</th></tr>
-        <tr><td><code>StorageManager.reserve_write</code></td><td>The write policy picks the L1 for each key (<a href="l1.html#l1-place">Chapter 10</a>).</td><td><span class="src">distributed/storage_manager.py:283</span></td></tr>
-        <tr><td><code>BaseL1Manager.reserve_write</code></td><td>The two-phase write, as for DRAM (<a href="l1.html#l1-life">Chapter 10</a>).</td><td><span class="src">distributed/l1_manager/base.py:487, :568</span></td></tr>
+        <tr><td><code>StorageManager.reserve_write</code></td><td>The write policy picks the L1 for each key (<a href="l1.html#l1-place">Chapter 9</a>).</td><td><span class="src">distributed/storage_manager.py:283</span></td></tr>
+        <tr><td><code>BaseL1Manager.reserve_write</code></td><td>The two-phase write, as for DRAM (<a href="l1.html#l1-life">Chapter 9</a>).</td><td><span class="src">distributed/l1_manager/base.py:487, :568</span></td></tr>
         <tr><td><code>GdsL1Manager</code></td><td>Opens the slab; tags <code>(GDS, LOCAL)</code>.</td><td><span class="src">distributed/l1_manager/gds.py:23, :50, :66</span></td></tr>
         <tr><td><code>GDSL1MemoryManager</code></td><td>An <code>AddressManager</code> over file offsets; no host buffer.</td><td><span class="src">distributed/memory_manager/gds_l1_memory_manager.py:27, :55, :120-127</span></td></tr>
         <tr><td><code>GDSMemoryObject</code></td><td><code>slab_offset</code> and size; the bytes stay in the file.</td><td><span class="src">memory_management.py:703, :717</span></td></tr>

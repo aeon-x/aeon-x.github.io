@@ -510,7 +510,7 @@
       <table>
         <tr><th>Where a chunk is</th><th>What answering the lookup needs</th><th>Rough time per 32 MiB chunk (estimate)</th></tr>
         <tr><td>L1 (host DRAM)</td><td>A dict lookup in L1’s object table and a read-lock count, under one lock; no data moves <span class="src">distributed/l1_manager/base.py:325-370</span></td><td>Microseconds</td></tr>
-        <tr><td>L2 file on local NVMe (<code>fs</code>)</td><td>Read the 32 MiB file into L1 (<a href="l2-storage.html">Chapter 11</a>)</td><td>About 5 ms at 7 GB/s</td></tr>
+        <tr><td>L2 file on local NVMe (<code>fs</code>)</td><td>Read the 32 MiB file into L1 (<a href="l2-storage.html">Chapter 10</a>)</td><td>About 5 ms at 7 GB/s</td></tr>
         <tr><td>L2 remote store</td><td>Fetch 32 MiB over the network</td><td>Several ms or more</td></tr>
       </table>
     </section>
@@ -987,7 +987,7 @@
         </div>
         <figcaption>L2 errors and timeouts become smaller hits or misses. A failed GPU load goes to vLLM’s <code>kv_load_failure_policy</code>, default <code>"fail"</code>. <span class="src">vllm/config/kv_transfer.py:117; lmcache/integration/vllm/vllm_multi_process_adapter.py:310</span></figcaption>
       </figure>
-      <p>L2 reads and their failures: <a href="prefetch.html">Chapter 5</a> and <a href="l2-storage.html">Chapter 11</a>.</p>
+      <p>L2 reads and their failures: <a href="prefetch.html">Chapter 5</a> and <a href="l2-storage.html">Chapter 10</a>.</p>
     </section>
 
     <section class="sec" id="scheduler-unused"><h2>Scheduler options LMCache does not use</h2>
@@ -1001,7 +1001,7 @@
           <tr><td><code>supports_transfer_polling</code> <span class="src">vllm/distributed/kv_transfer/kv_connector/v1/base.py:214</span></td><td>Worker polls finished transfers between steps</td><td>LMCache leaves it False.</td></tr>
         </tbody>
       </table>
-      <p>Next: how lookup, retrieve and store messages reach the server, <a href="ipc.html">Chapter 3</a>; what it does with them, <a href="l1.html">Chapter 10</a>.</p>
+      <p>Next: how lookup, retrieve and store messages reach the server, <a href="ipc.html">Chapter 3</a>; what it does with them, <a href="l1.html">Chapter 9</a>.</p>
     </section>
 
 

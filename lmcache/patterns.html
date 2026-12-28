@@ -22,7 +22,7 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 13</div>
+      <div class="kicker">Chapter 12</div>
       <h1>Design patterns in LMCache MP</h1>
       <p class="lede">Where a new backend, policy or server feature plugs into the LMCache server in multiprocess (MP) mode, followed with chunk c4 of request R from <a href="journey.html">Chapter 1</a>.</p>
       <nav class="onpage" aria-label="On this page"></nav>
@@ -181,8 +181,8 @@
         <tr><td>vLLM connector</td><td><code>LMCacheMPConnector</code> drives a scheduler adapter (lookups) and a worker adapter (KV transfer) that talk to the server over gRPC <span class="src">lmcache/integration/vllm/lmcache_mp_connector.py:630 · vllm_multi_process_adapter.py:607, :1346</span></td><td>Not covered here (<a href="scheduler.html">Chapter 2</a>)</td></tr>
         <tr><td>Server modules</td><td>Answer gRPC requests; c4’s STORE goes to <code>LMCacheDrivenTransferModule</code> <span class="src">multiprocess/modules/lmcache_driven_transfer.py:984</span></td><td><code>DiscoverableModule</code>: <a href="#patterns-plugin">Adding a server feature</a></td></tr>
         <tr><td><code>StorageManager</code></td><td>A facade over the L1 managers, L2 adapters and controllers; the transfer module calls only its <code>reserve_write</code> and <code>finish_write</code> <span class="src">distributed/storage_manager.py:127, :285, :349</span></td><td>Nothing; every tier passes through it, so it is 1,844 lines</td></tr>
-        <tr><td>L1 managers</td><td>CPU-side memory: DRAM, Device-DAX or GDS (GPUDirect Storage) (<a href="l1.html">Chapter 10</a>); the default write policy gives a full chunk to the first L1, R’s only one, DRAM <span class="src">distributed/storage_controllers/write_policy.py:103</span></td><td><code>BaseL1Manager</code>: <a href="#patterns-twophase">Two-phase write in L1</a></td></tr>
-        <tr><td>L2 adapters</td><td>Disk, object stores, key-value stores or peers (<a href="l2-storage.html">Chapter 11</a>)</td><td><code>L2AdapterInterface</code>: <a href="#patterns-adapter">Adding an L2 backend</a></td></tr>
+        <tr><td>L1 managers</td><td>CPU-side memory: DRAM, Device-DAX or GDS (GPUDirect Storage) (<a href="l1.html">Chapter 9</a>); the default write policy gives a full chunk to the first L1, R’s only one, DRAM <span class="src">distributed/storage_controllers/write_policy.py:103</span></td><td><code>BaseL1Manager</code>: <a href="#patterns-twophase">Two-phase write in L1</a></td></tr>
+        <tr><td>L2 adapters</td><td>Disk, object stores, key-value stores or peers (<a href="l2-storage.html">Chapter 10</a>)</td><td><code>L2AdapterInterface</code>: <a href="#patterns-adapter">Adding an L2 backend</a></td></tr>
         <tr><td>Controllers</td><td>Store, prefetch and eviction controllers move data between tiers (<a href="prefetch.html">Chapter 5</a>)</td><td>Policies: <a href="#patterns-strategy">Changing a policy</a></td></tr>
         <tr><td>Coordinator (optional)</td><td>A FastAPI process that servers register with, heartbeat to and post cache events to; it keeps a key directory for the fleet <span class="src">mp_coordinator/http_apis/instances_api.py:40, :83 · events_api.py:24 · directory_api.py:42</span></td><td><code>DurableComponent</code> for state that survives a restart</td></tr>
       </table>
@@ -667,7 +667,7 @@
         <tr><td>Prefetch</td><td><code>prefetch:&lt;request id&gt;</code></td><td>If R and R′ both load c2, each stages its own copy; <code>finish_write_and_reserve_read</code> admits and read-locks in one step, the first admit wins and the other copy is freed, so both read one object <span class="src">storage_controllers/prefetch_controller.py:94 · l1_manager/base.py:658, :704</span></td></tr>
       </table>
       <h3>Subclasses supply the memory</h3>
-      <p><code>BaseL1Manager</code> holds the state machine and each medium subclass (<code>DramL1Manager</code>, <code>DevDaxL1Manager</code>, <code>GdsL1Manager</code>, <code>ShadowL1Manager</code>) supplies its memory pool, <code>backend_type</code> and <code>get_memory_tags</code>, close to a <b>template method</b>; <a href="l1.html">Chapter 10</a> has the full state machine. <span class="src">distributed/l1_manager/base.py:149 · l1_manager/dram.py:16 · l1_manager/shadow.py:44</span></p>
+      <p><code>BaseL1Manager</code> holds the state machine and each medium subclass (<code>DramL1Manager</code>, <code>DevDaxL1Manager</code>, <code>GdsL1Manager</code>, <code>ShadowL1Manager</code>) supplies its memory pool, <code>backend_type</code> and <code>get_memory_tags</code>, close to a <b>template method</b>; <a href="l1.html">Chapter 9</a> has the full state machine. <span class="src">distributed/l1_manager/base.py:149 · l1_manager/dram.py:16 · l1_manager/shadow.py:44</span></p>
     </section>
 
     <section class="sec" id="patterns-threads"><h2>Listeners and threads</h2>

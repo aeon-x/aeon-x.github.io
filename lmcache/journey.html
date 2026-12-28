@@ -382,14 +382,14 @@
         <li>A lookup handler hashes the chunks, touches c0 for LRU without locking it, and hands the PrefetchController a "prefix", LOCK request for c1 to c4. <a href="prefetch.html">Chapter 5</a></li>
         <li>Under the 0.5 watermark, the controller read-locks c1, the one chunk in L1, so it cannot be evicted. <a href="prefetch.html">Chapter 5</a></li>
         <li>fs has c1, c2 and c3. Plan: c1 from L1, c2 and c3 from fs. c4 is nowhere, so the prefix stops there. <a href="prefetch.html">Chapter 5</a></li>
-        <li>fs reads c2 and c3 into staged L1 space on its own thread; they become cached, read-locked objects. The hit is published: 1,024. <a href="l2-storage.html">Chapter 11</a></li>
+        <li>fs reads c2 and c3 into staged L1 space on its own thread; they become cached, read-locked objects. The hit is published: 1,024. <a href="l2-storage.html">Chapter 10</a></li>
         <li>The next poll gets 1,024; 768 tokens load asynchronously. Blocks are allocated, R is parked as WAITING_FOR_REMOTE_KVS, and the plan carries a RETRIEVE. <a href="scheduler.html">Chapter 2</a></li>
         <li>After the forward pass for other requests launches, the worker sends Retrieve with block IDs and an 81-byte event handle. The server copies c1 to c3 into R's blocks, then releases the read locks. <a href="ipc.html">Chapter 3</a>, <a href="copy.html">Chapter 4</a></li>
         <li>The load is reported done. The blocks join vLLM's prefix cache and R runs with 376 tokens left: c4 and the tail. <a href="scheduler.html">Chapter 2</a></li>
         <li>The forward pass prefills c4 and the tail and samples the first token. Only c4 is stored; the tail is not, by default. <a href="scheduler.html">Chapter 2</a></li>
-        <li>wait_for_save sends Store for c4 and returns. The server waits on the worker's event, stages an L1 buffer, copies c4, and finish_write admits it. <a href="l1.html">Chapter 10</a>, <a href="copy.html">Chapter 4</a></li>
-        <li>The StoreController read-locks c4; the default store policy sends it to fs, which writes a temp file and renames it. c4 stays in L1. <a href="l2-storage.html">Chapter 11</a></li>
-        <li>Later, past 0.8 L1 usage, an eviction pass drops 20% of the tracked keys, least recently used first, skipping locked ones. What leaves L1 is still in fs. <a href="l1.html">Chapter 10</a></li>
+        <li>wait_for_save sends Store for c4 and returns. The server waits on the worker's event, stages an L1 buffer, copies c4, and finish_write admits it. <a href="l1.html">Chapter 9</a>, <a href="copy.html">Chapter 4</a></li>
+        <li>The StoreController read-locks c4; the default store policy sends it to fs, which writes a temp file and renames it. c4 stays in L1. <a href="l2-storage.html">Chapter 10</a></li>
+        <li>Later, past 0.8 L1 usage, an eviction pass drops 20% of the tracked keys, least recently used first, skipping locked ones. What leaves L1 is still in fs. <a href="l1.html">Chapter 9</a></li>
       </ol>
       <figcaption>R's whole journey on one map.</figcaption>
       </figure>

@@ -22,7 +22,7 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 10</div>
+      <div class="kicker">Chapter 9</div>
       <h1>How L1 stages, locks and evicts chunks</h1>
       <p class="lede">How L1 hides half-written chunks, keeps chunks alive while they are read, places them across several L1s and evicts them, followed with the chunks of R, the request from Chapter 1.</p>
       <nav class="onpage" aria-label="On this page"></nav>
@@ -320,7 +320,7 @@
     </section>
 
     <section class="sec" id="l1-media"><h2>L1 types</h2>
-      <p><code>BaseL1Manager</code> holds the state machine above; a subclass only builds its medium’s allocator and declares <b>memory tags</b>, such as <code>(DRAM, LOCAL)</code>, which L2 adapters use to pick an L1 (<a class="fref" href="#l1-media-fig">Figure 3</a>). <span class="src">distributed/l1_manager/base.py:149</span> In the figure, CXL is Compute Express Link memory, Device-DAX maps it for direct access (DAX), and GDS is GPUDirect Storage, which moves data between an NVMe file and GPU memory (<a href="gds.html">Chapter 12</a>).</p>
+      <p><code>BaseL1Manager</code> holds the state machine above; a subclass only builds its medium’s allocator and declares <b>memory tags</b>, such as <code>(DRAM, LOCAL)</code>, which L2 adapters use to pick an L1 (<a class="fref" href="#l1-media-fig">Figure 3</a>). <span class="src">distributed/l1_manager/base.py:149</span> In the figure, CXL is Compute Express Link memory, Device-DAX maps it for direct access (DAX), and GDS is GPUDirect Storage, which moves data between an NVMe file and GPU memory (<a href="gds.html">Chapter 11</a>).</p>
       <figure class="fig" id="l1-media-fig">
         <div class="stage scroll">
           <svg class="dk" viewBox="0 0 900 270" style="min-width:600px" role="img" aria-label="Four L1 subclasses share BaseL1Manager and differ only in where the bytes live">

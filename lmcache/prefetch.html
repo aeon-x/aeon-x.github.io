@@ -750,7 +750,7 @@ free - lookup reserve &gt;= request</code></pre>
         <tr><td><code>--eviction-ratio</code></td><td>0.2</td><td>Share of tracked keys (a count, not bytes) evicted per round</td></tr>
         <tr><td>Touch order</td><td>Chunk-major</td><td>Every row’s c1, then every row’s c2; LRU applies touches in reverse, so c1 is the most recent and no group is stripped whole</td></tr>
         <tr><td><code>--l1-read-ttl-seconds</code></td><td>300</td><td>Read locks expire, so a client that never reads cannot pin L1 <span class="src">distributed/config.py:1196</span></td></tr>
-        <tr><td><code>--l1-write-ttl-seconds</code></td><td>600</td><td>Staging write locks expire; the buffer can be reclaimed and the load fails (<a href="l1.html#l1-locks">Chapter 10</a>) <span class="src">distributed/config.py:1202</span></td></tr>
+        <tr><td><code>--l1-write-ttl-seconds</code></td><td>600</td><td>Staging write locks expire; the buffer can be reclaimed and the load fails (<a href="l1.html#l1-locks">Chapter 9</a>) <span class="src">distributed/config.py:1202</span></td></tr>
         <tr><td>L2 pins</td><td>Per adapter</td><td><code>fs</code> keeps none: a file deleted between lookup and load becomes a miss <span class="src">distributed/l2_adapters/fs_l2_adapter.py:388</span></td></tr>
         <tr><td>Affinity L1</td><td>One per adapter</td><td>Bound at startup to the first L1 matching its memory-tag preferences (local DRAM, then local CXL); loads land there even if the request may not read it <span class="src">distributed/storage_controllers/utils.py:414</span></td></tr>
       </table>

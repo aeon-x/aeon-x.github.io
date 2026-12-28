@@ -73,12 +73,6 @@ window.SITE_NAV = {
        "num": 8,
        "title": "LMCache inside SGLang",
        "blurb": "How one tree subclass connects SGLang to LMCache: lookup, load and store, agreed across ranks."
-      },
-      {
-       "href": "lmcache/sglang-choose.html",
-       "num": 9,
-       "title": "HiCache or LMCache",
-       "blurb": "HiCache or LMCache: what each keeps where, what LMCache refuses, and how to plug in another cache."
       }
      ]
     },
@@ -87,19 +81,19 @@ window.SITE_NAV = {
      "pages": [
       {
        "href": "lmcache/l1.html",
-       "num": 10,
+       "num": 9,
        "title": "How L1 stages, locks and evicts chunks",
        "blurb": "Two-phase writes, read locks, TTLs, placement and eviction in the server's own memory."
       },
       {
        "href": "lmcache/l2-storage.html",
-       "num": 11,
+       "num": 10,
        "title": "How LMCache keeps KV in L2 storage",
        "blurb": "How chunks are named, written through, evicted and protected in L2."
       },
       {
        "href": "lmcache/gds.html",
-       "num": 12,
+       "num": 11,
        "title": "How the GDS L1 keeps KV on NVMe",
        "blurb": "An L1 on an NVMe file: cuFile reads chunks into GPU slots on four streams, off the request handler."
       }
@@ -110,15 +104,26 @@ window.SITE_NAV = {
      "pages": [
       {
        "href": "lmcache/patterns.html",
-       "num": 13,
+       "num": 12,
        "title": "Design patterns in LMCache MP",
        "blurb": "Plugins, adapters, strategies, two-phase writes and observers: the problem each solves."
       },
       {
        "href": "lmcache/apis.html",
-       "num": 14,
+       "num": 13,
        "title": "LMCache server APIs",
        "blurb": "Every gRPC and HTTP call the server answers: lookup, store, retrieve, register, heartbeat, management and the optional services."
+      }
+     ]
+    },
+    {
+     "title": "LMCache compared",
+     "pages": [
+      {
+       "href": "lmcache/sglang-choose.html",
+       "num": 14,
+       "title": "LMCache vs SGLang HiCache",
+       "blurb": "HiCache or LMCache: what each keeps where, what LMCache refuses, and how to plug in another cache."
       }
      ]
     }

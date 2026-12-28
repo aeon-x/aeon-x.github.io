@@ -22,7 +22,7 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 14</div>
+      <div class="kicker">Chapter 13</div>
       <h1>LMCache server APIs</h1>
       <p class="lede">Every call the LMCache server answers, over gRPC for engines and HTTP for operators, with the calls request R makes from <a href="journey.html">Chapter 1</a>.</p>
       <nav class="onpage" aria-label="On this page"></nav>
@@ -261,7 +261,7 @@
         <tr><td><code>POST /cache/prefetches</code> · <code>GET /cache/prefetches/{id}</code></td><td>Warm prefetch from L2 to L1 by keys or tokens (202 with an ID), then poll it (<a href="prefetch.html">Chapter 5</a>) <span class="src">multiprocess/http_apis/cache_api.py:107, :138</span></td></tr>
         <tr><td><code>POST /cache/clear</code></td><td>Clears L1; <code>force</code> also clears locked objects <span class="src">multiprocess/http_apis/cache_api.py:170</span></td></tr>
         <tr><td><code>POST /cache/checksums</code></td><td>MD5 of GPU KV blocks per chunk, to verify copies <span class="src">multiprocess/http_apis/cache_api.py:314</span></td></tr>
-        <tr><td><code>PUT</code> · <code>GET</code> · <code>DELETE /quota/{salt}</code>, <code>GET /quota</code></td><td>Per-tenant L2 quotas; soft, enforced by eviction (<a href="l2-storage.html">Chapter 11</a>) <span class="src">multiprocess/http_apis/quota_api.py:3-11, :67</span></td></tr>
+        <tr><td><code>PUT</code> · <code>GET</code> · <code>DELETE /quota/{salt}</code>, <code>GET /quota</code></td><td>Per-tenant L2 quotas; soft, enforced by eviction (<a href="l2-storage.html">Chapter 10</a>) <span class="src">multiprocess/http_apis/quota_api.py:3-11, :67</span></td></tr>
         <tr><td><code>/reconfigure/{backend}/l2/…</code> · <code>/reconfigure/dax/l1/…</code></td><td>Status, add, remove or resize an L2 adapter or a Device-DAX L1 at runtime <span class="src">multiprocess/http_apis/reconfigure_api.py:153, :167</span> <span class="src">multiprocess/http_apis/l1_reconfigure_api.py:110-171</span></td></tr>
         <tr><td><code>GET /metrics</code></td><td>Prometheus metrics; <code>POST /metrics/reset</code> does nothing <span class="src">multiprocess/http_apis/common/metrics_api.py:11, :20</span></td></tr>
         <tr><td><code>GET /loglevel</code></td><td>Lists or reads logger levels, and sets one when <code>level</code> is given <span class="src">multiprocess/http_apis/common/loglevel_api.py:13</span></td></tr>

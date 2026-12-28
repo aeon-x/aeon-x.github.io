@@ -22,7 +22,7 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 11</div>
+      <div class="kicker">Chapter 10</div>
       <h1>How LMCache keeps KV in L2 storage</h1>
       <p class="lede">How LMCache names, writes, bounds and protects KV below host memory, followed with chunks c2 to c4 of R, the request from Chapter 1, on local disk.</p>
       <nav class="onpage" aria-label="On this page"></nav>
@@ -32,7 +32,7 @@
   <div class="band"><div class="wrap">
 
     <section class="sec" id="l2-storage-object"><h2>Object name in L2</h2>
-      <p><b>L2</b> is the tier below L1 (<a href="l1.html">Chapter 10</a>): a local disk, an object store, a key-value server or a peer; R’s setup has one L2 backend, <code>fs</code>, which writes files to a local directory (<a href="journey.html#journey-scenario">the scenario</a>). There is no index: every backend derives the object’s name from the chunk’s <code>ObjectKey</code> (L1’s key) with one shared codec, so any server finds c4 from the prompt alone (<a class="fref" href="#l2-key">Figure 1</a>). <span class="src">distributed/key_codec.py:44, :104</span></p>
+      <p><b>L2</b> is the tier below L1 (<a href="l1.html">Chapter 9</a>): a local disk, an object store, a key-value server or a peer; R’s setup has one L2 backend, <code>fs</code>, which writes files to a local directory (<a href="journey.html#journey-scenario">the scenario</a>). There is no index: every backend derives the object’s name from the chunk’s <code>ObjectKey</code> (L1’s key) with one shared codec, so any server finds c4 from the prompt alone (<a class="fref" href="#l2-key">Figure 1</a>). <span class="src">distributed/key_codec.py:44, :104</span></p>
       <figure class="fig" id="l2-key">
         <div class="stage">
           <svg class="dk" viewBox="0 0 920 410" role="img" aria-label="The six ObjectKey fields line up with the segments of the storage key and of the fs file name; a name over 255 bytes is replaced by a hash; kv_rank packs four 8-bit fields">
@@ -509,7 +509,7 @@
       </figure>
 
       <h3>Store budget</h3>
-      <p>Read-locked objects cannot be evicted, so the controller submits only while in-flight stores lock under <code>trigger_watermark × (1 − eviction_ratio)</code> of L1, 0.8 × (1 − 0.2) = 64% by default: 12.8 GiB, about 409 chunks of 32 MiB, in <a href="l1.html">Chapter 10</a>’s 20 GiB L1. Past it, chunks wait in the queue unlocked. <span class="src">store_controller.py:692</span></p>
+      <p>Read-locked objects cannot be evicted, so the controller submits only while in-flight stores lock under <code>trigger_watermark × (1 − eviction_ratio)</code> of L1, 0.8 × (1 − 0.2) = 64% by default: 12.8 GiB, about 409 chunks of 32 MiB, in <a href="l1.html">Chapter 9</a>’s 20 GiB L1. Past it, chunks wait in the queue unlocked. <span class="src">store_controller.py:692</span></p>
 
       <h3>Store policy</h3>
       <p><code>--l2-store-policy</code> picks the adapters for each chunk and whether L1 keeps it; no policy looks at reuse or size, so c4 costs 32 MiB per adapter whether or not anyone reuses it (<a class="fref" href="#l2-policies">Figure 5</a>). <span class="src">distributed/config.py:1255 · store_policy.py:38</span></p>
