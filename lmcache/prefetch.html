@@ -96,8 +96,61 @@
       </table>
     </section>
 
+    <section class="sec" id="prefetch-keys"><h2>Chunk keys and rows</h2>
+      <p>The server stores a chunk’s KV as one or more <b>objects</b>, each named by an <code>ObjectKey</code>: the chunk’s hash plus which rank and which group of layers the object holds. <span class="src">distributed/api.py:333-360</span> <span class="src">common/identity.py:49</span></p>
+      <table>
+        <tr><th>Key field</th><th>What it is</th><th>R’s c1</th></tr>
+        <tr><td><code>chunk_hash</code></td><td>A hash (blake3) of the chunk’s 256 tokens chained with the hash before it, so c1’s hash also covers c0 <span class="src">multiprocess/modules/lookup.py:100-112</span></td><td>h1</td></tr>
+        <tr><td><code>model_name</code></td><td>The model, since each model has its own KV</td><td>The example model</td></tr>
+        <tr><td><code>kv_rank</code></td><td>Which tensor-parallel (TP) rank’s heads the object holds</td><td>Rank 0 of 1</td></tr>
+        <tr><td><code>object_group_id</code></td><td>Which <b>object group</b>: layers that share one KV layout, such as the full-attention and the sliding-window layers of a hybrid model</td><td>0, the only group</td></tr>
+        <tr><td><code>cache_salt</code></td><td>Optional tenant label</td><td>None</td></tr>
+      </table>
+      <p>The keys of one KV rank and object group form a <b>row</b>, with one key per chunk, so a chunk has one key in each row (<a class="fref" href="#prefetch-keys-fig">Figure 1</a>). <a href="l2-storage.html#l2-storage-object">Chapter 10</a> shows how a key becomes a file name. <span class="src">distributed/api.py:205-218, :635-655</span></p>
+      <figure class="fig narrow" id="prefetch-keys-fig">
+        <svg viewBox="0 0 480 236" role="img" aria-label="Chunk hashes h0 to h4 are chained: each hash covers its chunk and every chunk before it. At TP 2 each chunk has two keys, one per KV rank, so the keys form two rows of five">
+          <text class="sm" x="20" y="30">chunk hash</text>
+          <text class="mono" x="138" y="30" text-anchor="middle">h0</text>
+          <text class="b" x="138" y="62" text-anchor="middle">c0</text>
+          <text class="mono" x="210" y="30" text-anchor="middle">h1</text>
+          <path class="ln" d="M152 26 L194 26" marker-end="url(#ar)"/>
+          <text class="b" x="210" y="62" text-anchor="middle">c1</text>
+          <text class="mono" x="282" y="30" text-anchor="middle">h2</text>
+          <path class="ln" d="M224 26 L266 26" marker-end="url(#ar)"/>
+          <text class="b" x="282" y="62" text-anchor="middle">c2</text>
+          <text class="mono" x="354" y="30" text-anchor="middle">h3</text>
+          <path class="ln" d="M296 26 L338 26" marker-end="url(#ar)"/>
+          <text class="b" x="354" y="62" text-anchor="middle">c3</text>
+          <text class="mono" x="426" y="30" text-anchor="middle">h4</text>
+          <path class="ln" d="M368 26 L410 26" marker-end="url(#ar)"/>
+          <text class="b" x="426" y="62" text-anchor="middle">c4</text>
+          <text class="sm" x="20" y="104">rank 0</text>
+          <rect class="bx l1" x="110" y="78" width="56" height="40" rx="7"/><text class="sm mono" x="138" y="103" text-anchor="middle">h0·r0</text>
+          <rect class="bx l1" x="182" y="78" width="56" height="40" rx="7"/><text class="sm mono" x="210" y="103" text-anchor="middle">h1·r0</text>
+          <rect class="bx l1" x="254" y="78" width="56" height="40" rx="7"/><text class="sm mono" x="282" y="103" text-anchor="middle">h2·r0</text>
+          <rect class="bx l1" x="326" y="78" width="56" height="40" rx="7"/><text class="sm mono" x="354" y="103" text-anchor="middle">h3·r0</text>
+          <rect class="bx l1" x="398" y="78" width="56" height="40" rx="7"/><text class="sm mono" x="426" y="103" text-anchor="middle">h4·r0</text>
+          <text class="sm" x="20" y="160">rank 1</text>
+          <rect class="bx l1" x="110" y="134" width="56" height="40" rx="7"/><text class="sm mono" x="138" y="159" text-anchor="middle">h0·r1</text>
+          <rect class="bx l1" x="182" y="134" width="56" height="40" rx="7"/><text class="sm mono" x="210" y="159" text-anchor="middle">h1·r1</text>
+          <rect class="bx l1" x="254" y="134" width="56" height="40" rx="7"/><text class="sm mono" x="282" y="159" text-anchor="middle">h2·r1</text>
+          <rect class="bx l1" x="326" y="134" width="56" height="40" rx="7"/><text class="sm mono" x="354" y="159" text-anchor="middle">h3·r1</text>
+          <rect class="bx l1" x="398" y="134" width="56" height="40" rx="7"/><text class="sm mono" x="426" y="159" text-anchor="middle">h4·r1</text>
+          <text class="sm" x="20" y="214">Each box is one key, so one stored object: same chunk hash, different rank.</text>
+        </svg>
+        <figcaption>Keys for five chunks at TP 2: one row per KV rank, one key per chunk in each row.</figcaption>
+      </figure>
+      <table>
+        <tr><th>Setup</th><th>Rows</th><th>Keys per chunk</th></tr>
+        <tr><td>R: TP 1, one object group</td><td>1</td><td>1</td></tr>
+        <tr><td>TP 4: each rank holds its own heads</td><td>4</td><td>4</td></tr>
+        <tr><td>MLA (multi-head latent attention) at TP 8: every rank holds the same KV</td><td>1, stored by rank 0, read by all 8</td><td>1</td></tr>
+        <tr><td>Hybrid model, two object groups, TP 1</td><td>2</td><td>2</td></tr>
+      </table>
+    </section>
+
     <section class="sec" id="prefetch-grid"><h2>What a lookup loads and locks</h2>
-      <p>The lookup handler hashes R’s prompt into chunk keys and sends the ones after vLLM’s own hit to the <code>PrefetchController</code> (one thread per server) as a <code>PrefetchTaskSpec</code>. The keys come in rows, one row per KV rank and object group (layers that share a memory layout), so a chunk has one key in each row; each key names one stored <b>object</b>. R has one row, so one key per chunk, c1 to c4: at most 4 × 32 MiB = 128 MiB to load. <span class="src">multiprocess/modules/lookup.py:513, :575</span> <span class="src">distributed/storage_controllers/prefetch_controller.py:568</span> <span class="src">distributed/api.py:635</span></p>
+      <p>The lookup handler hashes R’s prompt into chunk keys and sends the rows of keys after vLLM’s own hit to the <code>PrefetchController</code> (one thread per server) as a <code>PrefetchTaskSpec</code>. R has one row, c1 to c4: at most 4 × 32 MiB = 128 MiB to load. <span class="src">multiprocess/modules/lookup.py:513, :575</span> <span class="src">distributed/storage_controllers/prefetch_controller.py:568</span> <span class="src">distributed/api.py:635</span></p>
       <p>The controller keeps one bitmap over those keys per L1 manager or L2 adapter; three kinds always name everything the request holds, so on any error it releases exactly those and reports a zero hit. <span class="src">prefetch_controller.py:14, :437, :1898</span></p>
       <table>
         <tr><th>Map</th><th>One per</th><th>Cells it marks</th></tr>
