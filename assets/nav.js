@@ -124,6 +124,12 @@ window.SITE_NAV = {
        "num": 14,
        "title": "LMCache vs SGLang HiCache",
        "blurb": "HiCache or LMCache: what each keeps where, what LMCache refuses, and how to plug in another cache."
+      },
+      {
+       "href": "lmcache/vs-mooncake.html",
+       "num": 15,
+       "title": "LMCache vs Mooncake",
+       "blurb": "A token-aware cache server beside the engine against a keyed memory pool across nodes, and Mooncake as LMCache's L2."
       }
      ]
     }
