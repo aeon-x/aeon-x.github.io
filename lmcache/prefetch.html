@@ -171,7 +171,7 @@
     </section>
 
     <section class="sec" id="prefetch-path"><h2>Phases of one prefetch</h2>
-      <p>A prefetch runs seven phases, from waiting for L1 room to publishing the hit, and drops every object after a failed reservation or load, since vLLM uses only a contiguous prefix (<a class="fref" href="#prefetch-hero">Figure 2</a> runs them on a made-up request with two object groups and two L2 adapters). <span class="src">prefetch_controller.py:1536, :1549, :1825</span></p>
+      <p>A prefetch runs seven phases, from waiting for L1 room to publishing the hit, and drops every object after a failed reservation or load, since vLLM uses only a contiguous prefix (<a class="fref" href="#prefetch-hero">Figure 2</a> runs them on a made-up request with two object groups, rows g0 and g1 (<a href="#prefetch-keys">Chunk keys and rows</a>), and two L2 adapters). <span class="src">prefetch_controller.py:1536, :1549, :1825</span></p>
       <figure class="scene" id="prefetch-hero" aria-label="The path of one prefetch request" data-pace="3800">
       <div class="stage">
         <svg class="dk" viewBox="0 0 640 430" role="img" aria-label="A lookup from vLLM goes to the PrefetchController, which locks L1 hits, asks two L2 adapters, plans which source loads each object, reserves L1 staging, loads, and publishes a hit that vLLM then retrieves into GPU memory">
@@ -358,7 +358,7 @@
         <li><span>Finish: re-plan on the L1 locks, touch in chunk order, publish 5 chunks (2 from L1, 3 from L2).</span></li>
         <li><span>vLLM’s next poll gets the hit. RETRIEVE copies the locked chunks from L1 to the GPU, never waiting on L2.</span></li>
       </ol>
-        <figcaption>One prefetch with two object groups and two L2 adapters: 5 chunks, 2 from L1 and 3 from L2.</figcaption>
+        <figcaption>One prefetch with two object groups (g0 and g1, one row of keys each) and two L2 adapters: 5 chunks, 2 from L1 and 3 from L2.</figcaption>
       </figure>
       <table>
         <tr><th>Phase</th><th>What happens</th><th>For R</th></tr>
