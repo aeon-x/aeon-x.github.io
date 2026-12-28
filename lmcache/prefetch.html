@@ -441,7 +441,6 @@
 
     <section class="sec" id="prefetch-fetching"><h2>Fetching policies</h2>
       <p>vLLM can use only a contiguous prefix while other callers need other shapes, so each request sets a <b>fetching policy</b> that picks objects from the combined L1 and L2 found map (<a class="fref" href="#prefetch-fetch">Figure 4</a>); R’s <code>"prefix"</code> cuts its one row at c4. <span class="src">distributed/api.py:36</span></p>
-      <p><code>"full"</code> and <code>"whole_chunk"</code> plan nothing for sliding-window rows: without the prefix rule nothing says which chunks a window needs. <span class="src">prefetch_policy.py:259</span></p>
       <figure class="scene" id="prefetch-fetch" aria-label="Fetching policies on one found map" data-pace="4200">
         <div class="stage">
           <svg class="dk" viewBox="0 0 780 240" role="img" aria-label="Three object groups by eight chunks; the prefix, full and whole_chunk policies each select a different set of objects">
@@ -510,7 +509,7 @@
             <g data-show="1"><text class="b" x="536" y="70">What was found</text><text class="sm" x="536" y="94">22 objects across L1 and L2.</text><text class="sm" x="536" y="112">Dashed: no tier has it.</text></g>
             <g data-show="2"><text class="b mono" x="536" y="70">"prefix"</text><text class="sm" x="536" y="94">Engine lookups. Loads 12 objects:</text><text class="sm" x="536" y="112">c0 to c3, where every group hits.</text><text class="sm" x="536" y="130">L1 and L2 hits mix freely.</text></g>
             <g data-show="3"><text class="b mono" x="536" y="70">"full"</text><text class="sm" x="536" y="94">Warm prefetch, P2P. Loads all</text><text class="sm" x="536" y="112">22 found objects; groups are</text><text class="sm" x="536" y="130">independent.</text></g>
-            <g data-show="4"><text class="b mono" x="536" y="70">"whole_chunk"</text><text class="sm" x="536" y="94">CacheBlend sparse leg. Loads 18:</text><text class="sm" x="536" y="112">a chunk only if every group has it.</text><text class="sm" x="536" y="130">c4, c5 cost no L2 read.</text></g>
+            <g data-show="4"><text class="b mono" x="536" y="70">"whole_chunk"</text><text class="sm" x="536" y="94">CacheBlend non-prefix. Loads 18:</text><text class="sm" x="536" y="112">a chunk only if every group has it.</text><text class="sm" x="536" y="130">c4, c5 cost no L2 read.</text></g>
             <g transform="translate(96 214)"><rect class="fl1" x="0" y="0" width="18" height="14" rx="3"/><text class="sm" x="24" y="12">found in L1</text><rect class="fl2" x="110" y="0" width="18" height="14" rx="3"/><text class="sm" x="134" y="12">found in L2</text><rect class="ln" x="230" y="0" width="18" height="14" rx="3"/><text class="sm" x="254" y="12">selected</text></g>
           </svg>
 <svg class="ph" viewBox="0 0 360 284" role="img" aria-label="Three object groups by eight chunks; the prefix, full and whole_chunk policies each select a different set of objects">
@@ -578,7 +577,7 @@
 <g data-show="1"><text class="b" x="24" y="190">What was found</text><text class="sm" x="24" y="210">22 objects across L1 and L2.</text><text class="sm" x="24" y="226">Dashed: no tier has it.</text></g>
 <g data-show="2"><text class="b mono" x="24" y="190">"prefix"</text><text class="sm" x="24" y="210">Engine lookups. Loads 12 objects:</text><text class="sm" x="24" y="226">c0 to c3, where every group hits.</text><text class="sm" x="24" y="242">L1 and L2 hits mix freely.</text></g>
 <g data-show="3"><text class="b mono" x="24" y="190">"full"</text><text class="sm" x="24" y="210">Warm prefetch, P2P. Loads all</text><text class="sm" x="24" y="226">22 found objects; groups are</text><text class="sm" x="24" y="242">independent.</text></g>
-<g data-show="4"><text class="b mono" x="24" y="190">"whole_chunk"</text><text class="sm" x="24" y="210">CacheBlend sparse leg. Loads 18:</text><text class="sm" x="24" y="226">a chunk only if every group has it.</text><text class="sm" x="24" y="242">c4, c5 cost no L2 read.</text></g>
+<g data-show="4"><text class="b mono" x="24" y="190">"whole_chunk"</text><text class="sm" x="24" y="210">CacheBlend non-prefix. Loads 18:</text><text class="sm" x="24" y="226">a chunk only if every group has it.</text><text class="sm" x="24" y="242">c4, c5 cost no L2 read.</text></g>
 <g transform="translate(10 264)"><rect class="fl1" x="0" y="0" width="18" height="14" rx="3"/><text class="sm" x="24" y="12">found in L1</text><rect class="fl2" x="116" y="0" width="18" height="14" rx="3"/><text class="sm" x="140" y="12">found in L2</text><rect class="ln" x="232" y="0" width="18" height="14" rx="3"/><text class="sm" x="256" y="12">selected</text></g>
 </svg>
         </div>
@@ -586,10 +585,17 @@
           <li><span>The found map: 3 groups × 8 chunks, each object in L1, in L2 or nowhere. Group 0 misses c4 and group 1 misses c5: 22 of 24 found.</span></li>
           <li><span><code>"prefix"</code> (engine lookups): tiers combined, cut at the first miss in any group (c4): 3 × 4 = 12 objects; the other 10 are released. An L2 prefix can continue with L1 chunks; sliding-window and recurrent groups need only their last few chunks.</span></li>
           <li><span><code>"full"</code> (warm prefetch, P2P): all 22 found objects. Rows are independent, so group 0’s c5 loads.</span></li>
-          <li><span><code>"whole_chunk"</code> (CacheBlend sparse leg): only chunks every group has, since a blended chunk needs all its groups: 6 × 3 = 18 objects.</span></li>
+          <li><span><code>"whole_chunk"</code> (CacheBlend’s non-prefix match): only chunks every group has, since a blended chunk needs all its groups: 6 × 3 = 18 objects.</span></li>
         </ol>
         <figcaption>One found map under the three fetching policies: 12, 22 and 18 objects.</figcaption>
       </figure>
+      <table>
+        <tr><th>Policy</th><th>Caller</th><th>What it loads</th></tr>
+        <tr><td><code>"prefix"</code></td><td>Engine lookups from vLLM and SGLang (<code>Lookup</code>), and CacheBlend’s prefix part <span class="src">multiprocess/modules/blend/lookup.py:454</span></td><td>Chunks up to the first miss in any row: the engine can use only a prefix</td></tr>
+        <tr><td><code>"full"</code></td><td>Warm prefetch (<code>POST /cache/prefetches</code>, <a href="apis.html#api-http">Chapter 13</a>) and a peer server’s P2P lookup <span class="src">multiprocess/warm_prefetch.py:92</span> <span class="src">multiprocess/modules/p2p_controller.py:348</span></td><td>Every found object, gaps included: warm prefetch fills L1 ahead of time, and the peer picks what to use</td></tr>
+        <tr><td><code>"whole_chunk"</code></td><td>CacheBlend’s non-prefix match (<code>CbUnifiedLookup</code>) <span class="src">multiprocess/modules/blend/lookup.py:236</span></td><td>Only chunks every object group has, anywhere in the prompt: a blended chunk needs all its groups</td></tr>
+      </table>
+      <p><code>"full"</code> and <code>"whole_chunk"</code> plan nothing for sliding-window rows: without the prefix rule nothing says which chunks a window needs. <span class="src">prefetch_policy.py:259</span></p>
     </section>
 
     <section class="sec" id="prefetch-lock"><h2>LOCK and NO_LOCK</h2>
@@ -730,7 +736,7 @@ free - lookup reserve &gt;= request</code></pre>
           <li><span>A’s worst case is 25% of L1; with 15% staging and 20% unread prefetch-locked, 60% is over 0.5. A waits, and B too: the queue is FIFO and only the head is checked.</span></li>
           <li><span>vLLM reads earlier results; prefetch-locked drops to 5%. 45% fits and free L1 covers A, so A starts its L2 lookup.</span></li>
           <li><span>A’s worst case now counts as lookup reserve. B would make 55%, so it waits.</span></li>
-          <li><span>A <code>HIGH</code> request has its own queue; no <code>NORMAL</code> one starts while it waits. CacheBlend’s sparse leg uses it with <code>held_bytes</code>, so it does not wait on its own prefix’s locks.</span></li>
+          <li><span>A <code>HIGH</code> request has its own queue; no <code>NORMAL</code> one starts while it waits. CacheBlend’s non-prefix match uses it with <code>held_bytes</code>, so it does not wait on its own prefix’s locks.</span></li>
           <li><span>D needs 70%, over the watermark. With nothing in flight or prefetch-locked in that L1, the head starts anyway, fails some staging and gets a shorter hit.</span></li>
         </ol>
         <figcaption>Admission against one L1, watermark 0.5. Sizes are illustrative percentages of L1.</figcaption>
