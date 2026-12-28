@@ -97,7 +97,7 @@
     </section>
 
     <section class="sec" id="prefetch-grid"><h2>What a lookup loads and locks</h2>
-      <p>The lookup handler hashes R’s prompt into chunk keys and sends the ones after vLLM’s own hit to the <code>PrefetchController</code> (one thread per server) as a <code>PrefetchTaskSpec</code>. The keys come in rows: one row per KV rank and object group (layers that share a memory layout), one key per chunk, each key naming one stored <b>object</b>. R has one row of 4 keys, c1 to c4: at most 4 × 32 MiB = 128 MiB to load. <span class="src">multiprocess/modules/lookup.py:513, :575</span> <span class="src">distributed/storage_controllers/prefetch_controller.py:568</span> <span class="src">distributed/api.py:635</span></p>
+      <p>The lookup handler hashes R’s prompt into chunk keys and sends the ones after vLLM’s own hit to the <code>PrefetchController</code> (one thread per server) as a <code>PrefetchTaskSpec</code>. The keys come in rows, one row per KV rank and object group (layers that share a memory layout), so a chunk has one key in each row; each key names one stored <b>object</b>. R has one row, so one key per chunk, c1 to c4: at most 4 × 32 MiB = 128 MiB to load. <span class="src">multiprocess/modules/lookup.py:513, :575</span> <span class="src">distributed/storage_controllers/prefetch_controller.py:568</span> <span class="src">distributed/api.py:635</span></p>
       <p>The controller keeps one bitmap over those keys per L1 manager or L2 adapter; three kinds always name everything the request holds, so on any error it releases exactly those and reports a zero hit. <span class="src">prefetch_controller.py:14, :437, :1898</span></p>
       <table>
         <tr><th>Map</th><th>One per</th><th>Cells it marks</th></tr>
