@@ -14,6 +14,7 @@ How the site is built (plain static files, no build step):
 - `assets/site.css` and `assets/site.js` are shared by every page: the shell (top bar with one tab
   per guide, folding sidebar with a filter box, on-page links, prev/next, light/dark switch) and the
   components (scenes, copy buttons, tables, phone fit). A page holds only its own content.
+- `assets/i18n.js` and `assets/zh/` hold the Chinese version (phase 4b).
 - `assets/nav.js` is the site map: guides, their parts (sidebar groups) and pages, with chapter
   numbers and blurbs. The tabs, sidebar, prev/next, overview cards and home cards are drawn from it.
   A page that is not in it gets no sidebar entry.
@@ -139,6 +140,18 @@ page" rail. Don't add dark bands, oversized type or decorative colour to a page.
   `figure.narrow`, which caps it at 560 px; otherwise its text renders far too large on desktop.
 - Anything wider than about 500 units gets two drawings in one `.stage`: `svg.dk` for desktop and
   `svg.ph` (360 units wide, laid out vertically) for phones, with the same steps and ids suffixed `-m`.
+
+## Phase 4b: the Chinese text
+
+Every page has a Chinese version, switched by the button in the top bar. Don't copy the HTML: write
+`assets/zh/<slug>/<page>.js` (`ZH.page = { "English piece": "中文", ... }`) and add new titles, blurbs and part
+names to `assets/zh/nav.js`. `check.cjs <page> --missing` prints the exact keys to translate.
+- `{0}` in a key is a child kept as is (code, a file reference); `{1|words}` is one whose words are
+  translated. Keep every placeholder once; reorder them freely. `0` as the value means "same in Chinese".
+- Follow the terms the existing files use (chunk, token, prefill, KV cache stay English; lookup 查找, store 存入,
+  retrieve 取回, evict 淘汰, page 页, block 块, slot 槽位, lock 锁, adapter 适配器, server 服务器).
+- Diagram labels must be no wider than the English: one Chinese character is about two Latin letters.
+- An edited English sentence loses its translation until its key and value are updated.
 
 ## Phase 5: check, then publish
 

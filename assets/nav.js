@@ -54,7 +54,7 @@ window.SITE_NAV = {
        "href": "lmcache/sglang.html",
        "num": null,
        "title": "SGLang overview",
-       "blurb": "What changes when the engine is SGLang: no connector, one radix-tree subclass, and the words used in chapters 6 to 9."
+       "blurb": "What changes when the engine is SGLang: no connector, one radix-tree subclass, and the words used in chapters 6 to 8."
       },
       {
        "href": "lmcache/sglang-journey.html",
