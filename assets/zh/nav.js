@@ -45,7 +45,7 @@ ZH.shell = {
 "Why a hit is reported only once every chunk is locked in L1, and how L2 loads get there.": "为什么要等每个 chunk 都在 L1 中锁定才报告命中，以及 L2 的数据怎么加载上来。",
 "LMCache with SGLang": "LMCache 配合 SGLang",
 "SGLang overview": "SGLang 总览",
-"What changes when the engine is SGLang: no connector, one radix-tree subclass, and the words used in chapters 6 to 9.": "引擎换成 SGLang 后有什么不同：没有连接器，只有一个 radix 树子类，以及后面几章用到的术语。",
+"What changes when the engine is SGLang: no connector, one radix-tree subclass, and the words used in chapters 6 to 8.": "引擎换成 SGLang 后有什么不同：没有连接器，只有一个 radix 树子类，以及后面几章用到的术语。",
 "One SGLang request, every hop": "一个 SGLang 请求的完整旅程",
 "One 1,100-token request through SGLang with LMCache: which tier serves what, and what is stored. Start here.": "一个 1,100 token 的请求如何经过 SGLang 和 LMCache：哪一层提供什么，最后存下什么。从这里开始。",
 "How SGLang's radix cache works": "SGLang 的 radix cache 如何工作",

@@ -40,7 +40,7 @@ ZH.page = {
 "After prefill, the subclass stores c3, the one new full chunk, but not the tail. Chapter 8.": "prefill 之后，子类存入 c3，也就是唯一新产生的完整 chunk；尾部不存。见第 8 章。",
 "The server writes c3 to L2 in the background, as in Chapter 10.": "服务器在后台把 c3 写入 L2，和第 10 章所讲的一样。",
 "Four chapters": "四章内容",
-"Chapter 6 follows one request end to end, 7 explains SGLang's tree, 8 the integration, and 9 compares it with HiCache. The LMCache server is the one Part 1 and Part 3 explain.": "第 6 章跟着一个请求从头走到尾，第 7 章讲 SGLang 的树，第 8 章讲集成，第 14 章把它与 HiCache 对比。LMCache 服务器就是第 1 部分和第 3 部分所讲的那个。",
+"Chapter 6 follows one request end to end, 7 explains SGLang's tree, 8 the integration, and 14 compares it with HiCache. The LMCache server is the one Part 1 and Part 3 explain.": "第 6 章跟着一个请求从头走到尾，第 7 章讲 SGLang 的树，第 8 章讲集成，第 14 章把它与 HiCache 对比。LMCache 服务器就是第 1 部分和第 3 部分所讲的那个。",
 "Words you'll meet": "常用术语",
 "SGLang's prefix cache: a tree of token runs whose nodes hold KV slots. vLLM's APC, as a tree.": "SGLang 的前缀缓存：一棵由 token 片段组成的树，节点里存着 KV 槽位。相当于树形的 vLLM APC。",
 "Page": "页（Page）",
