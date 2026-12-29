@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>HiCache or LMCache · LMCache explained</title>
+<title>LMCache vs SGLang HiCache · LMCache explained</title>
 <meta name="description" content="SGLang&#x27;s own tiers, HiCache, and the LMCache path answer the same tree hooks: what each keeps where, how one request fares under each, what LMCache refuses to run with, and the pattern any external cache can follow.">
 <script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -22,8 +22,8 @@
 <main id="main">
 <div class="ch-hero band"><div class="wrap">
     <div>
-      <div class="kicker">Chapter 9</div>
-      <h1>HiCache or LMCache</h1>
+      <div class="kicker">Chapter 14</div>
+      <h1>LMCache vs SGLang HiCache</h1>
       <p class="lede">SGLang's own tier, HiCache, against LMCache: what each keeps where, how R fares under each, and which features rule LMCache out.</p>
       <nav class="onpage" aria-label="On this page"></nav>
     </div>
@@ -78,11 +78,15 @@
         <tr><th></th><th>HiCache</th><th>LMCache</th></tr>
         <tr><td>Host memory owner</td><td>The SGLang process: private to one instance</td><td>The LMCache server process</td></tr>
         <tr><td>Survives an SGLang restart</td><td>Host tier no; storage only if the backend persists</td><td>Yes: the server keeps running</td></tr>
-        <tr><td>Shared across instances</td><td>Only through storage, if configured to span them</td><td id="choose-unconfirmed">Any instance connected to the same server <i>(inferred, not run)</i></td></tr>
+        <tr><td>Shared across instances</td><td>Only through storage, if configured to span them; the host tier is private even on one node</td><td id="choose-unconfirmed">Any instance connected to the same server <i>(inferred, not run)</i></td></tr>
         <tr><td>Unit stored</td><td>Pages of <code>--page-size</code>; R: up to the tree’s 1,088 tokens</td><td>Full 256-token chunks only; R: c0 to c3, never the 76-token tail (<a href="sglang-journey.html#journey-save">Chapter 6</a>)</td></tr>
         <tr><td>Slow storage</td><td>Prefetch stops at the deadline; R waits at most 1.17 s</td><td>R waits in the queue until the server answers (<a href="sglang-journey.html#journey-wait">Chapter 6</a>)</td></tr>
         <tr><td>Load into GPU</td><td>Layer by layer, overlapped with compute</td><td>One retrieve; the forward stream waits for all of it (<a href="sglang-integration.html#integration-load">Chapter 8</a>)</td></tr>
-        <tr><td>Storage backends</td><td>SGLang’s own list</td><td>LMCache’s L2 adapters: file system, S3, Valkey, Mooncake, NIXL, peer-to-peer and more</td></tr>
+        <tr><td>Engines</td><td>SGLang only</td><td>vLLM, SGLang and TensorRT-LLM against one server (<a href="apis.html#api-doors">Chapter 13</a>)</td></tr>
+        <tr><td>Storage key</td><td>Chained SHA-256 per page, with the model and TP rank; <code>--hicache-storage-key-scheme unified</code> drops the rank so different TP layouts share objects <span class="src">mem_cache/utils.py:96-102</span> <span class="src">mem_cache/hicache_storage.py:1010-1042</span> <span class="src">mem_cache/hicache_key_scheme.py:15-42</span></td><td>Chained hash per 256-token chunk, computed by the server (<a href="l2-storage.html#l2-storage-object">Chapter 10</a>)</td></tr>
+        <tr><td>Writes to storage</td><td>After each GPU-to-host backup, a background thread writes the pages to storage <span class="src">mem_cache/unified_radix_cache.py:2942-2957</span> <span class="src">managers/cache_controller.py:1807-1855</span></td><td>The server writes L1 objects to L2 in the background (<a href="l1.html#l1-store">Chapter 9</a>)</td></tr>
+        <tr><td>Eviction</td><td>GPU and host by the tree’s policy (<code>--radix-eviction-policy lru</code>); storage by each backend <span class="src">mem_cache/unified_radix_cache.py:2305-2315</span></td><td>L1 by the server’s policy (<a href="l1.html#l1-evict">Chapter 9</a>), L2 by each adapter (<a href="l2-storage.html#l2-storage-evict">Chapter 10</a>)</td></tr>
+        <tr><td>Storage backends</td><td>SGLang’s own list of 16: <code>file</code>, <code>mooncake</code>, <code>hf3fs</code>, <code>nixl</code>, <code>aibrix</code> and more; LMCache is not one of them <span class="src">mem_cache/storage/backend_factory.py:216-235</span></td><td>LMCache’s L2 adapters: file system, S3, Valkey, Mooncake, NIXL, peer-to-peer and more</td></tr>
       </table>
       <p class="src">docs/docs/advanced_features/hicache_design.mdx:19, :61, :148 · mem_cache/storage/lmcache/README.md:32 · lmcache/v1/distributed/l2_adapters/ · mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:232, :892 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1157</p>
     </section>

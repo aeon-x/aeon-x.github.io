@@ -194,7 +194,7 @@
       <ol class="caps">
         <li>STORE carries c4’s 16 block ids and an event handle, no KV bytes.</li>
         <li>The copy stream waits on vLLM’s event, so it reads the pages only after the forward pass wrote them.</li>
-        <li><code>reserve_write</code> returns an empty, write-locked L1 object (<a href="l1.html">Chapter 10</a>).</li>
+        <li><code>reserve_write</code> returns an empty, write-locked L1 object (<a href="l1.html">Chapter 9</a>).</li>
         <li>One gather reads every layer: block-table entry <i>i</i> fills tokens 16<i>i</i> to 16<i>i</i>+15.</li>
         <li>Bytes land in pinned memory, directly or through a GPU staging slot.</li>
         <li>A callback runs <code>finish_write</code>; the server replies with its done event. vLLM keeps the pages until it fires.</li>
@@ -529,7 +529,7 @@
       <h3>Chunk size is a multiple of page size</h3>
       <p>A page can’t belong to two objects, so the chunk size must be a multiple of the page size: the client rounds it up, and registration and the kernel check it. <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:306, :1646-1655</span> <span class="src">csrc/cuda/mp_mem_kernels_detail.cuh:449-452</span></p>
       <h3>Unfull chunks</h3>
-      <p>R’s 120-token tail is stored only with an unfull-chunk L1 (<a href="l1.html">Chapter 10</a>); its object keeps the full layout, and the kernel skips the missing front blocks. <span class="src">object_group_transfer/unfull_chunk.py:146, :213-216</span></p>
+      <p>R’s 120-token tail is stored only with an unfull-chunk L1 (<a href="l1.html">Chapter 9</a>); its object keeps the full layout, and the kernel skips the missing front blocks. <span class="src">object_group_transfer/unfull_chunk.py:146, :213-216</span></p>
     </section>
 
     <section class="sec" id="copy-address">
@@ -726,7 +726,7 @@
         <tr><td>Used when</td><td>Otherwise, any layout</td><td>CUDA ≥ 12.8, token-major layout, ≥ 32 KiB per page per layer <span class="src">object_group_transfer/gpu_dma.py:66-108</span> <span class="src">object_group_transfer/direct_copy.py:41-45</span></td></tr>
       </table>
       <h3 id="copy-tp">With tensor parallelism</h3>
-      <p>At TP 4 each GPU holds 2 of the 8 heads and stores its own 8 MiB object for c4 (same hash, its own rank; <a href="l2-storage.html">Chapter 11</a>); its pages are 16 KiB, under the 32 KiB floor, so it uses the kernel path. <span class="src">distributed/api.py:63-93</span> <span class="src">object_group_transfer/direct_copy.py:41-45</span></p>
+      <p>At TP 4 each GPU holds 2 of the 8 heads and stores its own 8 MiB object for c4 (same hash, its own rank; <a href="l2-storage.html">Chapter 10</a>); its pages are 16 KiB, under the 32 KiB floor, so it uses the kernel path. <span class="src">distributed/api.py:63-93</span> <span class="src">object_group_transfer/direct_copy.py:41-45</span></p>
     </section>
 
 

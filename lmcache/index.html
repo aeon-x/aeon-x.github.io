@@ -24,7 +24,7 @@
 <div class="band"><div class="wrap hero">
 <div>
 <h1>How LMCache keeps, moves and reloads the KV cache</h1>
-<p class="lede">LMCache multiprocess mode, where the inference engine hands its KV cache to a separate LMCache server, followed one request at a time: with vLLM in Part 1, with SGLang in Part 2. Part 3 covers storage backends; Part 4 reads LMCache's own code: its design and interfaces.</p>
+<p class="lede">LMCache multiprocess mode, where the inference engine hands its KV cache to a separate LMCache server, followed one request at a time: with vLLM in Part 1, with SGLang in Part 2. Part 3 covers storage backends; Part 4 reads LMCache's own code: its design and interfaces; Part 5 compares LMCache with other KV cache stores.</p>
 <div class="chips">
 <span class="chip"><b style="background:var(--gpu)"></b>GPU memory</span>
 <span class="chip"><b style="background:var(--l1)"></b>L1: host memory</span>
@@ -111,8 +111,8 @@
 <li>The scheduler asks the server how much of the prompt is cached. Chapter 2.</li>
 <li>The lookup prefetches chunks found only in L2 into L1. Chapter 5.</li>
 <li>The worker sends block numbers; the server copies cached chunks into the GPU blocks over CUDA IPC. Chapters 3 and 4.</li>
-<li>After the forward pass, the server copies the new KV from the GPU into L1. Chapters 4 and 10.</li>
-<li>In the background, the store controller writes L1 objects to L2; eviction frees L1. Chapter 11.</li>
+<li>After the forward pass, the server copies the new KV from the GPU into L1. Chapters 4 and 9.</li>
+<li>In the background, the store controller writes L1 objects to L2; eviction frees L1. Chapter 10.</li>
 </ol>
 </figure>
 </div></div>
@@ -121,15 +121,18 @@
 <div class="parthead"><h2>Part 1 · LMCache with vLLM</h2><span>Chapters 1 to 5</span></div>
 <p>Chapter 1 follows one request end to end; chapters 2 to 5 take one hop each.</p>
 <div class="toc" data-part="0"></div>
-<div class="parthead"><h2>Part 2 · LMCache with SGLang</h2><span>Chapters 6 to 9</span></div>
+<div class="parthead"><h2>Part 2 · LMCache with SGLang</h2><span>Chapters 6 to 8</span></div>
 <p>SGLang has no connector: a subclass of its radix tree answers the hooks of SGLang's tiered cache. New to SGLang? Start with the <a href="sglang.html">SGLang overview</a>.</p>
 <div class="toc" data-part="1"></div>
-<div class="parthead"><h2>Part 3 · Storage backends</h2><span>Chapters 10 to 12</span></div>
+<div class="parthead"><h2>Part 3 · Storage backends</h2><span>Chapters 9 to 11</span></div>
 <p>Where the server keeps KV: L1 in its own memory, L2 below it, and the GDS L1 on NVMe.</p>
 <div class="toc" data-part="2"></div>
-<div class="parthead"><h2>Part 4 · Code, design and interfaces</h2><span>Chapter 13</span></div>
+<div class="parthead"><h2>Part 4 · Code, design and interfaces</h2><span>Chapters 12 and 13</span></div>
 <p>How the server's code is built: the interfaces where a backend, policy or feature plugs in.</p>
 <div class="toc" data-part="3"></div>
+<div class="parthead"><h2>Part 5 · LMCache compared</h2><span>Chapters 14 and 15</span></div>
+<p>LMCache next to other KV cache stores: what each keeps where, and how they combine.</p>
+<div class="toc" data-part="4"></div>
 </div></div>
 
 <div class="band"><div class="wrap">
@@ -148,7 +151,7 @@
 </dl>
 </div></div>
 
-<footer class="band"><div class="wrap"><p>Written from the source of LMCache (<code>dev</code>, <code>0eb1f77</code>) and vLLM (<code>main</code>, <code>0e2881a</code>). Notes marked “Not confirmed” were read from code but not run.<br>Chapters 6 to 9: written from the source of SGLang (<code>main</code>, <code>17e1daa</code>) and LMCache (<code>dev</code>, <code>4089b52</code>). Nothing here was run: there was no GPU. Notes marked “Not confirmed” are read from code and could not be checked.<br>Chapter 12: written from the source of LMCache (<code>dev</code>, <code>c44fcd0</code>).</p></div></footer>
+<footer class="band"><div class="wrap"><p>Written from the source of LMCache (<code>dev</code>, <code>0eb1f77</code>) and vLLM (<code>main</code>, <code>0e2881a</code>). Notes marked “Not confirmed” were read from code but not run.<br>Chapters 6 to 8 and 14: written from the source of SGLang (<code>main</code>, <code>17e1daa</code>) and LMCache (<code>dev</code>, <code>4089b52</code>). Nothing here was run: there was no GPU. Notes marked “Not confirmed” are read from code and could not be checked.<br>Chapter 11: written from the source of LMCache (<code>dev</code>, <code>c44fcd0</code>).</p></div></footer>
 </main>
 </div>
 <div id="scrim"></div>

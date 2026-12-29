@@ -24,8 +24,8 @@ Files in this folder:
 - `check.cjs`: QA. `node .claude/skills/new-guide/check.cjs [pages or dirs] --shots --out <dir>`;
   with no page it checks every page of the site.
 
-The reference is `lmcache/`: chapters 1 to 5 (vLLM), 6 to 9 (SGLang), 10 to 12 (storage backends)
-and 13 (code, design and interfaces), 15 to 100 KB each. Grep (`grep -n '<h2>' lmcache/*.html`) and
+The reference is `lmcache/`: chapters 1 to 5 (vLLM), 6 to 8 (SGLang), 9 to 11 (storage backends),
+12 and 13 (code, design and interfaces) and 14 to 15 (comparisons), 15 to 100 KB each. Grep (`grep -n '<h2>' lmcache/*.html`) and
 read line ranges to copy a pattern you need.
 
 ## Phase 1: agree the scope (ask, don't guess)

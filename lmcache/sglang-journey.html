@@ -254,7 +254,7 @@
         <tr><td>Retire the load</td><td>The flow is removed once the load is also collected (<a href="#journey-finish">Finish</a>) <span class="src">:772</span></td></tr>
         <tr><td>Range</td><td><code>_submit_store</code>: end 1,088 floored to 1,024 (no tail), capped at what every rank still holds (all of it), start where LMCache's copy ends (768) <span class="src">:892, :898, :906, :913, :921 · lmcache/integration/sglang/unified_lmcache_mp_connector.py:1252</span></td></tr>
         <tr><td>STORE</td><td>768 to 1,024: c3, 16 pages from the tree's path, not R's row. The node at 1,024 is locked first: the server copies after the call returns, and reused pages would give c3's key another request's KV. <span class="src">:943, :956, :981</span></td></tr>
-        <tr><td>Server</td><td>Copies c3 into L1 and by default writes it through to <code>fs</code> (<a href="l2-storage.html#l2-storage-write">Chapter 11</a>); R's stored end becomes 1,024 <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:1397</span></td></tr>
+        <tr><td>Server</td><td>Copies c3 into L1 and by default writes it through to <code>fs</code> (<a href="l2-storage.html#l2-storage-write">Chapter 10</a>); R's stored end becomes 1,024 <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:1397</span></td></tr>
       </table>
     </section>
 
@@ -277,7 +277,7 @@
         <tr><td>c0 to c3 all on the GPU</td><td>At TP 1, no LOOKUP is sent. <span class="src">lmcache/integration/sglang/unified_lmcache_mp_connector.py:849</span></td></tr>
         <tr><td>The server is down</td><td>The heartbeat marks it unhealthy: lookups answer 0, stores are skipped, R is prefilled from 384 (<a href="sglang-integration.html#integration-fail">Chapter 8</a>).</td></tr>
         <tr><td>No room for 24 pages</td><td>Allocation evicts first; if it still fails, the load is declined, the lookup locks freed and R prefilled from 384. <span class="src">mem_cache/storage/lmcache/lmcache_unified_radix_cache.py:611</span></td></tr>
-        <tr><td><code>fs</code> is slow</td><td>R waits in the queue as long as the server takes; there is no deadline like HiCache's prefetch timeout (<a href="sglang-choose.html#choose-compare">Chapter 9</a>).</td></tr>
+        <tr><td><code>fs</code> is slow</td><td>R waits in the queue as long as the server takes; there is no deadline like HiCache's prefetch timeout (<a href="sglang-choose.html#choose-compare">Chapter 14</a>).</td></tr>
         <tr><td>A 200-token prompt</td><td>192 tokens in pages, less than a chunk: no LOOKUP, and no store unless output carries it past 256 before release.</td></tr>
         <tr><td>200 output tokens</td><td>R ends with 1,300 tokens: 1,296 in pages, 1,280 in chunks, so the release stores c4, 1,024 to 1,280.</td></tr>
         <tr><td>TP 2</td><td>Each rank stores its own heads; every decision is first agreed with a MIN across ranks (<a href="sglang-integration.html#integration-tp">Chapter 8</a>).</td></tr>

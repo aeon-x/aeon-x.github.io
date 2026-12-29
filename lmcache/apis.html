@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LMCache server APIs · LMCache explained</title>
+<meta name="description" content="Every gRPC and HTTP call the LMCache server answers: lookup, store, retrieve, register, heartbeat, management, and the optional services.">
+<script>try{var d=document.documentElement,t=localStorage.getItem('theme');if(t)d.dataset.theme=t;if(localStorage.getItem('sb-closed')==='1')d.classList.add('sb-closed')}catch(e){}</script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Schibsted+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+</head>
+<body class="has-sb" data-guide="lmcache">
+<a class="skip" href="#main">Skip to content</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk" d="M0 0L10 5L0 10z"/></marker>
+<marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="amk-a" d="M0 0L10 5L0 10z"/></marker>
+</defs></svg>
+<header id="top"></header>
+<div class="shell">
+<aside id="sb" aria-label="Guide pages"></aside>
+<main id="main">
+<div class="ch-hero band"><div class="wrap">
+    <div>
+      <div class="kicker">Chapter 13</div>
+      <h1>LMCache server APIs</h1>
+      <p class="lede">Every call the LMCache server answers, over gRPC for engines and HTTP for operators, with the calls request R makes from <a href="journey.html">Chapter 1</a>.</p>
+      <nav class="onpage" aria-label="On this page"></nav>
+    </div>
+  </div></div>
+
+  <div class="band"><div class="wrap">
+
+    <section class="sec" id="api-doors"><h2>Who calls the server</h2>
+      <p>The LMCache server answers engines over gRPC, operators over HTTP and other LMCache servers over a separate P2P gRPC listener, and it can report to a coordinator, a separate process with its own HTTP API (<a class="fref" href="#api-doors-fig">Figure 1</a>).</p>
+      <p class="meta">Paths are relative to <code>lmcache/v1/</code> unless they start with <code>lmcache/</code>; <code>proto/</code> stands for <code>transport/grpc/protos/cache_server/</code> and <code>modules/</code> for <code>multiprocess/modules/</code>. Checked at LMCache <code>dev</code> <code>0eb1f77</code>.</p>
+      <figure class="fig" id="api-doors-fig">
+        <div class="stage">
+        <svg class="dk" viewBox="0 0 900 360" role="img" aria-label="vLLM's scheduler and worker call the LMCache server's gRPC listener on port 5555, an operator calls its HTTP listener on port 8080, a peer LMCache server calls its P2P listener, and the server itself calls the coordinator's HTTP API on port 9300">
+          <rect class="bx gpu" x="20" y="30" width="230" height="56" rx="8"/><text class="b" x="36" y="54">vLLM scheduler</text><text class="sm" x="36" y="74">Lookup, heartbeat</text>
+          <rect class="bx gpu" x="20" y="102" width="230" height="56" rx="8"/><text class="b" x="36" y="126">vLLM worker</text><text class="sm" x="36" y="146">Register, Store, Retrieve</text>
+          <rect class="bx" x="20" y="186" width="230" height="56" rx="8"/><text class="b" x="36" y="210">Operator, curl</text><text class="sm" x="36" y="230">status, cache, quota</text>
+          <rect class="bx l1" x="20" y="270" width="230" height="56" rx="8"/><text class="b" x="36" y="294">Peer LMCache server</text><text class="sm" x="36" y="314">P2P reads and writes</text>
+          <rect class="grp" x="320" y="14" width="300" height="332" rx="10"/><text class="b" x="336" y="40">LMCache server</text><text class="sm mono" x="336" y="60">lmcache server</text>
+          <rect class="bx l1" x="340" y="76" width="260" height="88" rx="8"/><text class="b" x="356" y="104">gRPC  :5555</text><text class="sm mono" x="356" y="124">--port</text><text class="sm" x="356" y="144">8 engine services</text>
+          <rect class="bx l1" x="340" y="186" width="260" height="56" rx="8"/><text class="b" x="356" y="210">HTTP  :8080</text><text class="sm mono" x="356" y="230">--http-port</text>
+          <rect class="bx l1" x="340" y="270" width="260" height="56" rx="8"/><text class="b" x="356" y="294">P2P gRPC</text><text class="sm mono" x="356" y="314">--p2p-rpc-port (auto)</text>
+          <path class="ln" d="M250 58 L340 104" marker-end="url(#ar)"/>
+          <path class="ln" d="M250 130 L340 130" marker-end="url(#ar)"/>
+          <path class="ln" d="M250 214 L340 214" marker-end="url(#ar)"/>
+          <path class="ln" d="M250 298 L340 298" marker-end="url(#ar)"/>
+          <rect class="bx" x="690" y="118" width="190" height="72" rx="8"/><text class="b" x="706" y="144">Coordinator :9300</text><text class="sm mono" x="706" y="166">lmcache coordinator</text>
+          <path class="ln" d="M620 140 L690 140" marker-end="url(#ar)"/>
+          <path class="ln dash" d="M690 172 L620 172" marker-end="url(#ar)"/>
+          <text class="sm" x="690" y="220">→ register, heartbeat,</text><text class="sm" x="690" y="238">   events (optional)</text>
+          <text class="sm" x="690" y="262">← prefetch, delete</text>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 520" role="img" aria-label="vLLM's scheduler and worker call the LMCache server's gRPC listener on port 5555, an operator calls its HTTP listener on port 8080, a peer LMCache server calls its P2P listener, and the server itself calls the coordinator's HTTP API on port 9300">
+          <rect class="bx gpu" x="10" y="10" width="165" height="52" rx="8"/><text class="b" x="22" y="32">vLLM scheduler</text><text class="sm" x="22" y="50">Lookup, heartbeat</text>
+          <rect class="bx gpu" x="185" y="10" width="165" height="52" rx="8"/><text class="b" x="197" y="32">vLLM worker</text><text class="sm" x="197" y="50">Store, Retrieve</text>
+          <rect class="bx" x="10" y="72" width="165" height="52" rx="8"/><text class="b" x="22" y="94">Operator, curl</text><text class="sm" x="22" y="112">status, cache</text>
+          <rect class="bx l1" x="185" y="72" width="165" height="52" rx="8"/><text class="b" x="197" y="94">Peer server</text><text class="sm" x="197" y="112">P2P</text>
+          <path class="ln" d="M92 124 L92 150" marker-end="url(#ar)"/>
+          <path class="ln" d="M267 124 L267 150" marker-end="url(#ar)"/>
+          <rect class="grp" x="10" y="152" width="340" height="250" rx="10"/><text class="b" x="24" y="176">LMCache server</text>
+          <rect class="bx l1" x="30" y="190" width="300" height="56" rx="8"/><text class="b" x="44" y="214">gRPC  :5555</text><text class="sm mono" x="44" y="234">--port · 8 engine services</text>
+          <rect class="bx l1" x="30" y="258" width="300" height="56" rx="8"/><text class="b" x="44" y="282">HTTP  :8080</text><text class="sm mono" x="44" y="302">--http-port</text>
+          <rect class="bx l1" x="30" y="326" width="300" height="56" rx="8"/><text class="b" x="44" y="350">P2P gRPC</text><text class="sm mono" x="44" y="370">--p2p-rpc-port (auto)</text>
+          <path class="ln" d="M120 402 L120 440" marker-end="url(#ar)"/>
+          <path class="ln dash" d="M240 440 L240 402" marker-end="url(#ar)"/>
+          <text class="sm" x="128" y="426">register</text><text class="sm" x="248" y="426">prefetch</text>
+          <rect class="bx" x="30" y="442" width="300" height="64" rx="8"/><text class="b" x="44" y="468">Coordinator :9300</text><text class="sm mono" x="44" y="490">lmcache coordinator</text>
+        </svg>
+        </div>
+        <figcaption>Who calls the LMCache server, and on which listener. Red is vLLM, blue is LMCache.</figcaption>
+      </figure>
+      <table>
+        <tr><th>Listener</th><th>Flag and default</th><th>Called by</th><th>Auth</th></tr>
+        <tr><td>gRPC</td><td><code>--port 5555</code>, <code>--host localhost</code>, plain TCP <span class="src">multiprocess/config.py:444-455</span> <span class="src">multiprocess/transport/grpc_impl/server_base.py:427-432</span></td><td>vLLM, SGLang, TensorRT-LLM connectors</td><td>Optional API key <span class="src">lmcache/v1/common/security/api_key.py:29-37</span></td></tr>
+        <tr><td>HTTP</td><td><code>--http-port 8080</code>, <code>--http-host 127.0.0.1</code> <span class="src">multiprocess/config.py:865-875</span></td><td>Operators, the coordinator</td><td>Same key; <code>/</code> and <code>/healthcheck</code> stay open <span class="src">multiprocess/http_auth.py:21</span></td></tr>
+        <tr><td>P2P gRPC</td><td>Only with <code>--p2p-advertise-url</code>; <code>--p2p-rpc-port 0</code> (auto) <span class="src">multiprocess/config.py:760-779</span></td><td>Peer LMCache servers</td><td>Same key</td></tr>
+        <tr><td>Coordinator HTTP</td><td>Its own <code>--port 9300</code>; the server opts in with <code>--coordinator-url</code> <span class="src">lmcache/cli/commands/coordinator.py:57-61</span> <span class="src">multiprocess/config.py:938-943</span></td><td>LMCache servers, operators</td><td>Its own key; <code>/healthz</code> stays open</td></tr>
+      </table>
+      <table>
+        <tr><th>Short form</th><th>Meaning</th></tr>
+        <tr><td>RPC</td><td>Remote procedure call: one named gRPC method, such as <code>Lookup</code></td></tr>
+        <tr><td>MP</td><td>Multiprocess mode: LMCache runs as its own server process, apart from vLLM</td></tr>
+        <tr><td>P2P</td><td>Peer to peer: one LMCache server reading or writing another’s L1</td></tr>
+        <tr><td>SHM</td><td>Shared memory between the engine and the server</td></tr>
+        <tr><td>IPC handle</td><td>A token that lets another process open a GPU allocation (<a href="ipc.html">Chapter 3</a>)</td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="api-flow"><h2>Calls for one request</h2>
+      <p>For R, vLLM’s scheduler asks about the cache and vLLM’s worker moves the KV: eight calls cover a request from startup to the heartbeat (<a class="fref" href="#api-flow-fig">Figure 2</a>). <span class="src">lmcache/integration/vllm/vllm_multi_process_adapter.py:838-926, :2041, :2124</span> <span class="src">lmcache/v1/client/heartbeat.py:70</span></p>
+      <figure class="scene" id="api-flow-fig" data-pace="3400" aria-label="gRPC calls for request R">
+        <div class="stage">
+        <svg class="dk" viewBox="0 0 900 470" role="img" aria-label="Sequence of gRPC calls for request R: startup queries and RegisterKvCache from the worker, Lookup and QueryPrefetchStatus from the scheduler, Retrieve and Store from the worker, EndSession from the scheduler, and the worker heartbeat">
+          <rect class="bx gpu" x="60" y="14" width="180" height="40" rx="8"/><text class="b" x="150" y="39" text-anchor="middle">vLLM scheduler</text>
+          <path class="ln soft" d="M150 54 L150 456"/>
+          <rect class="bx gpu" x="360" y="14" width="180" height="40" rx="8"/><text class="b" x="450" y="39" text-anchor="middle">vLLM worker</text>
+          <path class="ln soft" d="M450 54 L450 456"/>
+          <rect class="bx l1" x="670" y="14" width="180" height="40" rx="8"/><text class="b" x="760" y="39" text-anchor="middle">LMCache server</text>
+          <path class="ln soft" d="M760 54 L760 456"/>
+          <g data-hi="1"><path class="ln" d="M450 100 L756 100" marker-end="url(#ar)"/><text class="mono" x="464" y="92">1  GetChunkSize, GetExperimental</text><text class="sm" x="464" y="118">startup</text></g>
+          <g data-hi="2"><path class="ln" d="M450 148 L756 148" marker-end="url(#ar)"/><text class="mono" x="464" y="140">2  RegisterKvCache</text><text class="sm" x="464" y="166">once: one IPC handle per layer</text></g>
+          <g data-hi="3"><path class="ln" d="M150 196 L756 196" marker-end="url(#ar)"/><text class="mono" x="164" y="188">3  Lookup</text><text class="sm" x="164" y="214">R’s 1,400 tokens; empty reply</text></g>
+          <g data-hi="4"><path class="ln" d="M150 244 L756 244" marker-end="url(#ar)"/><text class="mono" x="164" y="236">4  QueryPrefetchStatus</text><text class="sm" x="164" y="262">repeated until the hit is ready</text></g>
+          <g data-hi="5"><path class="ln" d="M450 292 L756 292" marker-end="url(#ar)"/><text class="mono" x="464" y="284">5  Retrieve</text><text class="sm" x="464" y="310">48 block IDs: c1 to c3</text></g>
+          <g data-hi="6"><path class="ln" d="M450 340 L756 340" marker-end="url(#ar)"/><text class="mono" x="464" y="332">6  Store</text><text class="sm" x="464" y="358">16 block IDs: c4</text></g>
+          <g data-hi="7"><path class="ln" d="M150 388 L756 388" marker-end="url(#ar)"/><text class="mono" x="164" y="380">7  EndSession</text><text class="sm" x="164" y="406">R finished</text></g>
+          <g data-hi="8"><path class="ln" d="M450 436 L756 436" marker-end="url(#ar)"/><text class="mono" x="464" y="428">8  PingRegistered</text><text class="sm" x="464" y="454">heartbeat, every interval</text></g>
+        </svg>
+        <svg class="ph" viewBox="0 0 360 560" role="img" aria-label="Sequence of gRPC calls for request R: startup queries and RegisterKvCache from the worker, Lookup and QueryPrefetchStatus from the scheduler, Retrieve and Store from the worker, EndSession from the scheduler, and the worker heartbeat">
+          <rect class="bx gpu" x="6" y="10" width="88" height="34" rx="7"/><text class="b" x="50" y="32" text-anchor="middle">scheduler</text>
+          <path class="ln soft" d="M50 44 L50 548"/>
+          <rect class="bx gpu" x="136" y="10" width="88" height="34" rx="7"/><text class="b" x="180" y="32" text-anchor="middle">worker</text>
+          <path class="ln soft" d="M180 44 L180 548"/>
+          <rect class="bx l1" x="266" y="10" width="88" height="34" rx="7"/><text class="b" x="310" y="32" text-anchor="middle">server</text>
+          <path class="ln soft" d="M310 44 L310 548"/>
+          <g data-hi="1"><text class="mono" x="12" y="76">1  GetChunkSize, GetExperimental</text><text class="sm" x="12" y="92">startup</text><path class="ln" d="M180 100 L306 100" marker-end="url(#ar)"/></g>
+          <g data-hi="2"><text class="mono" x="12" y="134">2  RegisterKvCache</text><text class="sm" x="12" y="150">once: one IPC handle per layer</text><path class="ln" d="M180 158 L306 158" marker-end="url(#ar)"/></g>
+          <g data-hi="3"><text class="mono" x="12" y="192">3  Lookup</text><text class="sm" x="12" y="208">R’s 1,400 tokens; empty reply</text><path class="ln" d="M50 216 L306 216" marker-end="url(#ar)"/></g>
+          <g data-hi="4"><text class="mono" x="12" y="250">4  QueryPrefetchStatus</text><text class="sm" x="12" y="266">repeated until the hit is ready</text><path class="ln" d="M50 274 L306 274" marker-end="url(#ar)"/></g>
+          <g data-hi="5"><text class="mono" x="12" y="308">5  Retrieve</text><text class="sm" x="12" y="324">48 block IDs: c1 to c3</text><path class="ln" d="M180 332 L306 332" marker-end="url(#ar)"/></g>
+          <g data-hi="6"><text class="mono" x="12" y="366">6  Store</text><text class="sm" x="12" y="382">16 block IDs: c4</text><path class="ln" d="M180 390 L306 390" marker-end="url(#ar)"/></g>
+          <g data-hi="7"><text class="mono" x="12" y="424">7  EndSession</text><text class="sm" x="12" y="440">R finished</text><path class="ln" d="M50 448 L306 448" marker-end="url(#ar)"/></g>
+          <g data-hi="8"><text class="mono" x="12" y="482">8  PingRegistered</text><text class="sm" x="12" y="498">heartbeat, every interval</text><path class="ln" d="M180 506 L306 506" marker-end="url(#ar)"/></g>
+        </svg>
+        </div>
+        <ol class="caps">
+          <li><span>At startup the worker asks for the server’s chunk size and feature list.</span></li>
+          <li><span>Once per worker, <code>RegisterKvCache</code> sends an IPC handle for each layer’s KV tensor (<a href="ipc.html">Chapter 3</a>).</span></li>
+          <li><span><code>Lookup</code> starts a prefetch for R and returns at once with an empty reply (<a href="prefetch.html">Chapter 5</a>).</span></li>
+          <li><span>The scheduler asks <code>QueryPrefetchStatus</code> on each check until it returns R’s hit tokens.</span></li>
+          <li><span><code>Retrieve</code> copies c1 to c3 from L1 into R’s 48 pages (<a href="copy.html">Chapter 4</a>).</span></li>
+          <li><span><code>Store</code> copies c4’s 16 pages into L1 after the forward pass.</span></li>
+          <li><span><code>EndSession</code> drops R’s session and refreshes its keys’ recency.</span></li>
+          <li><span>The worker’s heartbeat; a <code>False</code> answer makes it register again.</span></li>
+        </ol>
+        <figcaption>The gRPC calls vLLM makes for R, in order. Red is vLLM, blue is LMCache.</figcaption>
+      </figure>
+    </section>
+
+    <section class="sec" id="api-lookup"><h2>LookupService</h2>
+      <p>Lookup is asynchronous: <code>Lookup</code> only starts the prefetch, and the hit comes back from <code>QueryPrefetchStatus</code> as a token count in a field named <code>chunk_count</code>, given once. <span class="src">proto/client/lookup_service.proto:17, :23-25</span> <span class="src">modules/lookup.py:349, :627-631</span></p>
+      <table>
+        <tr><th>RPC</th><th>What it does</th><th>Called by</th></tr>
+        <tr><td><code>Lookup</code></td><td>Hashes the tokens, starts an L2→L1 prefetch that read-locks the hits, returns nothing <span class="src">proto/client/lookup_service.proto:57</span> <span class="src">modules/lookup.py:349</span></td><td>Scheduler</td></tr>
+        <tr><td><code>QueryPrefetchStatus</code></td><td>Hit tokens once the prefetch is done, empty while it runs, 0 for an unknown ID <span class="src">modules/lookup.py:613</span></td><td>Scheduler, on each check</td></tr>
+        <tr><td><code>WaitPrefetchStatus</code></td><td>The same, but waits up to a timeout <span class="src">modules/lookup.py:645</span></td><td>No in-tree caller</td></tr>
+        <tr><td><code>FreeLookupLocks</code></td><td>Releases read locks on hits that will not be retrieved, such as ones vLLM already holds <span class="src">modules/lookup.py:679</span></td><td>Scheduler</td></tr>
+        <tr><td><code>EndSession</code></td><td>Drops the request’s session and refreshes its keys’ recency <span class="src">modules/lookup.py:825</span></td><td>Scheduler, when the request ends</td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="api-transfer"><h2>LMCacheDrivenService: register, store, retrieve</h2>
+      <p>In the default <code>lmcache_driven</code> mode the server does the copies itself, so these calls carry only block IDs and event handles (<a href="copy.html">Chapter 4</a>). <span class="src">multiprocess/config.py:527-537</span></p>
+      <table>
+        <tr><th>RPC</th><th>What it does</th><th>Called by</th></tr>
+        <tr><td><code>RegisterKvCache</code></td><td>Opens the worker’s KV tensors from their IPC handles and builds a cache context <span class="src">proto/client/lmcache_driven_service.proto:65</span> <span class="src">modules/lmcache_driven_transfer.py:720</span></td><td>Worker, once</td></tr>
+        <tr><td><code>UnregisterKvCache</code></td><td>Drops one instance’s or worker set’s contexts and closes the mappings <span class="src">modules/lmcache_driven_transfer.py:933</span></td><td>Worker, at shutdown or sleep</td></tr>
+        <tr><td><code>Store</code></td><td>Waits on vLLM’s event, copies the blocks into L1 all or nothing, replies with a done event <span class="src">modules/lmcache_driven_transfer.py:989</span></td><td>Worker, after the forward pass</td></tr>
+        <tr><td><code>Retrieve</code></td><td>Copies prefetched L1 chunks into the blocks, skipping <code>skip_first_n_tokens</code>, replies with a done event <span class="src">modules/lmcache_driven_transfer.py:1402</span></td><td>Worker, before R runs</td></tr>
+      </table>
+      <h3 id="api-engine-driven">EngineDrivenService</h3>
+      <p>With <code>--supported-transfer-mode engine_driven</code> (or <code>auto</code>) the engine copies the bytes instead, through a prepare and commit pair per direction. <span class="src">modules/engine_driven_transfer.py:109-113</span></p>
+      <table>
+        <tr><th>RPC</th><th>What it does</th></tr>
+        <tr><td><code>RegisterKvCacheEngineDrivenContext</code></td><td>Registers the KV layout without tensors; returns the shared-memory pool <span class="src">modules/engine_driven_transfer.py:368</span></td></tr>
+        <tr><td><code>UnregisterKvCacheEngineDrivenContext</code></td><td>Drops those contexts <span class="src">:581</span></td></tr>
+        <tr><td><code>PrepareStore</code> · <code>CommitStore</code></td><td>Reserves L1 objects (inline or SHM slots), then writes or commits the bytes <span class="src">:644, :715</span></td></tr>
+        <tr><td><code>PrepareRetrieve</code> · <code>CommitRetrieve</code></td><td>Returns prefetched data inline or as SHM windows, then finalizes and releases it <span class="src">:808, :995</span></td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="api-mgmt"><h2>ManagementService</h2>
+      <p>Setup queries, heartbeats and reports go through one service; a <code>False</code> from <code>PingRegistered</code> tells a worker to register again. <span class="src">proto/client/management_service.proto:5-7</span> <span class="src">lmcache/v1/client/heartbeat.py:70</span></p>
+      <table>
+        <tr><th>RPC</th><th>What it does</th><th>Called by</th></tr>
+        <tr><td><code>GetChunkSize</code></td><td>The server’s minimum chunk size <span class="src">modules/management.py:204</span></td><td>Scheduler, worker</td></tr>
+        <tr><td><code>GetExperimental</code></td><td>The feature list the server advertises <span class="src">:213</span></td><td>Worker</td></tr>
+        <tr><td><code>Ping</code></td><td>Refreshes an instance’s last-seen time <span class="src">:140</span></td><td>Scheduler heartbeat</td></tr>
+        <tr><td><code>PingRegistered</code></td><td>Refreshes it and says whether the KV registration still exists <span class="src">:157</span></td><td>Worker heartbeat</td></tr>
+        <tr><td><code>Clear</code></td><td>Clears stored KV; <code>force</code> also clears locked objects <span class="src">:218</span></td><td>vLLM <code>reset_cache</code></td></tr>
+        <tr><td><code>ListWorkerSets</code></td><td>Worker sets that have registrations <span class="src">:193</span></td><td>Operator tools</td></tr>
+        <tr><td><code>ReportBlockAllocation</code> · <code>ReportRequestSnapshot</code></td><td>Publish vLLM block and request state to the event bus, for observability <span class="src">:238, :264</span></td><td>Scheduler, each step</td></tr>
+        <tr><td><code>Noop</code></td><td>Returns OK <span class="src">:226</span></td><td>Tests</td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="api-events"><h2>KVEventService and ExtensionService</h2>
+      <p>One RPC streams cache events back to the engine, and two let a <code>--server-module</code> plugin add its own calls without a new service. <span class="src">modules/kv_events.py:269</span> <span class="src">multiprocess/ext_server_module.py:188-205</span></p>
+      <table>
+        <tr><th>RPC</th><th>What it does</th><th>Called by</th></tr>
+        <tr><td><code>SubscribeKvEvents</code></td><td>Streams store and evict events from a cursor; off with <code>--kv-event-log-size 0</code> <span class="src">proto/client/kv_event_service.proto:35</span> <span class="src">modules/kv_events.py:170-172</span></td><td>Scheduler, if KV events are on</td></tr>
+        <tr><td><code>ServerModuleCall</code></td><td>Passes a (method, payload) envelope to a plugin handler <span class="src">multiprocess/ext_server_module.py:188</span></td><td>Plugin clients</td></tr>
+        <tr><td><code>ServerModuleAffinityCall</code></td><td>The same, on the caller’s own thread, so it never overlaps that client’s store or retrieve <span class="src">:205</span></td><td>Plugin clients</td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="api-optional"><h2>Optional services</h2>
+      <p>Every engine service is registered, but a call to one whose module is not built answers <code>UNIMPLEMENTED</code>; these are the ones a flag turns on. <span class="src">multiprocess/transport/grpc_impl/server_base.py:404-415</span> <span class="src">multiprocess/transport/grpc_impl/aio_server.py:147-151</span></p>
+      <table>
+        <tr><th>Service</th><th>Turned on by</th></tr>
+        <tr><td>EngineDrivenService</td><td><code>--supported-transfer-mode engine_driven</code> or <code>auto</code></td></tr>
+        <tr><td>BlendService (CacheBlend)</td><td><code>--engine-type blend</code> <span class="src">modules/blend/module.py:86-96</span></td></tr>
+        <tr><td>QStoreService</td><td><code>--server-module</code> with <code>lmcache.v1.multiprocess.plugin_modules.qstore</code> <span class="src">multiprocess/plugin_modules/qstore.py:9-11</span></td></tr>
+        <tr><td>ExtensionService</td><td>A loaded plugin with a <code>@server_module_handler</code> <span class="src">multiprocess/ext_server_module.py:330-355</span></td></tr>
+        <tr><td>P2PService</td><td><code>--p2p-advertise-url</code>, on its own listener <span class="src">multiprocess/server.py:459-471</span></td></tr>
+      </table>
+      <h3 id="api-blend">BlendService</h3>
+      <p>CacheBlend reuses KV that is not a prefix, so it needs its own lookup and a retrieve that re-applies the position encoding (RoPE). <span class="src">modules/blend/retrieve.py:594</span></p>
+      <table>
+        <tr><th>RPC</th><th>What it does</th></tr>
+        <tr><td><code>CbProtocolHandshake</code></td><td>Checks the client’s protocol version <span class="src">modules/blend/module.py:242</span></td></tr>
+        <tr><td><code>CbRegisterRope</code> · <code>CbUnregisterRope</code></td><td>Attaches or drops an instance’s RoPE cos/sin tables <span class="src">modules/blend/registration.py:55, :222</span></td></tr>
+        <tr><td><code>CbUnifiedLookup</code></td><td>Prefix lookup plus fingerprint match; answers once both are in L1 <span class="src">modules/blend/lookup.py:522</span></td></tr>
+        <tr><td><code>CbRetrievePreComputed</code></td><td>Scatters matched non-prefix KV into the pages with K re-rotated <span class="src">modules/blend/retrieve.py:594</span></td></tr>
+        <tr><td><code>CbReorderPlan</code></td><td>A token order that starts the prompt with a cached one, if <code>--enable-blend-reorder</code> <span class="src">modules/blend/module.py:259</span></td></tr>
+      </table>
+      <h3 id="api-qstore">QStoreService</h3>
+      <p>An experimental plugin that stores query vectors from a ring buffer and lets the SDK move objects through it. <span class="src">multiprocess/plugin_modules/qstore.py:460</span></p>
+      <table>
+        <tr><th>RPC</th><th>What it does</th></tr>
+        <tr><td><code>RegisterQCache</code> · <code>UnregisterQCache</code></td><td>Registers or drops the worker’s Q-ring tensors <span class="src">multiprocess/plugin_modules/qstore.py:460, :582</span></td></tr>
+        <tr><td><code>StoreQ</code></td><td>Copies Q-ring blocks to CPU, like <code>Store</code> <span class="src">:607</span></td></tr>
+        <tr><td><code>ReportQRingState</code> · <code>GetQRing</code></td><td>Ring usage each step; the rings of a model, one per rank <span class="src">:843, :869</span></td></tr>
+        <tr><td><code>SDKRetrieve</code> · <code>SDKStore</code></td><td>Copies L1 objects into ring pieces, or stores ring pieces into L1 <span class="src">:1140, :1243</span></td></tr>
+      </table>
+      <h3 id="api-p2p">P2PService</h3>
+      <p>Another server’s P2P L2 adapter calls these to read a peer’s L1, or with <code>--enable-p2p-write</code> to write into it. <span class="src">lmcache/v1/distributed/l2_adapters/p2p_l2_adapter.py:493</span></p>
+      <table>
+        <tr><th>RPC</th><th>What it does</th></tr>
+        <tr><td><code>P2PLookupAndLock</code></td><td>Read-locks the keys resident in L1 and returns a task ID <span class="src">modules/p2p_controller.py:313</span></td></tr>
+        <tr><td><code>P2PQueryLookupResults</code></td><td>One transfer address per key (negative means a miss), once <span class="src">:380</span></td></tr>
+        <tr><td><code>P2PUnlockObjects</code></td><td>Releases those read locks <span class="src">:423</span></td></tr>
+        <tr><td><code>P2PReserveWrite</code> · <code>P2PFinishWrite</code></td><td>Reserves L1 buffers for a peer to write, then commits or discards each <span class="src">:437, :483</span></td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="api-threads"><h2>Which thread runs each call</h2>
+      <p>Copies run on the GPU affinity pool, where one client’s calls stay in order on one thread; lookups and pings run on the CPU pool, and registration runs one call at a time. <span class="src">multiprocess/affinity_pool.py:1-14</span> <span class="src">multiprocess/transport/grpc_impl/aio_server.py:156-175</span></p>
+      <table>
+        <tr><th>Pool</th><th>Size</th><th>Calls</th></tr>
+        <tr><td>GPU affinity</td><td><code>--max-gpu-workers</code>, default 1</td><td>Store, Retrieve, the engine-driven Prepare and Commit calls, CbRetrievePreComputed, StoreQ, SDK calls, ServerModuleAffinityCall <span class="src">modules/lmcache_driven_transfer.py:984-987, :1397-1400</span></td></tr>
+        <tr><td>CPU</td><td><code>--max-cpu-workers</code>, default 1</td><td>LookupService, Ping, PingRegistered, Clear, ListWorkerSets, ReportBlockAllocation, CbUnifiedLookup, P2P <span class="src">modules/lookup.py:348</span> <span class="src">modules/management.py:139</span></td></tr>
+        <tr><td>Serialized</td><td>One call at a time</td><td>Register and Unregister calls, GetChunkSize, GetExperimental, SubscribeKvEvents, handshakes <span class="src">multiprocess/request_handler.py:46-47</span></td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="api-http"><h2>HTTP API</h2>
+      <p>The HTTP listener is for people and tools: health, config, cache contents, quotas and live reconfiguration, all mounted on every server. <span class="src">multiprocess/http_api_registry.py:29-44</span> <span class="src">multiprocess/http_server.py:273-274</span></p>
+      <table>
+        <tr><th>Route</th><th>What it does</th></tr>
+        <tr><td><code>GET /</code> · <code>/healthcheck</code></td><td>Liveness; <code>/healthcheck</code> answers 503 until the engine is up <span class="src">multiprocess/http_apis/info_api.py:26, :36</span></td></tr>
+        <tr><td><code>GET /status</code></td><td>Full internal state: engine type, chunk size, sessions, storage <span class="src">multiprocess/http_apis/info_api.py:58</span> <span class="src">multiprocess/server.py:121-139</span></td></tr>
+        <tr><td><code>GET /version</code> · <code>/lmc_version</code> · <code>/commit_id</code></td><td>Build info <span class="src">multiprocess/http_apis/info_api.py:74-84</span></td></tr>
+        <tr><td><code>GET /config</code> · <code>/config/adapters</code></td><td>All server configs; the live L2 adapters <span class="src">multiprocess/http_apis/config_api.py:30, :63</span></td></tr>
+        <tr><td><code>GET /cache/objects</code> · <code>DELETE /cache/objects</code></td><td>List objects in one tier, or delete up to 10,000 keys from L1, L2 or both <span class="src">multiprocess/http_apis/cache_api.py:58, :81</span></td></tr>
+        <tr><td><code>POST /cache/prefetches</code> · <code>GET /cache/prefetches/{id}</code></td><td>Warm prefetch from L2 to L1 by keys or tokens (202 with an ID), then poll it (<a href="prefetch.html">Chapter 5</a>) <span class="src">multiprocess/http_apis/cache_api.py:107, :138</span></td></tr>
+        <tr><td><code>POST /cache/clear</code></td><td>Clears L1; <code>force</code> also clears locked objects <span class="src">multiprocess/http_apis/cache_api.py:170</span></td></tr>
+        <tr><td><code>POST /cache/checksums</code></td><td>MD5 of GPU KV blocks per chunk, to verify copies <span class="src">multiprocess/http_apis/cache_api.py:314</span></td></tr>
+        <tr><td><code>PUT</code> · <code>GET</code> · <code>DELETE /quota/{salt}</code>, <code>GET /quota</code></td><td>Per-tenant L2 quotas; soft, enforced by eviction (<a href="l2-storage.html">Chapter 10</a>) <span class="src">multiprocess/http_apis/quota_api.py:3-11, :67</span></td></tr>
+        <tr><td><code>/reconfigure/{backend}/l2/…</code> · <code>/reconfigure/dax/l1/…</code></td><td>Status, add, remove or resize an L2 adapter or a Device-DAX L1 at runtime <span class="src">multiprocess/http_apis/reconfigure_api.py:153, :167</span> <span class="src">multiprocess/http_apis/l1_reconfigure_api.py:110-171</span></td></tr>
+        <tr><td><code>GET /metrics</code></td><td>Prometheus metrics; <code>POST /metrics/reset</code> does nothing <span class="src">multiprocess/http_apis/common/metrics_api.py:11, :20</span></td></tr>
+        <tr><td><code>GET /loglevel</code></td><td>Lists or reads logger levels, and sets one when <code>level</code> is given <span class="src">multiprocess/http_apis/common/loglevel_api.py:13</span></td></tr>
+        <tr><td><code>GET /threads</code> · <code>/periodic-threads</code> · <code>/env</code></td><td>Debug: thread stacks, periodic-thread health, environment variables <span class="src">multiprocess/http_apis/common/thread_api.py:16</span> <span class="src">multiprocess/http_apis/common/periodic_thread_api.py:20</span> <span class="src">multiprocess/http_apis/common/env_api.py:21</span></td></tr>
+        <tr><td><code>POST /run_script</code></td><td>Runs uploaded Python in the server; 404 unless <code>--run-script-api-enabled</code> <span class="src">multiprocess/http_apis/common/run_script_api.py:49</span> <span class="src">multiprocess/config.py:586-592</span></td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="api-coord"><h2>Coordinator HTTP API</h2>
+      <p>The coordinator (<code>lmcache coordinator</code>) tracks a fleet of servers: each registers, sends a heartbeat every 5 s and, if enabled, its cache events, which feed a fleet-wide key directory. <span class="src">mp_coordinator/registrar.py:74-75, :143-144</span> <span class="src">multiprocess/config.py:953-957</span></p>
+      <table>
+        <tr><th>Route</th><th>What it does</th></tr>
+        <tr><td><code>POST /instances</code> · <code>PUT /instances/{id}/heartbeat</code> · <code>DELETE /instances/{id}</code></td><td>Register, keep alive, deregister a server <span class="src">mp_coordinator/http_apis/instances_api.py:40, :83, :104</span></td></tr>
+        <tr><td><code>GET /instances</code> · <code>/instances/usage</code></td><td>Registered servers; fleet memory use <span class="src">mp_coordinator/http_apis/instances_api.py:129</span> <span class="src">mp_coordinator/http_apis/instances_usage_api.py:151</span></td></tr>
+        <tr><td><code>POST /events</code></td><td>Cache-event batches from servers <span class="src">mp_coordinator/http_apis/events_api.py:24</span></td></tr>
+        <tr><td><code>POST /directory/lookup</code> · <code>/directory/blend-lookup</code></td><td>Where keys or a token prefix live across the fleet; CacheBlend fragment match <span class="src">mp_coordinator/http_apis/directory_api.py:42, :119</span></td></tr>
+        <tr><td><code>GET /directory/keys</code> · <code>/directory/stats</code></td><td>Page through the directory; counts <span class="src">mp_coordinator/http_apis/directory_api.py:174, :229</span></td></tr>
+        <tr><td><code>POST /cache/prefetches</code> · <code>GET /cache/prefetches/{inst}/{id}</code></td><td>Forward a warm prefetch to one server, and its status <span class="src">mp_coordinator/http_apis/cache_api.py:42, :92</span></td></tr>
+        <tr><td><code>/quota/config</code> · <code>/quota/{salt}</code> · <code>GET /quota</code></td><td>Fleet-wide quotas <span class="src">mp_coordinator/controllers/eviction_http_api.py:176-301</span></td></tr>
+        <tr><td><code>POST</code> · <code>DELETE</code> · <code>GET /cache/pins</code></td><td>Pin chunks against L2 eviction <span class="src">mp_coordinator/controllers/eviction_http_api.py:339-400</span></td></tr>
+        <tr><td><code>POST /cache/delete</code></td><td>Delete keys on one server, holding back pinned ones <span class="src">mp_coordinator/controllers/eviction_http_api.py:438</span></td></tr>
+        <tr><td><code>GET /healthz</code> · <code>/status</code> · <code>/metrics</code></td><td>Liveness, debug snapshot, Prometheus <span class="src">mp_coordinator/http_apis/health_api.py:13</span> <span class="src">mp_coordinator/http_apis/status_api.py:24</span> <span class="src">mp_coordinator/http_apis/metrics_api.py:14</span></td></tr>
+      </table>
+    </section>
+
+    <section class="sec" id="api-memory"><h2>Memory orchestrator</h2>
+      <p>A separate process (<code>lmcache memory</code>, gRPC on <code>0.0.0.0:7700</code>) that owns allocation for one memory region shared by several hosts, such as a multi-host Device-DAX device; it hands out extents and leases but never touches KV bytes. <span class="src">memory_orchestrator/server.py:334-340</span> <span class="src">memory_orchestrator/protos/memory_orchestrator.proto:1-4</span></p>
+      <table>
+        <tr><th>RPC</th><th>What it does</th></tr>
+        <tr><td><code>DescribeRegion</code> · <code>RegisterClient</code></td><td>The region’s contract; register a client and get its epoch <span class="src">memory_orchestrator/service.py:86, :100</span></td></tr>
+        <tr><td><code>ReserveWrite</code> · <code>FinishWrite</code> · <code>AbortWrite</code></td><td>Two-phase write: allocate extents, then commit or give up <span class="src">memory_orchestrator/service.py:127, :145, :151</span></td></tr>
+        <tr><td><code>ReserveRead</code> · <code>FinishRead</code></td><td>Lease committed objects for reading, then release <span class="src">memory_orchestrator/service.py:157, :175</span></td></tr>
+        <tr><td><code>DeleteObjects</code> · <code>DeletePublished</code></td><td>Delete objects, or all of one client’s <span class="src">memory_orchestrator/service.py:214, :234</span></td></tr>
+        <tr><td><code>Usage</code> · <code>CloseClient</code></td><td>Region counters; retire a client <span class="src">memory_orchestrator/service.py:181, :191</span></td></tr>
+      </table>
+    </section>
+
+  </div></div>
+
+<footer class="band"><div class="wrap"><p>Written from the source of LMCache (<code>dev</code>, <code>0eb1f77</code>) and vLLM (<code>main</code>, <code>0e2881a</code>). Notes marked “Not confirmed” were read from code but not run.</p></div></footer>
+</main>
+</div>
+<div id="scrim"></div>
+<script src="../assets/nav.js"></script>
+<script src="../assets/site.js"></script>
+</body>
+</html>
