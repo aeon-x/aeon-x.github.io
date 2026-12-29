@@ -10,8 +10,10 @@
 --c1:light-dark(#c8371e,#ff6a4d);--c1-t:light-dark(#f8ddd6,#4a221a);--c2:light-dark(#1d5c63,#5fb3bb);--c2-t:light-dark(#d9eaec,#173a3e);--c3:light-dark(#7a5a12,#d9b25c);--c3-t:light-dark(#f1e7cd,#3d3218);
 --gpu:var(--c1);--l1:var(--c2);--l1-t:var(--c2-t);--l2:var(--c3);--l2-t:var(--c3-t);
 --top:60px;--sbw:276px;--rail:236px;--col:840px;
---sans:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;--mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace}
+--sans:Inter,system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC","Noto Sans CJK SC",sans-serif;--mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+/* Chinese pages stay hidden until their text is in (at most 3 s), so English doesn't flash */
+html.tr body{visibility:hidden;animation:tr-show 0s 3s forwards}@keyframes tr-show{to{visibility:visible}}
 *{box-sizing:border-box;min-width:0}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.75 var(--sans);overflow-x:clip;-webkit-font-smoothing:antialiased}
 a{color:inherit}
@@ -290,3 +292,8 @@ main>footer{margin-top:auto;padding-top:48px}
 footer .wrap{border-top:1px solid var(--rule);padding:20px 0 32px;font-size:13px;color:var(--mute)}
 footer p{margin:0;color:var(--mute)!important}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+/* language button in the top bar */
+#langbtn{font:600 13px/1 var(--sans);width:auto;padding-inline:8px;white-space:nowrap}
+/* Chinese can break after any character, so table columns need a floor */
+:lang(zh) td,:lang(zh) th{min-width:4.6em}:lang(zh) td:first-child,:lang(zh) th:first-child{min-width:7em}
+@media(max-width:700px){:lang(zh) td+td{min-width:9em}}
