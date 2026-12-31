@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="both">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>lmcache-mini vs LMCache</title>
+<meta name="claude:search" content="A bilingual English and Chinese lesson on how lmcache-mini works and what the full LMCache adds. Step through one request being stored and reused, compare seven design areas, test yourself and pick exercises. A cobalt and white technical page with a language switch; a study guide or explainer.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Space+Grotesk:wght@600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#0c0e14,#eceffa);--zone:light-dark(#eef2ff,#141a30);--line:light-dark(#b9c4ee,#36406a);--blue:light-dark(#1240e0,#8fa6ff);--mut:light-dark(#4a5270,#a9b2d4);--c1:#1240e0;--c2:#e2492f;--c3:#0f8a7e;--tail:light-dark(#9aa3c0,#5d678d)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}
+.in{max-width:1160px;margin:auto}
+.zone{background:var(--zone)}
+h1,h2,h3{font-family:"Space Grotesk","PingFang SC","Noto Sans SC",sans-serif;line-height:1.15;margin:0;text-wrap:balance}
+h1{font-size:clamp(32px,5vw,48px);line-height:1.05}h2{font-size:clamp(25px,3.2vw,34px);margin-bottom:14px}h3{font-size:20px}
+p{max-width:68ch;margin:0 0 12px}
+a{color:var(--blue)}
+code{font:.9em ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+.src{font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;color:var(--mut);overflow-wrap:anywhere;margin:0}
+span[lang]{display:block}
+[data-lang=en] span[lang=zh-Hans],[data-lang=zh] span[lang=en]{display:none}
+[data-lang=both] span[lang=zh-Hans]{color:var(--mut)}
+[data-lang=both] p>span[lang=zh-Hans],[data-lang=both] li>span[lang=zh-Hans],[data-lang=both] dd>span[lang=zh-Hans]{margin-top:4px}
+[data-lang=both] h1 span[lang=zh-Hans],[data-lang=both] h2 span[lang=zh-Hans],[data-lang=both] h3 span[lang=zh-Hans]{font-size:.72em;margin-top:6px}
+header{background:#1240e0;color:#fff}
+header p{font-size:18px;margin-top:14px}
+[data-lang] header span[lang=zh-Hans]{color:#dbe3ff}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:26px}
+button{font:600 15px/1.25 Inter,"PingFang SC","Noto Sans SC",sans-serif;min-height:44px;padding:8px 16px;border:1.5px solid var(--blue);background:var(--bg);color:var(--blue);cursor:pointer;border-radius:4px}
+button[aria-pressed=true]{background:var(--blue);color:var(--bg)}
+button:disabled{opacity:.4;cursor:default}
+.bar button{border-color:#fff;background:transparent;color:#fff}
+.bar button[aria-pressed=true]{background:#fff;color:#1240e0}
+:focus-visible{outline:3px solid #ff9f1c;outline-offset:2px}
+.nav{display:flex;gap:20px;overflow-x:auto;padding:12px max(5vw,16px);border-bottom:1px solid var(--line);background:var(--bg)}
+.nav a{flex:none;padding:6px 0;font-weight:600;text-decoration:none}
+@media(min-width:900px){.nav{position:sticky;top:0;z-index:2}}
+.walk{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:clamp(20px,3vw,44px);align-items:start}
+.lane{padding:12px 0;border-top:1px solid var(--line)}
+.lane b{display:block;font-size:14px;margin-bottom:8px}
+[data-lang=both] .lane b span[lang]{display:inline}[data-lang=both] .lane b span[lang=zh-Hans]{font-weight:400;margin-left:8px}
+.nb{white-space:nowrap}
+.prompt{display:flex;gap:3px}.prompt i,.slots i{display:grid;place-items:center;height:42px;font:600 13px/1.1 Inter,sans-serif;color:#fff;text-align:center;border-radius:2px}
+.prompt i{flex:256}.prompt i:last-child{flex:232}
+.pages{display:grid;grid-template-columns:repeat(32,minmax(0,1fr));gap:2px}
+.pages i{aspect-ratio:1;border:1px solid var(--line)}
+.slots{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.slots i{border:1.5px dashed var(--line);color:var(--mut)}
+.k1{background:var(--c1)}.k2{background:var(--c2)}.k3{background:var(--c3)}.k4{background:var(--tail)}
+.slots .on{border-style:solid;border-color:transparent;color:#fff}
+.pages i[class]{border-color:transparent}
+.step{display:none}.step.now{display:block}.step h3{margin-bottom:10px}
+.ctl{display:flex;gap:8px;align-items:center;margin-bottom:18px}
+.ctl output{margin-left:auto;font-weight:600}
+.q{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px clamp(20px,3vw,44px);padding:26px 0;border-top:2px solid var(--ink)}
+.q h3,.q .why{grid-column:1/-1}
+.q h3{margin-bottom:6px;font-size:22px}
+.q h4{margin:0 0 6px;color:var(--blue);font-size:15px}
+.why{background:var(--zone);padding:14px 16px;margin-top:8px}.why p{margin:0;max-width:80ch}
+.time{display:grid;gap:6px;margin:10px 0 24px}
+.time div{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:2px;font:600 13px/34px Inter,sans-serif;color:#fff;text-align:center}
+.time i{font-style:normal;border-radius:2px;overflow:hidden}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;vertical-align:top;padding:11px 12px 11px 0;border-bottom:1px solid var(--line)}
+thead th{border-bottom:2px solid var(--ink)}
+.scroll{overflow-x:auto}
+.runs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 clamp(20px,3vw,44px);margin:0}
+.runs div{border-top:2px solid var(--ink);padding:16px 0}
+dt{font-weight:600;margin-bottom:6px}dd{margin:0}
+ol,ul{padding-left:22px;margin:0;max-width:76ch}li{margin-bottom:14px}
+details{border-top:1px solid var(--line);padding:4px 0}details:last-of-type{border-bottom:1px solid var(--line)}
+summary{cursor:pointer;font-weight:600;padding:12px 0;display:list-item;list-style-position:outside;margin-left:20px}
+details p{margin-left:20px}
+@media(max-width:760px){.walk,.q,.runs{grid-template-columns:minmax(0,1fr)}.pages{grid-template-columns:repeat(24,minmax(0,1fr))}.walk>:last-child{order:-1}}
+@media(max-width:600px){.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{border:0;padding:3px 0}.stack td:first-child{font-weight:600}}
+</style>
+</head>
+<body>
+<header class="band"><div class="in">
+<div class="bar" role="group" aria-label="Language / 语言">
+<button id="lang-both" data-set="both">English + 中文</button><button id="lang-en" data-set="en">English</button><button id="lang-zh" data-set="zh">中文</button>
+</div>
+<h1 data-t="title">What <span class="nb">lmcache-mini</span> teaches, and what LMCache adds</h1>
+<p data-t="lead">lmcache-mini keeps the whole path of a KV cache: hash, look up, store, reload. LMCache adds three things around that path: checks that stop it from loading the wrong KV, recovery when something breaks, and speed and support for more models.</p>
+</div></header>
+<nav class="nav" aria-label="Sections"><a href="#walk" data-t="nav-walk">One request</a><a href="#seven" data-t="nav-seven">Seven questions</a><a href="#stream" data-t="nav-stream">Two streams or one</a><a href="#names" data-t="nav-names">Name map</a><a href="#broken" data-t="nav-broken">What breaks</a><a href="#test" data-t="nav-test">Test yourself</a><a href="#next" data-t="nav-next">Exercises</a></nav>
+
+<section class="band" id="walk"><div class="in">
+<h2 data-t="walk-h">Follow one prompt through the cache</h2>
+<p data-t="walk-p">Request A sends a 1,000-token prompt. Later, request B sends the same prompt. A chunk is 256 tokens and a vLLM block is 16 tokens, so a chunk is 16 blocks. vLLM's own prefix cache is off, as in the mini README.</p>
+<div class="walk">
+<div aria-hidden="true">
+<div class="lane"><b data-t="lane-prompt">Prompt, 1,000 tokens</b><div class="prompt"><i class="k1">256</i><i class="k2">256</i><i class="k3">256</i><i class="k4">232</i></div></div>
+<div class="lane"><b data-t="lane-gpu">GPU memory: vLLM's KV blocks</b><div class="pages" id="pages"></div></div>
+<div class="lane"><b data-t="lane-stage">GPU staging: 3 slots, one chunk each</b><div class="slots" id="stage"></div></div>
+<div class="lane"><b data-t="lane-l1">L1: pinned CPU memory</b><div class="slots" id="l1"></div></div>
+<div class="lane"><b data-t="lane-l2">L2: files on disk</b><div class="slots" id="l2"></div></div>
+</div>
+<div>
+<div class="ctl"><button id="prev" data-t="prev">Back</button><button id="next" data-t="nextb">Next</button><output id="count"></output></div>
+<div id="steps" aria-live="polite">
+<div class="step"><h3 data-t="s1h">A: hash and look up</h3><p data-t="s1p">The connector asks about 768 tokens: three full chunks. The last 232 tokens do not fill a chunk, so they are never looked up. Each chunk's hash includes the hash before it. Nothing is cached yet, so there are 0 hits.</p><p class="src">integration/vllm_connector.py:93 · hasher.py:16</p></div>
+<div class="step"><h3 data-t="s2h">A: vLLM computes, then mini gathers</h3><p data-t="s2p">vLLM computes the prompt into 63 blocks. The blocks of one chunk can sit anywhere in GPU memory. <code>index_select</code> collects each chunk's 16 blocks into one staging slot, so the chunk becomes one continuous piece.</p><p class="src">l0/transfer.py:78 · :93</p></div>
+<div class="step"><h3 data-t="s3h">A: copy to L1</h3><p data-t="s3p">Each staging slot is copied to pinned CPU memory. The entry is write-locked during the copy, so nobody can read half a chunk. When the copy ends, the lock opens and the chunk can be found.</p><p class="src">server.py:101 · l1/manager.py:51</p></div>
+<div class="step"><h3 data-t="s4h">In the background: copy to L2</h3><p data-t="s4p">A separate thread takes a read lock and writes each chunk to a file. The request does not wait for this. The read lock keeps eviction away until the write is done.</p><p class="src">l1/store_controller.py:19 · l2/fs.py:20</p></div>
+<div class="step"><h3 data-t="s5h">B: same prompt, three hits</h3><p data-t="s5p">B's tokens give the same three hashes. mini counts hits from the start and stops at the first miss. It finds 3 chunks and takes a read lock on each, so they cannot be evicted before B loads them.</p><p class="src">l1/manager.py:91 · l1/prefetch_controller.py:21</p></div>
+<div class="step"><h3 data-t="s6h">B: load and scatter</h3><p data-t="s6p">Now the path runs backwards: L1 to staging, then <code>index_copy_</code> spreads each chunk into B's own blocks. These are different blocks from A's. Only the content is the same.</p><p class="src">l0/transfer.py:107 · :132</p></div>
+<div class="step"><h3 data-t="s7h">B: unlock and finish</h3><p data-t="s7p">The read locks are released and the chunks become the most recently used. vLLM computes only the last 232 tokens instead of all 1,000.</p><p class="src">server.py:131 · l1/manager.py:107</p></div>
+</div></div></div>
+</div></section>
+
+<section class="band" id="seven"><div class="in">
+<h2 data-t="seven-h">Seven questions to ask any KV cache</h2>
+<div class="q"><h3 data-t="q1h">Key and lookup: how does it know a chunk is cached?</h3>
+<div><h4>lmcache-mini</h4><p data-t="q1m">The key is chunk hash + model name + rank. The hash is chained, so a hit means the whole prefix up to that chunk is the same.</p><p class="src">protocol.py:19</p></div>
+<div><h4>LMCache</h4><p data-t="q1l">The same chained blake3 hash. The key also holds the number of TP ranks, the KV group, a salt that separates users, and tags for LoRA and KV data type. Image content is mixed into the tokens before hashing.</p><p class="src">common/identity.py:49 · api.py:610 · lmcache_mp_metadata.py:164, :193 · lmcache_mp_connector.py:165</p></div>
+<div class="why"><p data-t="q1w">Why it matters: anything that changes the KV but is missing from the key can return the wrong KV, with no error. This is the most serious gap in mini.</p></div></div>
+<div class="q"><h3 data-t="q2h">Eviction: what happens when the CPU pool fills up?</h3>
+<div><h4>lmcache-mini</h4><p data-t="q2m">A thread wakes every second. At 80% full, it removes about 20% of the chunks, least recently used first, and skips locked ones. L2 is never cleaned.</p><p class="src">l1/eviction.py:8, :50</p></div>
+<div><h4>LMCache</h4><p data-t="q2l">The L1 default is the same: LRU, every second, 80%, 20%. You can also choose FIFO, ARC or a per-user LRU with quotas, and L2 can be evicted too.</p><p class="src">distributed/config.py:580 · eviction_policy/factory.py:27</p></div>
+<div class="why"><p data-t="q2w">Easy to get wrong: neither one evicts at the moment it needs space. If the pool has no room, that store is skipped and the background thread makes room later.</p></div></div>
+<div class="q"><h3 data-t="q3h">Tiers: how do chunks move between L1 and L2?</h3>
+<div><h4>lmcache-mini</h4><p data-t="q3m">Every stored chunk is also written to L2. A chunk read back from L2 is temporary: it leaves L1 as soon as its reader finishes. The backends are files and an in-memory mock.</p><p class="src">l1/prefetch_controller.py:41 · l1/manager.py:107</p></div>
+<div><h4>LMCache</h4><p data-t="q3l">A chunk read back from L2 stays in L1 by default. Store and prefetch policies can be changed. There are many more backends, such as S3, Valkey, NIXL and Mooncake.</p><p class="src">storage_controllers/prefetch_policy.py:307</p></div>
+<div class="why"><p data-t="q3w">Why it matters: in mini, a popular prompt that has left L1 is read from disk again after each use. LMCache reads it once and then serves it from memory.</p></div></div>
+<div class="q"><h3 data-t="q4h">Concurrency: what if many requests arrive together?</h3>
+<div><h4>lmcache-mini</h4><p data-t="q4m">Each message gets its own thread, so order is not guaranteed. One lock protects L1. L2 prefetches run one at a time, so a slow one delays everyone.</p><p class="src">mq.py:84 · l1/prefetch_controller.py:17</p></div>
+<div><h4>LMCache</h4><p data-t="q4l">All transfers of one vLLM instance go to the same worker thread, in order. Many prefetches can be in flight at once, up to a memory limit.</p><p class="src">multiprocess/affinity_pool.py:74 · distributed/config.py:871</p></div>
+<div class="why"><p data-t="q4w">Why it matters: sending one instance's work to one thread keeps the order and removes the need for a lock on its staging buffer.</p></div></div>
+<div class="q"><h3 data-t="q5h">Kernels: how are blocks gathered and scattered?</h3>
+<div><h4>lmcache-mini</h4><p data-t="q5m">One <code>index_select</code> or <code>index_copy_</code> call per layer, per chunk, from Python. With 36 layers and 3 chunks, that is 108 calls.</p><p class="src">l0/transfer.py:93, :132</p></div>
+<div><h4>LMCache</h4><p data-t="q5l">A compiled CUDA kernel handles all layers with the same layout, up to 4 chunks per launch, and one native call submits the whole plan. With large blocks, a supported layout and a recent CUDA, it copies directly and skips staging.</p><p class="src">csrc/cuda/mp_mem_kernels.cu:115 · object_group_transfer/direct_copy.py:45</p></div>
+<div class="why"><p data-t="q5w">Why it matters: the bytes moved are the same. What LMCache saves is the cost of many small calls from Python.</p></div></div>
+<div class="q"><h3 data-t="q6h">Failure: what if a process dies or a transfer fails?</h3>
+<div><h4>lmcache-mini</h4><p data-t="q6m">Almost nothing handles it. If a server handler raises an error, no reply is sent and the client waits forever. Locks held by a dead vLLM are never released.</p><p class="src">mq.py:89 · l1/manager.py:91</p></div>
+<div><h4>LMCache</h4><p data-t="q6l">Locks expire: 300 seconds for reads, 600 for writes. vLLM sends a heartbeat every 10 seconds, and the server drops an instance after 120 seconds of silence. A failed load is reported back to vLLM.</p><p class="src">distributed/config.py:518, :521 · multiprocess/config.py:152 · vllm_multi_process_adapter.py:136</p></div>
+<div class="why"><p data-t="q6w">What vLLM does next is a vLLM setting. In v0.36.0, <code>kv_load_failure_policy</code> is <code>fail</code> by default, so the request fails. Set it to <code>recompute</code> to compute the prompt again instead.</p></div></div>
+<div class="q"><h3 data-t="q7h">Formats: does every model's KV look the same?</h3>
+<div><h4>lmcache-mini</h4><p data-t="q7m">It knows 3 layouts, all in PyTorch shapes. It looks only at the first layer and assumes the others match.</p><p class="src">l0/kv_format.py:11</p></div>
+<div><h4>LMCache</h4><p data-t="q7l">It knows more than a dozen layouts and splits layers into groups, so models with sliding windows or mixed layers work. KV going to L2 can also be quantized (fp8, TurboQuant) or encrypted.</p><p class="src">csrc/engine_kv_format.h · common/kv_layer_groups.py · distributed/serde/</p></div>
+<div class="why"><p data-t="q7w">Check your vLLM version before running mini. vLLM v0.36.0 makes 4-dimensional KV tensors, and mini accepts only 3 or 5 dimensions, so from the code it should stop with <code>unsupported KV layout</code>.</p></div></div>
+</div></section>
+
+<section class="band zone" id="stream"><div class="in">
+<h2 data-t="stream-h">Why mini needs a handshake and LMCache does not</h2>
+<p data-t="stream-p">mini uses two GPU streams: one gathers, one copies. The next gather can start while the last copy is still running. But two streams do not wait for each other, so mini adds two signals per slot. <code>ready</code> means "gathered, you may copy". <code>free</code> means "copied, you may overwrite".</p>
+<h3 data-t="stream-m">mini: two streams, storing 3 chunks</h3>
+<div class="time" aria-hidden="true"><div><i class="k1" style="grid-column:1/3">G1</i><i class="k2" style="grid-column:3/5">G2</i><i class="k3" style="grid-column:5/7">G3</i></div><div><i class="k1" style="grid-column:3/8">Copy 1</i><i class="k2" style="grid-column:8/13">Copy 2</i><i class="k3" style="grid-column:13/18">Copy 3</i></div></div>
+<h3 data-t="stream-l">LMCache: one stream, storing 3 chunks</h3>
+<div class="time" aria-hidden="true"><div><i style="grid-column:1/6;background:var(--blue);color:var(--bg)">G 1–3</i><i class="k1" style="grid-column:6/11">Copy 1</i><i class="k2" style="grid-column:11/16">Copy 2</i><i class="k3" style="grid-column:16/21">Copy 3</i></div></div>
+<p data-t="stream-w">G is a gather. The widths show the order, not measured times. In one stream, work runs in the order it was submitted, so a slot cannot be overwritten early. LMCache gives up the overlap, and makes up for some of it by gathering up to 4 chunks in one launch.</p>
+</div></section>
+
+<section class="band" id="names"><div class="in">
+<h2 data-t="names-h">The same part, under two names</h2>
+<table class="stack"><thead><tr><th data-t="n-part">Part</th><th>lmcache-mini</th><th>LMCache</th></tr></thead><tbody>
+<tr><td data-t="n1">Pinned CPU pool</td><td><code>PoolAllocator</code>, <code>MemoryObj</code></td><td><code>L1MemoryManager</code> → <code>LazyMemoryAllocator</code> / <code>MixedMemoryAllocator</code></td></tr>
+<tr><td data-t="n2">Staging slots</td><td><code>Pipeline.staging</code> (3)</td><td><code>_TempGPUBuffer</code> (4)</td></tr>
+<tr><td data-t="n3">Handshake</td><td><code>Pipeline.ready</code>, <code>Pipeline.free</code></td><td data-t="n3l">None: one ordered stream</td></tr>
+<tr><td data-t="n4">Gather and scatter</td><td><code>index_select</code>, <code>index_copy_</code></td><td><code>multi_layer_block_kv_transfer</code></td></tr>
+<tr><td data-t="n5">Sharing GPU memory</td><td><code>reduce_tensor</code></td><td><code>CudaIPCWrapper</code>, <code>EventIPCBackend</code></td></tr>
+<tr><td data-t="n6">Chunk to key</td><td><code>chunk_hashes</code>, <code>ChunkKey</code></td><td><code>TokenHasher</code> → <code>ObjectKey</code></td></tr>
+</tbody></table>
+</div></section>
+
+<section class="band zone" id="broken"><div class="in">
+<h2 data-t="broken-h">Four ways to break mini</h2>
+<p data-t="broken-p">I ran these on mini's own classes, on a CPU with stand-in memory. No GPU was used.</p>
+<dl class="runs">
+<div><dt data-t="b1h">Change TP from 1 to 2</dt><dd data-t="b1p">Rank 0 gets the same key in both setups. A 1,000-byte file was read into a 500-byte buffer and counted as a hit.</dd></div>
+<div><dt data-t="b2h">Raise an error in a server handler</dt><dd data-t="b2p">The handler's thread died. The client's request was still waiting when the test ended 2 seconds later, and nothing in the code would ever answer it.</dd></div>
+<div><dt data-t="b3h">Let one L2 write fail</dt><dd data-t="b3p">The backend has a single worker thread, and the error killed it. The next lookup never finished.</dd></div>
+<div><dt data-t="b4h">Store 12 chunks with room for 10</dt><dd data-t="b4p">None were stored. The allocator gives all of them space or none.</dd></div>
+</dl>
+</div></section>
+
+<section class="band" id="test"><div class="in">
+<h2 data-t="test-h">Test yourself</h2>
+<p data-t="test-p">Answer out loud first, then open it.</p>
+<details><summary data-t="t1q">A prompt has exactly 768 tokens and all of it is cached. How many tokens does mini look up?</summary><p data-t="t1a">512. The lookup leaves out the last token, because vLLM must compute at least one token to produce output. That leaves 767 tokens, which is 2 full chunks.</p></details>
+<details><summary data-t="t2q">Chunks 1 and 3 are cached, but chunk 2 is not. How many hits?</summary><p data-t="t2a">One. Counting stops at the first miss. Chunk 3 is useless without chunk 2, because vLLM needs an unbroken prefix.</p></details>
+<details><summary data-t="t3q">Why does the LRU list handle a request's chunks in reverse?</summary><p data-t="t3a">So the last chunk is evicted first. Losing chunk 1 makes chunks 2 and 3 useless, but losing chunk 3 costs only chunk 3.</p></details>
+<details><summary data-t="t4q">Why gather into staging before copying to the CPU?</summary><p data-t="t4a">A chunk's blocks are scattered across every layer's KV tensor. Gathering turns many small copies into one large copy, which uses the link to the CPU much better.</p></details>
+<details><summary data-t="t5q">Two images differ, but the prompt text is the same. What does mini do?</summary><p data-t="t5a">It hashes only the token ids. If both images use the same placeholder tokens, the keys match and mini would load the first image's KV for the second. This comes from reading the code; I did not run it.</p></details>
+</div></section>
+
+<section class="band zone" id="next"><div class="in">
+<h2 data-t="next-h">Exercises, easiest first</h2>
+<ol>
+<li data-t="e1">Add <code>world_size</code> to <code>ChunkKey</code> and to the L2 file name. Check that TP=1 and TP=2 no longer share a key.</li>
+<li data-t="e2">Make the server send errors back, and make the client raise them. Then decide what the connector should do with a failed load.</li>
+<li data-t="e3">Keep chunks that come back from L2 in L1. Watch what this does to eviction.</li>
+<li data-t="e4">Give read locks an expiry time. Then think about the risk: what if the lock expires while a slow copy is still reading?</li>
+<li data-t="e5">Run several L2 prefetches at once. What stops them from filling all of L1?</li>
+</ol>
+<h3 data-t="order-h" style="margin:26px 0 10px">Reading order</h3>
+<p class="src" style="font-size:15px">hasher.py → l1/manager.py → l1/prefetch_controller.py → l0/transfer.py → integration/vllm_connector.py</p>
+<p style="margin-top:16px" data-t="more">For more depth on LMCache, see the chapters on L1, prefetch and copying in the guide below.</p>
+<p><a href="https://aeon-x.github.io/lmcache/l1.html">L1</a> · <a href="https://aeon-x.github.io/lmcache/prefetch.html">Prefetch</a> · <a href="https://aeon-x.github.io/lmcache/copy.html">Copy</a></p>
+</div></section>
+
+<footer class="band"><div class="in">
+<p data-t="foot">Checked against lmcache-mini a82d900, LMCache dev df1588b (30 December 2026) and vLLM v0.36.0. Apart from the four tests above, everything here comes from reading the code. Nothing was run on a GPU.</p>
+<p><a href="https://github.com/LMCache/lmcache-mini">lmcache-mini</a> · <a href="https://github.com/LMCache/LMCache/tree/df1588b51b33637fb2a6e1b1ea0aedef52eed63c">LMCache df1588b</a></p>
+</div></footer>
+<script>
+{
+const $=i=>document.getElementById(i),root=document.documentElement;
+const mem={get(k){try{return localStorage.getItem(k)}catch{return null}},set(k,v){try{localStorage.setItem(k,v)}catch{}}};
+// Language
+const langs=[...document.querySelectorAll('[data-set]')];
+const setLang=l=>{root.dataset.lang=l;root.lang=l==='zh'?'zh-Hans':'en';langs.forEach(b=>b.setAttribute('aria-pressed',b.dataset.set===l));mem.set('lesson-lang',l)};
+langs.forEach(b=>b.onclick=()=>setLang(b.dataset.set));
+setLang(['both','en','zh'].includes(mem.get('lesson-lang'))?mem.get('lesson-lang'):'both');
+// Walkthrough. 192 GPU pages; each request owns 63 of them, in scattered order.
+const N=192,order=[...Array(N).keys()].sort((a,b)=>(a*73+31)%N-(b*73+31)%N);
+const kind=n=>n<48?1+Math.floor(n/16):4;
+const pagesOf=(start,from,to)=>{const m={};for(let n=from;n<to;n++)m[order[start+n]]=kind(n);return m};
+const A=pagesOf(0,0,63),B=pagesOf(63,0,48),Bend=pagesOf(63,0,63);
+// gpu: pages in use; stage, l1, l2: filled or not; lock: what L1 shows
+const S=[{gpu:{}},{gpu:A,stage:1},{gpu:A,stage:1,l1:1,lock:'write lock'},{gpu:A,l1:1,l2:1,lock:'read lock'},{gpu:{},l1:1,l2:1,lock:'read lock'},{gpu:B,stage:1,l1:1,l2:1,lock:'read lock'},{gpu:Bend,l1:1,l2:1}];
+const slots=(id,on,note)=>$(id).innerHTML=[1,2,3].map(k=>`<i class="${on?'on k'+k:''}">${on?k+(note?'<br>'+note:''):''}</i>`).join('');
+const steps=[...document.querySelectorAll('.step')];
+let at=Math.min(Math.max(+mem.get('lesson-step')||0,0),S.length-1);
+const draw=()=>{const s=S[at];
+$('pages').innerHTML=Array.from({length:N},(_,i)=>s.gpu[i]?`<i class="k${s.gpu[i]}"></i>`:'<i></i>').join('');
+slots('stage',s.stage);slots('l1',s.l1,s.lock);slots('l2',s.l2);
+steps.forEach((e,i)=>e.classList.toggle('now',i===at));
+$('count').textContent=`${at+1} / ${S.length}`;$('prev').disabled=!at;$('next').disabled=at===S.length-1;mem.set('lesson-step',at)};
+$('prev').onclick=()=>{at--;draw()};$('next').onclick=()=>{at++;draw()};
+draw();
+}
+</script>
+</body>
+</html>

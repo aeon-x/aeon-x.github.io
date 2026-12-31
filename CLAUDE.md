@@ -18,6 +18,8 @@ Plain static HTML, no build step. `.nojekyll` means every file is served as-is.
 - `sglang-lmcache/index.html`: redirect stub for the old SGLang guide URL (now part 2 of `lmcache/`).
 - `.claude/skills/new-guide/`: the `/new-guide` skill (study-buddy workflow), `template.html` (a chapter
   page with every component), `template-overview.html` and `check.cjs` (Playwright QA).
+- `.claude/skills/bilingual-lesson/`: the `/bilingual-lesson` skill. Writes an English and Chinese study page
+  published as an artifact (not a page of this site); `build.py` merges the two languages, `example/` is a finished one.
 
 ## Adding or changing a guide
 
