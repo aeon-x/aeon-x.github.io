@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-lang="both">
+<html lang="en" data-lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
@@ -23,12 +23,8 @@ code{font:.9em ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
 .src{font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;color:var(--mut);overflow-wrap:anywhere;margin:0}
 span[lang]{display:block}
 [data-lang=en] span[lang=zh-Hans],[data-lang=zh] span[lang=en]{display:none}
-[data-lang=both] span[lang=zh-Hans]{color:var(--mut)}
-[data-lang=both] p>span[lang=zh-Hans],[data-lang=both] li>span[lang=zh-Hans],[data-lang=both] dd>span[lang=zh-Hans]{margin-top:4px}
-[data-lang=both] h1 span[lang=zh-Hans],[data-lang=both] h2 span[lang=zh-Hans],[data-lang=both] h3 span[lang=zh-Hans]{font-size:.72em;margin-top:6px}
 header{background:#1240e0;color:#fff}
 header p{font-size:18px;margin-top:14px}
-[data-lang] header span[lang=zh-Hans]{color:#dbe3ff}
 .bar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:26px}
 button{font:600 15px/1.25 Inter,"PingFang SC","Noto Sans SC",sans-serif;min-height:44px;padding:8px 16px;border:1.5px solid var(--blue);background:var(--bg);color:var(--blue);cursor:pointer;border-radius:4px}
 button[aria-pressed=true]{background:var(--blue);color:var(--bg)}
@@ -42,7 +38,6 @@ button:disabled{opacity:.4;cursor:default}
 .walk{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:clamp(20px,3vw,44px);align-items:start}
 .lane{padding:12px 0;border-top:1px solid var(--line)}
 .lane b{display:block;font-size:14px;margin-bottom:8px}
-[data-lang=both] .lane b span[lang]{display:inline}[data-lang=both] .lane b span[lang=zh-Hans]{font-weight:400;margin-left:8px}
 .nb{white-space:nowrap}
 .prompt{display:flex;gap:3px}.prompt i,.slots i{display:grid;place-items:center;height:42px;font:600 13px/1.1 Inter,sans-serif;color:#fff;text-align:center;border-radius:2px}
 .prompt i{flex:256}.prompt i:last-child{flex:232}
@@ -82,7 +77,7 @@ details p{margin-left:20px}
 <body>
 <header class="band"><div class="in">
 <div class="bar" role="group" aria-label="Language / 语言">
-<button id="lang-both" data-set="both">English + 中文</button><button id="lang-en" data-set="en">English</button><button id="lang-zh" data-set="zh">中文</button>
+<button id="lang-en" data-set="en">English</button><button id="lang-zh" data-set="zh">中文</button>
 </div>
 <h1 data-t="title">What <span class="nb">lmcache-mini</span> teaches, and what LMCache adds</h1>
 <p data-t="lead">lmcache-mini keeps the whole path of a KV cache: hash, look up, store, reload. LMCache adds three things around that path: checks that stop it from loading the wrong KV, recovery when something breaks, and speed and support for more models.</p>
@@ -215,7 +210,7 @@ const mem={get(k){try{return localStorage.getItem(k)}catch{return null}},set(k,v
 const langs=[...document.querySelectorAll('[data-set]')];
 const setLang=l=>{root.dataset.lang=l;root.lang=l==='zh'?'zh-Hans':'en';langs.forEach(b=>b.setAttribute('aria-pressed',b.dataset.set===l));mem.set('lesson-lang',l)};
 langs.forEach(b=>b.onclick=()=>setLang(b.dataset.set));
-setLang(['both','en','zh'].includes(mem.get('lesson-lang'))?mem.get('lesson-lang'):'both');
+setLang(mem.get('lesson-lang')==='zh'?'zh':'en');
 // Walkthrough. 192 GPU pages; each request owns 63 of them, in scattered order.
 const N=192,order=[...Array(N).keys()].sort((a,b)=>(a*73+31)%N-(b*73+31)%N);
 const kind=n=>n<48?1+Math.floor(n/16):4;

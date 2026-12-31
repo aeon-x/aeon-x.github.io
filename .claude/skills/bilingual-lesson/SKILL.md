@@ -11,7 +11,8 @@ from the finished English. The result is an artifact, private to the user, not a
 Files here:
 - `build.py`: merges the English page and the Chinese text. It fails if a piece has no translation.
 - `example/lesson.en.html`, `example/lesson.zh.json`: a finished lesson (lmcache-mini vs LMCache).
-  Copy its structure, styles and language switch; replace the content.
+  Copy its structure, styles and language switch; replace the content. The switch shows one language
+  at a time, English or 中文. Do not add a side-by-side view: the user does not want it.
 
 ## Steps
 
@@ -27,7 +28,7 @@ Files here:
    Keep `<code>` parts identical, and keep terms the user uses in English (token, chunk, block, KV
    cache). If a sentence is hard to translate, the English is probably unclear: fix the English.
 5. **Build**: `python3 build.py lesson.en.html lesson.zh.json index.html`. Fix all it reports.
-6. **Look at it** with Playwright: English, Chinese and both; about 390, 720 and 1280 px wide; light
+6. **Look at it** with Playwright: in English and in Chinese; about 390, 720 and 1280 px wide; light
    and dark. Check for sideways scroll, script errors, and text of the wrong language.
 7. **Publish** with the artifacts connector (read its `guide` first, topics `pages` and `design`).
    To update a lesson, republish to the same artifact. Give the user the link, what to read first, and
